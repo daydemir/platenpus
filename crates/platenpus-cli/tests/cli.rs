@@ -279,7 +279,8 @@ fn typed_error_kinds_are_stable_for_machine_callers() {
         ),
         "invariant",
     );
-    assert_eq!(conflicting["issue"]["kind"], "duplicate_id");
+    assert_eq!(conflicting["issue"]["record_id"], "cap_dup");
+    assert_eq!(conflicting["issue"]["kind"]["kind"], "duplicate_id");
 }
 
 #[test]
@@ -373,7 +374,8 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
         ),
         "invariant",
     );
-    assert_eq!(conflicting["issue"]["kind"], "duplicate_id");
+    assert_eq!(conflicting["issue"]["record_id"], "cap_ingest_01");
+    assert_eq!(conflicting["issue"]["kind"]["kind"], "duplicate_id");
     assert_eq!(workspace.raw_count(), 2);
 }
 
@@ -931,6 +933,76 @@ fn append_attaches_a_preview_atomically_read_only_under_one_lock() {
 }
 
 #[test]
+fn append_attaches_an_export_spool_payload_end_to_end() {
+    let workspace = Workspace::new("attach-export");
+    workspace.init();
+    let receipt = workspace.ingest("scan.tif", b"export-payload-roundtrip", "cap_export");
+    let capture_digest = Sha256Digest::from_hex(
+        &receipt["record"]["channel_planes"][0]["sha256"]
+            .as_str()
+            .expect("sha")["sha256:".len()..],
+    )
+    .expect("digest");
+    let geometry = record_value(&geometry_record(
+        "geom_export_rev1",
+        1,
+        "item_export",
+        Fact::new("cap_export", &capture_digest),
+        None,
+    ));
+    let path = workspace.record("geometry.json", &geometry);
+    workspace.value(&["append", "--record", &path]);
+
+    let render = record_value(&render_record(
+        "ren_export_rev1",
+        1,
+        "item_export",
+        "cap_export",
+        &capture_digest,
+        1,
+    ));
+    let path = workspace.record("render.json", &render);
+    workspace.value(&["append", "--record", &path]);
+
+    let export = record_value(&export_record(
+        "exp_export_rev1",
+        1,
+        "item_export",
+        1,
+        1,
+        Vec::new(),
+    ));
+    let mut attached = export.clone();
+    attached["retained_payload_path"] = json!(platenpus_fixtures::payload_path());
+    attached["status"] = json!("uncertain_lost_ack");
+    attached["remote_id"] = Value::Null;
+    let path = workspace.record("export.json", &attached);
+    let payload = workspace.scan("sidecars", "payload.jpg", platenpus_fixtures::PAYLOAD_BYTES);
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &path,
+        "--attach",
+        &format!("export_spool={payload}"),
+    ]);
+    assert_eq!(
+        sealed["record"]["retained_payload_path"],
+        attached["retained_payload_path"]
+    );
+    let stored = workspace.archive().join(
+        sealed["record"]["retained_payload_path"]
+            .as_str()
+            .expect("path"),
+    );
+    assert_eq!(
+        std::fs::read(&stored).expect("stored"),
+        platenpus_fixtures::PAYLOAD_BYTES
+    );
+    workspace.assert_ok();
+    assert_eq!(workspace.staged_count(), 1);
+}
+
+#[test]
 fn an_unreferenced_attachment_is_refused_with_nothing_written() {
     let workspace = Workspace::new("attach-unreferenced");
     workspace.init();
@@ -964,7 +1036,14 @@ fn an_unreferenced_attachment_is_refused_with_nothing_written() {
         ],
         "invariant",
     );
-    assert_eq!(refused["issue"]["kind"], "unreferenced_attachment");
+    assert_eq!(refused["issue"]["kind"]["kind"], "unreferenced_attachment");
+    assert_eq!(refused["issue"]["record_id"], "geom_attach_orphan");
+    assert!(
+        refused["issue"]["kind"]["path"]
+            .as_str()
+            .expect("path")
+            .starts_with("preview/")
+    );
     assert_eq!(workspace.staged_count(), 0);
     workspace.assert_ok();
 }
@@ -1065,4 +1144,52 @@ fn repair_manifest_requires_a_known_anchor_for_a_missing_manifest() {
     let repaired = workspace.value(&["repair-manifest", "--anchor", &anchor]);
     assert_eq!(repaired["manifest"]["record_count"], json!(1));
     workspace.assert_ok();
+}
+
+#[test]
+fn an_invariant_error_names_the_offending_record_and_its_issue() {
+    let workspace = Workspace::new("invariant-record-id");
+    workspace.init();
+    workspace.ingest("scan.tif", b"invariant-payload", "cap_invariant");
+    let clashing = workspace.fails_with(
+        &workspace.ingest_args(
+            &workspace.scan("elsewhere", "scan.tif", b"invariant-payload-other"),
+            "cap_invariant",
+        ),
+        "invariant",
+    );
+    assert_eq!(clashing["issue"]["record_id"], "cap_invariant");
+    assert_eq!(clashing["issue"]["kind"]["kind"], "duplicate_id");
+    assert_eq!(
+        clashing["message"],
+        format!(
+            "record would break a verified archive invariant: cap_invariant: {}",
+            "duplicate record id"
+        )
+    );
+}
+
+#[test]
+fn a_stored_asset_conflict_reports_its_path_and_fault() {
+    let workspace = Workspace::new("asset-conflict");
+    workspace.init();
+    let receipt = workspace.ingest("scan.tif", b"asset-conflict-payload", "cap_asset");
+    let stored = workspace.archive().join(
+        receipt["record"]["channel_planes"][0]["path"]
+            .as_str()
+            .expect("path"),
+    );
+    platenpus_fixtures::tamper(&stored, b"squatter-bytes");
+    let refused = workspace.fails_with(
+        &workspace.ingest_args(
+            &workspace.scan("incoming", "scan.tif", b"asset-conflict-payload"),
+            "cap_asset_retry",
+        ),
+        "asset",
+    );
+    assert_eq!(
+        refused["asset_issue"]["path"],
+        receipt["record"]["channel_planes"][0]["path"]
+    );
+    assert_eq!(refused["asset_issue"]["fault"]["kind"], "hash_mismatch");
 }

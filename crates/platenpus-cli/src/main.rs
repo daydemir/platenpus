@@ -2,12 +2,12 @@
 
 use clap::{Parser, Subcommand, value_parser};
 use platenpus_contracts::{
-    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
+    BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
     relative_optical_density,
 };
 use platenpus_core::{
-    ArchiveIssue, Attachment, CoreError, ErrorKind, IngestRequest, LedgerRecord, SidecarDir,
-    append, ingest_file, init, repair_manifest, status, verify,
+    Attachment, CoreError, ErrorDetail, ErrorKind, IngestRequest, LedgerRecord, SidecarDir, append,
+    ingest_file, init, repair_manifest, status, verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -137,14 +137,6 @@ enum ErrorKindOutput {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ErrorDetail<'a> {
-    Issue(&'a platenpus_core::IssueKind),
-    ArchiveIssue(&'a ArchiveIssue),
-    Contract(&'a ContractError),
-}
-
-#[derive(Serialize)]
 struct ErrorOutput<'a> {
     error_kind: ErrorKindOutput,
     message: String,
@@ -174,11 +166,7 @@ impl CliError {
             Self::Core(error) => ErrorOutput {
                 error_kind: ErrorKindOutput::Core(error.kind()),
                 message: error.to_string(),
-                detail: error
-                    .issue()
-                    .map(ErrorDetail::Issue)
-                    .or_else(|| error.archive_issue().map(ErrorDetail::ArchiveIssue))
-                    .or_else(|| error.contract().map(ErrorDetail::Contract)),
+                detail: error.detail(),
             },
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),

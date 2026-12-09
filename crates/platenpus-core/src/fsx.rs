@@ -1,12 +1,12 @@
 use platenpus_contracts::{RelativeAssetPath, Sha256Digest};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
-use crate::verify::{ArchiveIssue, IssueKind};
+use crate::error::AssetIssue;
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const QUARANTINE_DIR: &str = "quarantine";
@@ -84,6 +84,40 @@ pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
 pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
     let mut reader = BufReader::new(File::open(path)?);
     digest(&mut reader, std::convert::identity, |_: &[u8]| Ok(()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetConflict {
+    Missing,
+    NotRegularFile,
+    Unreadable { kind: std::io::ErrorKind },
+    HashMismatch { found: Sha256Digest },
+}
+
+pub fn asset_conflict(path: &Path, expected: &Sha256Digest) -> Option<AssetConflict> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Some(AssetConflict::NotRegularFile),
+        Ok(_) => match hash_file(path) {
+            Ok(found) if found == *expected => None,
+            Ok(found) => Some(AssetConflict::HashMismatch { found }),
+            Err(error) => Some(AssetConflict::Unreadable { kind: error.kind() }),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(AssetConflict::Missing),
+        Err(error) => Some(AssetConflict::Unreadable { kind: error.kind() }),
+    }
+}
+
+fn seal(
+    path: &Path,
+    expected: &Sha256Digest,
+    read_only: bool,
+    relative: &RelativeAssetPath,
+) -> Result<(), CoreError> {
+    match asset_conflict(path, expected) {
+        Some(conflict) => Err(CoreError::Asset(AssetIssue::of(relative.clone(), conflict))),
+        None if read_only => set_read_only(path),
+        None => Ok(()),
+    }
 }
 
 fn digest<E>(
@@ -180,18 +214,17 @@ pub fn sync_dir(path: &Path) -> Result<(), CoreError> {
 
 #[cfg(windows)]
 pub fn sync_dir(path: &Path) -> Result<(), CoreError> {
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .map_err(|source| CoreError::io(path, source))?;
-    directory
-        .sync_all()
-        .map_err(|source| CoreError::io(path, source))
+    match path.is_dir() {
+        true => Ok(()),
+        false => Err(CoreError::io(
+            path,
+            std::io::Error::from(std::io::ErrorKind::NotADirectory),
+        )),
+    }
 }
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("platenpus-core supports only unix and windows targets");
 
 fn suffixed(name: &str, index: usize) -> Result<String, CoreError> {
     let path = Path::new(name);
@@ -258,11 +291,7 @@ pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreErr
     let written = stream_hash(source, &destination, &mut output);
     drop(output);
     let finished = written
-        .and_then(|digest| verify_installed(&destination, &digest, &relative))
-        .and_then(|()| match read_only {
-            true => set_read_only(&destination),
-            false => Ok(()),
-        })
+        .and_then(|digest| seal(&destination, &digest, read_only, &relative))
         .and_then(|()| sync_dir(&dir));
     if let Err(error) = finished {
         discard(&destination);
@@ -271,20 +300,6 @@ pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreErr
     remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
     Ok(relative)
-}
-
-fn verify_installed(
-    destination: &Path,
-    expected: &Sha256Digest,
-    relative: &RelativeAssetPath,
-) -> Result<(), CoreError> {
-    match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
-        found if found == *expected => Ok(()),
-        found => Err(CoreError::Invariant(IssueKind::AssetHashMismatch {
-            path: relative.clone(),
-            found,
-        })),
-    }
 }
 
 pub fn remove_file_clearing_readonly(path: &Path) -> Result<(), CoreError> {
@@ -378,16 +393,27 @@ impl StagedBytes {
     }
 
     pub fn install(mut self) -> Result<(), CoreError> {
-        if staged_current(&self.destination, &self.digest, &self.relative)? {
-            remove_file_clearing_readonly(&self.temp)?;
-            self.installed = true;
-            return Ok(());
+        match asset_conflict(&self.destination, &self.digest) {
+            None => {
+                remove_file_clearing_readonly(&self.temp)?;
+                self.installed = true;
+                Ok(())
+            }
+            Some(AssetConflict::Missing) => self.seal_into_place(),
+            Some(conflict) => Err(CoreError::Asset(AssetIssue::of(
+                self.relative.clone(),
+                conflict,
+            ))),
         }
-        set_read_only(&self.temp)?;
+    }
+
+    fn seal_into_place(mut self) -> Result<(), CoreError> {
+        seal(&self.temp, &self.digest, true, &self.relative)?;
         fs::rename(&self.temp, &self.destination)
             .map_err(|source| CoreError::io(&self.destination, source))?;
         self.installed = true;
-        sync_dir(parent_of(&self.destination)?)
+        sync_dir(parent_of(&self.destination)?)?;
+        Ok(())
     }
 }
 
@@ -420,29 +446,6 @@ pub fn stage(root: &Path, directory: AssetDir, source: &Path) -> Result<StagedBy
             let _ = remove_file_clearing_readonly(&temp);
             Err(error)
         }
-    }
-}
-
-fn staged_current(
-    destination: &Path,
-    digest: &Sha256Digest,
-    relative: &RelativeAssetPath,
-) -> Result<bool, CoreError> {
-    match fs::symlink_metadata(destination) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            Err(CoreError::Invariant(IssueKind::AssetNotRegularFile {
-                path: relative.clone(),
-            }))
-        }
-        Ok(_) => match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
-            found if found == *digest => Ok(true),
-            found => Err(CoreError::Invariant(IssueKind::AssetHashMismatch {
-                path: relative.clone(),
-                found,
-            })),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(CoreError::io(destination, source)),
     }
 }
 
@@ -508,17 +511,25 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
     fs::read(path).map_err(|source| CoreError::io(path, source))
 }
 
-pub fn read_tail(path: &Path, offset: u64) -> Result<Vec<u8>, CoreError> {
-    let bytes = read_bytes(path)?;
-    let start = usize::try_from(offset)
-        .ok()
-        .filter(|start| *start <= bytes.len())
-        .ok_or_else(|| CoreError::OffsetOutOfRange {
+pub fn read_tail(path: &Path, byte_offset: u64) -> Result<Vec<u8>, CoreError> {
+    let mut file = File::open(path).map_err(|source| CoreError::io(path, source))?;
+    let length = file
+        .metadata()
+        .map_err(|source| CoreError::io(path, source))?
+        .len();
+    if byte_offset > length {
+        return Err(CoreError::OffsetOutOfRange {
             path: path.to_path_buf(),
-            offset,
-            length: bytes.len() as u64,
-        })?;
-    Ok(bytes[start..].to_vec())
+            offset: byte_offset,
+            length,
+        });
+    }
+    file.seek(SeekFrom::Start(byte_offset))
+        .map_err(|source| CoreError::io(path, source))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)
+        .map_err(|source| CoreError::io(path, source))?;
+    Ok(tail)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,23 +576,6 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     write_atomic(path, &bytes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LedgerState {
-    Present,
-    MissingInArchive,
-    Absent,
-}
-
-pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
-    if ledger_path(root).is_file() {
-        return Ok(LedgerState::Present);
-    }
-    match archive_entries(root)?.is_empty() {
-        true => Ok(LedgerState::Absent),
-        false => Ok(LedgerState::MissingInArchive),
-    }
-}
-
 pub fn archive_entries(root: &Path) -> Result<Vec<PathBuf>, CoreError> {
     let archive = archive_root(root);
     let mut entries = match fs::read_dir(&archive) {
@@ -597,17 +591,10 @@ pub fn archive_entries(root: &Path) -> Result<Vec<PathBuf>, CoreError> {
     Ok(entries)
 }
 
-pub fn require(root: &Path) -> Result<(), CoreError> {
-    match ledger_state(root)? {
-        LedgerState::Present => Ok(()),
-        LedgerState::MissingInArchive => Err(CoreError::Archive(ArchiveIssue::LedgerMissing)),
-        LedgerState::Absent => Err(CoreError::NotInitialized(root.to_path_buf())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::AssetFault;
 
     static TEMP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -740,7 +727,10 @@ mod tests {
         let staged = stage(&dir, AssetDir::Raw, &source).expect("staged");
         assert!(matches!(
             staged.install(),
-            Err(CoreError::Invariant(IssueKind::AssetNotRegularFile { .. }))
+            Err(CoreError::Asset(AssetIssue {
+                fault: AssetFault::NotRegularFile,
+                ..
+            }))
         ));
         assert_eq!(fs::read(&external).expect("external"), b"payload");
         let _ = fs::remove_dir_all(&dir);
@@ -763,6 +753,59 @@ mod tests {
                 .permissions()
                 .readonly()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_refuses_a_destination_that_disagrees_with_the_staged_bytes() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("install-conflict");
+        let source = dir.join("source.tif");
+        fs::write(&source, b"payload").expect("source");
+        let destination = dir.join("archive/raw").join(hash_bytes(b"payload").hex());
+        fs::create_dir_all(destination.parent().expect("raw")).expect("raw");
+        fs::write(&destination, b"different").expect("squatter");
+        let mut permissions = fs::metadata(&destination).expect("meta").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&destination, permissions).expect("readonly");
+        let staged = stage(&dir, AssetDir::Raw, &source).expect("staged");
+        assert!(matches!(
+            staged.install(),
+            Err(CoreError::Asset(AssetIssue {
+                fault: AssetFault::HashMismatch,
+                ..
+            }))
+        ));
+        assert_eq!(fs::read(&destination).expect("destination"), b"different");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_conflict_names_every_squatter_shape() {
+        let dir = scratch("conflict-shapes");
+        let expected = hash_bytes(b"expected");
+        let missing = dir.join("missing");
+        assert_eq!(
+            asset_conflict(&missing, &expected),
+            Some(AssetConflict::Missing)
+        );
+        let directory = dir.join("directory");
+        fs::create_dir_all(&directory).expect("directory");
+        assert_eq!(
+            asset_conflict(&directory, &expected),
+            Some(AssetConflict::NotRegularFile)
+        );
+        let mismatched = dir.join("mismatched");
+        fs::write(&mismatched, b"other").expect("mismatched");
+        assert_eq!(
+            asset_conflict(&mismatched, &expected),
+            Some(AssetConflict::HashMismatch {
+                found: hash_bytes(b"other"),
+            })
+        );
+        let matching = dir.join("matching");
+        fs::write(&matching, b"expected").expect("matching");
+        assert_eq!(asset_conflict(&matching, &expected), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

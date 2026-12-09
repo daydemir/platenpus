@@ -908,7 +908,10 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
             &boxed.root,
             ingest(&boxed.root, "other.tif", b"other bytes", "cap_ingest_01")
         ),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     assert!(boxed.report().ok);
 }
@@ -976,7 +979,10 @@ fn ingest_is_content_addressed_for_every_filename_shape() {
             &boxed.root,
             ingest(&boxed.root, "again.tif", b"other-payload", "cap_order_01")
         ),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     assert_eq!(raw_count(&boxed.root), before + 1);
     assert!(boxed.ok());
@@ -995,19 +1001,28 @@ fn a_settled_capture_retry_must_be_byte_identical() {
     different_side.side = platenpus_contracts::PhysicalSide::Back;
     assert!(matches!(
         ingest_file(&boxed.root, different_side),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     let mut different_stamp = ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict");
     different_stamp.captured_at_utc =
         platenpus_contracts::UtcTimestamp::parse("2026-12-09T08:00:00Z").expect("stamp");
     assert!(matches!(
         ingest_file(&boxed.root, different_stamp),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     let renamed = ingest(&boxed.root, "renamed.tif", payload, "cap_settled_conflict");
     assert!(matches!(
         ingest_file(&boxed.root, renamed),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     let replay = ingest_file(
         &boxed.root,
@@ -1041,7 +1056,10 @@ fn a_settled_capture_retry_rejects_a_deleted_raw_file() {
                 "cap_settled"
             )
         ),
-        Err(CoreError::Invariant(IssueKind::AssetMissing { .. }))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::AssetMissing { .. },
+            ..
+        }))
     ));
 }
 
@@ -1056,7 +1074,10 @@ fn corrupt_existing_asset_bytes_are_refused() {
             &boxed.root,
             ingest(&boxed.root, "payload.tif", b"payload", "cap_corrupt")
         ),
-        Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
+        Err(CoreError::Asset(platenpus_core::AssetIssue {
+            fault: platenpus_core::AssetFault::HashMismatch,
+            ..
+        }))
     ));
     let found = boxed.report();
     assert_eq!(
@@ -1313,9 +1334,10 @@ fn a_referenced_non_content_addressed_plane_is_reported_and_never_quarantined() 
     );
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(
-            IssueKind::NonContentAddressedAsset { .. }
-        ))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::NonContentAddressedAsset { .. },
+            ..
+        }))
     ));
     assert!(boxed.root.join("archive/raw/hand_placed.tif").is_file());
 }
@@ -1378,9 +1400,10 @@ fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
         assert!(
             matches!(
                 repaired,
-                Err(CoreError::Invariant(
-                    IssueKind::NonContentAddressedAsset { .. }
-                ))
+                Err(CoreError::Invariant(VerificationIssue {
+                    kind: IssueKind::NonContentAddressedAsset { .. },
+                    ..
+                }))
             ),
             "{label}: {repaired:?}"
         );
@@ -1416,9 +1439,10 @@ fn append_never_admits_an_unmeasured_capture() {
                 LedgerRecord::from_json(&capture.to_string()).expect("capture"),
                 &[],
             ),
-            Err(CoreError::Invariant(
-                IssueKind::UnmeasuredCaptureAppend { .. }
-            ))
+            Err(CoreError::Invariant(VerificationIssue {
+                kind: IssueKind::UnmeasuredCaptureAppend { .. },
+                ..
+            }))
         ));
     }
     assert_eq!(entry_count(&boxed.root), SEEDED);
@@ -1472,7 +1496,7 @@ fn append_rejects_dangling_render_and_assertion_revisions_before_writing() {
             LedgerRecord::from_json(&value.to_string()).expect("record"),
             &[],
         ) {
-            Err(CoreError::Invariant(kind)) => assert!(expected(&kind), "{kind:?}"),
+            Err(CoreError::Invariant(issue)) => assert!(expected(&issue.kind), "{issue:?}"),
             other => panic!("dangling revisions must be refused: {other:?}"),
         }
     }
@@ -1490,7 +1514,10 @@ fn append_rejects_self_and_non_assertion_conflicts_before_writing() {
         );
         assert!(matches!(
             append_record(&boxed.root, &text),
-            Err(CoreError::Invariant(IssueKind::DanglingConflict { .. }))
+            Err(CoreError::Invariant(VerificationIssue {
+                kind: IssueKind::DanglingConflict { .. },
+                ..
+            }))
         ));
     }
     assert_eq!(entry_count(&boxed.root), SEEDED);
@@ -1506,7 +1533,10 @@ fn logical_invalidity_in_an_existing_ledger_fails_reads_fast() {
     );
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     assert!(matches!(
         append_record(
@@ -1518,7 +1548,10 @@ fn logical_invalidity_in_an_existing_ledger_fails_reads_fast() {
                 &boxed.front_sha
             )
         ),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     let found = boxed.report();
     assert!(
@@ -1727,7 +1760,10 @@ fn a_torn_tail_with_a_logical_violation_is_refused_before_any_mutation() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
@@ -1747,7 +1783,10 @@ fn a_behind_manifest_with_a_missing_asset_is_refused_before_any_mutation() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(IssueKind::AssetMissing { .. }))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::AssetMissing { .. },
+            ..
+        }))
     ));
     assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
@@ -1767,7 +1806,10 @@ fn a_behind_manifest_with_a_corrupt_asset_is_refused_before_any_mutation() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::AssetHashMismatch { .. },
+            ..
+        }))
     ));
     assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
@@ -1867,9 +1909,10 @@ fn settled_export_uniqueness_spans_succeeded_and_reconciled() {
             ),
             &[],
         ),
-        Err(CoreError::Invariant(
-            IssueKind::DuplicateSettledExport { .. }
-        ))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateSettledExport { .. },
+            ..
+        }))
     ));
     let other_side = record_value(&platenpus_fixtures::export(
         "exp_gp_p2_back",
@@ -2357,7 +2400,10 @@ fn append_retries_idempotently_and_rejects_a_conflicting_payload() {
             &boxed.root,
             &geometry("geom_idem_rev1", 1, "item_other", &boxed.front_sha)
         ),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
     assert_eq!(entry_count(&boxed.root), SEEDED + 1);
     assert!(boxed.report().ok);
@@ -2432,7 +2478,10 @@ fn settled_capture_retry_with_a_different_pass_index_is_rejected() {
                 "cap_settled_pass",
             )
         ),
-        Err(CoreError::Invariant(IssueKind::DuplicateId))
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
     ));
 }
 
@@ -2682,9 +2731,10 @@ fn a_sidecar_in_the_wrong_directory_is_refused_by_append_and_verify() {
                     LedgerRecord::from_json(&value.to_string()).expect("render"),
                     &[],
                 ),
-                Err(CoreError::Invariant(
-                    IssueKind::NonContentAddressedAsset { .. }
-                ))
+                Err(CoreError::Invariant(VerificationIssue {
+                    kind: IssueKind::NonContentAddressedAsset { .. },
+                    ..
+                }))
             ),
             "{kind}"
         );
@@ -2971,4 +3021,137 @@ fn a_read_only_orphan_is_quarantined_portably() {
         b"read-only-orphan-bytes"
     );
     assert!(boxed.report().ok);
+}
+
+fn export_attachment_value(payload: &Sha256Digest) -> serde_json::Value {
+    let mut value = record_value(&export_record(
+        "exp_retry_rev1",
+        1,
+        "item_P1",
+        1,
+        1,
+        Vec::new(),
+    ));
+    value["payload_sha256"] = serde_json::json!(payload);
+    value["retained_payload_path"] = serde_json::json!(format!("export_spool/{}", payload.hex()));
+    value["status"] = serde_json::json!("uncertain_lost_ack");
+    value["remote_id"] = serde_json::Value::Null;
+    value
+}
+
+fn export_attachment_record(payload: &Sha256Digest) -> LedgerRecord {
+    LedgerRecord::from_json(&export_attachment_value(payload).to_string()).expect("export")
+}
+
+#[test]
+fn a_settled_attachment_retry_fails_fast_on_missing_mismatched_or_unreferenced_bytes() {
+    let boxed = WorkedBox::seeded("settled-attach-retry");
+    let payload_sha = digest_of(platenpus_fixtures::PAYLOAD_BYTES);
+    let record = export_attachment_record(&payload_sha);
+    let payload = platenpus_fixtures::sidecar_source(
+        &boxed.root,
+        "payload.jpg",
+        platenpus_fixtures::PAYLOAD_BYTES,
+    );
+    let attachment = [Attachment::new(SidecarDir::ExportSpool, &payload)];
+    append(&boxed.root, record.clone(), &attachment).expect("first append");
+    let settled = append(&boxed.root, record.clone(), &attachment).expect("idempotent retry");
+    assert_eq!(
+        settled.record_raw().get(),
+        record.to_raw().expect("raw").get()
+    );
+    assert_eq!(entry_count(&boxed.root), SEEDED + 1);
+
+    let missing = boxed.root.join("missing-payload.jpg");
+    let retried = append(
+        &boxed.root,
+        record.clone(),
+        &[Attachment::new(SidecarDir::ExportSpool, &missing)],
+    );
+    assert!(matches!(retried, Err(CoreError::Io { .. })), "{retried:?}");
+
+    let forged_bytes = b"forged-payload-bytes";
+    let forged =
+        platenpus_fixtures::sidecar_source(&boxed.root, "forged-payload.jpg", forged_bytes);
+    let forged_record = export_attachment_record(&digest_of(forged_bytes));
+    let retried = append(
+        &boxed.root,
+        forged_record,
+        &[Attachment::new(SidecarDir::ExportSpool, &forged)],
+    );
+    assert!(
+        matches!(
+            &retried,
+            Err(CoreError::Invariant(VerificationIssue {
+                record_id,
+                kind: IssueKind::DuplicateId,
+            })) if record_id.as_str() == "exp_retry_rev1"
+        ),
+        "{retried:?}"
+    );
+
+    let retried = append(
+        &boxed.root,
+        record.clone(),
+        &[Attachment::new(SidecarDir::Preview, &payload)],
+    );
+    let unreferenced = format!("preview/{}", payload_sha.hex());
+    assert!(
+        matches!(
+            &retried,
+            Err(CoreError::Invariant(VerificationIssue {
+                record_id,
+                kind: IssueKind::UnreferencedAttachment { path },
+            })) if record_id.as_str() == "exp_retry_rev1" && path.as_str() == unreferenced
+        ),
+        "{retried:?}"
+    );
+
+    assert_eq!(entry_count(&boxed.root), SEEDED + 1);
+    assert!(boxed.report().ok);
+    assert_eq!(
+        std::fs::read(
+            boxed
+                .root
+                .join("archive")
+                .join(format!("export_spool/{}", payload_sha.hex()))
+        )
+        .expect("stored"),
+        platenpus_fixtures::PAYLOAD_BYTES
+    );
+}
+
+#[test]
+fn an_undecodable_linked_entry_never_counts_as_an_anchor() {
+    let boxed = WorkedBox::seeded("undecodable-anchor");
+    let future = geometry("geom_future_rev1", 1, "item_P4", &boxed.front_sha)
+        .replace("\"item_geometry.v1\"", "\"item_geometry.v9\"");
+    let previous = boxed
+        .entries()
+        .last()
+        .map(|entry| entry.entry_sha256().clone());
+    let entry = LedgerEntry::seal_raw(
+        previous,
+        serde_json::value::RawValue::from_string(future).expect("raw"),
+    );
+    let anchor = entry.entry_sha256().clone();
+    boxed.sealed(&entry);
+
+    let found = verify(&boxed.root, Some(anchor)).expect("verify");
+    assert_eq!(found.record_count, SEEDED);
+    assert_eq!(found.record_count, found.records_checked);
+    assert!(!found.anchored, "{found:?}");
+    assert!(
+        found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::AnchorMissing { .. })),
+        "{found:?}"
+    );
+    assert!(
+        found.archive_issues.iter().any(
+            |issue| matches!(issue, ArchiveIssue::UnparseableEntry { line } if *line == SEEDED + 1)
+        ),
+        "{found:?}"
+    );
 }

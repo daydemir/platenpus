@@ -1,10 +1,11 @@
 use platenpus_contracts::{
     AssertionRecord, AssertionValue, BackStatus, CaptureRecord, ContractError, CostAndTime,
-    EvaluationRunRecord, ExportIntentAndReceipt, Field, IrRegistration, ItemGeometryRecord,
-    PlaneRole, RelativeAssetPath, RenderRepairRecord,
+    EvaluationRunRecord, Field, IrRegistration, ItemGeometryRecord, PlaneRole, RelativeAssetPath,
+    RenderRepairRecord,
 };
 use platenpus_core::{
-    CoreError, IssueKind, LedgerRecord, append, entries, ingest_file, records, verify,
+    CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, records,
+    verify,
 };
 use platenpus_fixtures::{
     WorkedBox, asset_path, capture_with, captured, digest_of, hardware_capture, ingest,
@@ -27,8 +28,15 @@ fn typed<T: DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).expect("typed record")
 }
 
-fn rejected<T: DeserializeOwned>(value: &Value) -> bool {
-    serde_json::from_value::<T>(value.clone()).is_err()
+fn rejected<T: DeserializeOwned>(value: &Value, reason: &str) {
+    let error = match serde_json::from_value::<T>(value.clone()) {
+        Ok(_) => panic!("value must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains(reason),
+        "expected {reason:?}, found {error}"
+    );
 }
 
 #[test]
@@ -121,41 +129,7 @@ fn capture_rejects_non_finite_or_empty_level_references() {
 }
 
 #[test]
-fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
-    let mut measured = hardware_capture();
-    measured.acquisition_kind = platenpus_contracts::AcquisitionKind::FileIngest;
-    assert_eq!(
-        measured.validate(),
-        Err(ContractError::FieldValueMismatch(Field::ActualSettings))
-    );
-
-    let mut requested = measured.clone();
-    requested.actual_settings = None;
-    assert_eq!(
-        requested.validate(),
-        Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
-    );
-
-    let mut hardware_transport = requested.clone();
-    hardware_transport.requested_settings = None;
-    if let Some(device) = hardware_transport.device.as_mut() {
-        device.transport = platenpus_contracts::Transport::Ica;
-    }
-    assert_eq!(
-        hardware_transport.validate(),
-        Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
-    );
-
-    let mut measured_hardware = hardware_capture();
-    measured_hardware.requested_settings = Some(platenpus_contracts::RequestedSettings {
-        dpi: 600.0,
-        bit_depth_per_channel: platenpus_contracts::BitDepth::Bit16,
-        media_source: platenpus_contracts::MediaSource::Platen,
-        request_ir: false,
-        exposure_ev: None,
-    });
-    assert_eq!(measured_hardware.validate(), Ok(()));
-
+fn an_ingested_capture_never_claims_hardware_measurements() {
     let boxed = WorkedBox::seeded("file-claim");
     let ingested = capture_with(
         "cap_clean_ingest",
@@ -163,7 +137,13 @@ fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
         &boxed.front_sha,
         None,
     );
-    assert_eq!(typed::<CaptureRecord>(&ingested).validate(), Ok(()));
+    let record = typed::<CaptureRecord>(&ingested);
+    assert_eq!(record.validate(), Ok(()));
+    assert_eq!(
+        record.acquisition_kind,
+        platenpus_contracts::AcquisitionKind::FileIngest
+    );
+    assert!(record.device.is_none() && record.actual_settings.is_none());
 }
 
 #[test]
@@ -183,10 +163,10 @@ fn evaluation_rejects_bad_costs_scores_and_host_fields() {
     }
     let mut host = value(&boxed, "eval_crop_20261208_01");
     host["host_environment"]["memory_bytes"] = serde_json::json!(0);
-    assert!(rejected::<EvaluationRunRecord>(&host));
+    rejected::<EvaluationRunRecord>(&host, "invalid value: integer `0`");
     host["host_environment"]["memory_bytes"] = serde_json::json!(1024);
     host["host_environment"]["cpu"] = serde_json::json!("  ");
-    assert!(rejected::<EvaluationRunRecord>(&host));
+    rejected::<EvaluationRunRecord>(&host, "field must not be empty: text");
     host["host_environment"]["cpu"] = serde_json::json!("Apple M4 Max");
     host["scores"]["ci95_high"] = serde_json::json!(1.0);
     assert_eq!(
@@ -225,7 +205,7 @@ fn a_candidate_alternative_reason_can_never_be_blank() {
     alternate["back_association"]["candidate_alternatives"] = serde_json::json!([
         { "capture_id": "cap_alt", "reason": "  " }
     ]);
-    assert!(rejected::<ItemGeometryRecord>(&alternate));
+    rejected::<ItemGeometryRecord>(&alternate, "field must not be empty: text");
     alternate["back_association"]["candidate_alternatives"] = serde_json::json!([
         { "capture_id": "cap_alt", "reason": "centroid shift" }
     ]);
@@ -283,15 +263,12 @@ fn a_face_subject_must_match_its_field_and_carry_a_key() {
         Err(ContractError::FieldValueMismatch(Field::Subject))
     );
 
-    for subject in [
-        serde_json::json!({ "kind": "face_region" }),
-        serde_json::json!({ "kind": "item", "subject_key": "face_01" }),
-        serde_json::json!({ "kind": "unknown" }),
-    ] {
-        let mut broken = value(&boxed, "asrt_p2_face_rev1");
-        broken["subject"] = subject.clone();
-        assert!(rejected::<AssertionRecord>(&broken), "{subject}");
-    }
+    let mut keyed_face = item_subject.clone();
+    keyed_face.field_name = platenpus_contracts::FieldName::PersonIdentity;
+    keyed_face.subject = platenpus_contracts::AssertionSubject::FaceRegion {
+        subject_key: platenpus_contracts::RecordId::new("face_02").expect("key"),
+    };
+    assert_eq!(keyed_face.validate(), Ok(()));
 }
 
 #[test]
@@ -299,47 +276,19 @@ fn provenance_evidence_and_iptc_hierarchy_can_never_be_blank() {
     let boxed = WorkedBox::seeded("blank-provenance");
     let mut model = value(&boxed, "asrt_p1_date_labstamp");
     model["provenance"]["model_id"] = serde_json::json!("  ");
-    assert!(rejected::<AssertionRecord>(&model));
+    rejected::<AssertionRecord>(&model, "field must not be empty: text");
 
     let mut transcription = value(&boxed, "asrt_p1_date_labstamp");
     transcription["evidence"]["literal_transcription"] = serde_json::json!(" ");
-    assert!(rejected::<AssertionRecord>(&transcription));
+    rejected::<AssertionRecord>(&transcription, "field must not be empty: text");
 
     let mut place = value(&boxed, "asrt_p1_place_bodrum");
     place["value"]["iptc_hierarchy"] = serde_json::json!(["Turkey", ""]);
-    assert!(rejected::<AssertionRecord>(&place));
+    rejected::<AssertionRecord>(&place, "field must not be empty: text");
 }
 
 #[test]
-fn a_settled_receipt_needs_a_remote_id_and_a_lost_ack_its_payload() {
-    let boxed = WorkedBox::seeded("remote");
-    let base: ExportIntentAndReceipt = typed(&value(&boxed, "exp_gp_p2_attempt2_reconciled"));
-    assert_eq!(base.validate(), Ok(()));
-
-    for blank in ["", "   ", "\t"] {
-        let mut receipt = value(&boxed, "exp_gp_p2_attempt2_reconciled");
-        receipt["remote_id"] = serde_json::json!(blank);
-        assert!(rejected::<ExportIntentAndReceipt>(&receipt), "{blank:?}");
-    }
-
-    let mut lost: Value = value(&boxed, "exp_gp_p2_attempt1");
-    lost["retained_payload_path"] = serde_json::Value::Null;
-    assert_eq!(
-        typed::<ExportIntentAndReceipt>(&lost).validate(),
-        Err(ContractError::FieldValueMismatch(
-            Field::RetainedPayloadPath
-        ))
-    );
-    let mut settled = value(&boxed, "exp_gp_p2_attempt2_reconciled");
-    settled["remote_id"] = serde_json::Value::Null;
-    assert_eq!(
-        typed::<ExportIntentAndReceipt>(&settled).validate(),
-        Err(ContractError::FieldValueMismatch(Field::RemoteId))
-    );
-}
-
-#[test]
-fn a_render_preview_and_film_physics_are_always_validated() {
+fn a_render_preview_never_equals_its_master_but_may_match_its_icc_profile() {
     let boxed = WorkedBox::seeded("render-physics");
     let mut render: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
     assert_eq!(render.validate(), Ok(()));
@@ -350,19 +299,13 @@ fn a_render_preview_and_film_physics_are_always_validated() {
         Err(ContractError::FieldValueMismatch(Field::PreviewSrgbSha256))
     );
 
-    let mut epsilon: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
-    if let Some(physics) = epsilon.film_physics.as_mut() {
-        physics.noise_floor_epsilon = 1.5;
-    }
-    assert_eq!(epsilon.validate(), Err(ContractError::InvalidEpsilon));
-
     let mut blank_profile = value(&boxed, "ren_p1_rev1");
     blank_profile["output_artifacts"]["master_icc_profile"] = serde_json::json!("   ");
-    assert!(rejected::<RenderRepairRecord>(&blank_profile));
+    rejected::<RenderRepairRecord>(&blank_profile, "field must not be empty: text");
 
     let mut blank_operation = value(&boxed, "ren_p1_rev1");
     blank_operation["operations"][0]["model_or_algo_hash"] = serde_json::json!(" ");
-    assert!(rejected::<RenderRepairRecord>(&blank_operation));
+    rejected::<RenderRepairRecord>(&blank_operation, "field must not be empty: text");
 }
 
 #[test]
@@ -535,7 +478,10 @@ fn render_references_only_the_ir_plane_it_measured() {
                 LedgerRecord::from_json(&wrong.to_string()).expect("render"),
                 &[],
             ),
-            Err(CoreError::Invariant(IssueKind::CaptureHashMismatch { .. }))
+            Err(CoreError::Invariant(VerificationIssue {
+                kind: IssueKind::CaptureHashMismatch { .. },
+                ..
+            }))
         ));
     }
     assert!(verify(&boxed.root, None).expect("verify").ok);

@@ -454,7 +454,7 @@ impl Chain {
     pub fn valid_hashes(&self) -> Vec<Sha256Digest> {
         self.lines
             .iter()
-            .take_while(|line| line.linked)
+            .take_while(|line| line.linked && line.decoded().is_some())
             .filter_map(|line| line.entry())
             .map(|entry| entry.entry_sha256().clone())
             .collect()
@@ -568,7 +568,10 @@ impl Chain {
         damage
             .iter()
             .all(|issue| matches!(issue, ArchiveIssue::UnterminatedLedgerTail { .. }))
-            && self.lines.iter().all(|line| line.linked)
+            && self
+                .lines
+                .iter()
+                .all(|line| line.linked && line.decoded().is_some())
     }
 }
 

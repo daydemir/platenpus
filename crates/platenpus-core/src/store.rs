@@ -81,6 +81,31 @@ pub struct RepairReceipt {
     pub quarantined_assets: Vec<RelativeAssetPath>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerState {
+    Present,
+    MissingInArchive,
+    Absent,
+}
+
+pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
+    if fsx::ledger_path(root).is_file() {
+        return Ok(LedgerState::Present);
+    }
+    match fsx::archive_entries(root)?.is_empty() {
+        true => Ok(LedgerState::Absent),
+        false => Ok(LedgerState::MissingInArchive),
+    }
+}
+
+pub fn require(root: &Path) -> Result<(), CoreError> {
+    match ledger_state(root)? {
+        LedgerState::Present => Ok(()),
+        LedgerState::MissingInArchive => Err(CoreError::Archive(ArchiveIssue::LedgerMissing)),
+        LedgerState::Absent => Err(CoreError::NotInitialized(root.to_path_buf())),
+    }
+}
+
 pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
     reject_existing(root)?;
     let _lock = fsx::ArchiveLock::create_for_init(root)?;
@@ -112,7 +137,7 @@ fn reject_existing(root: &Path) -> Result<(), CoreError> {
 
 pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
-    fsx::require(root)?;
+    require(root)?;
     let chain = preflighted(root)?;
     summarise(root, &chain)
 }
@@ -147,19 +172,23 @@ fn audited<'a>(
 fn fail_fast(issues: Vec<VerificationIssue>) -> Result<(), CoreError> {
     match issues.into_iter().next() {
         None => Ok(()),
-        Some(issue) => Err(CoreError::Invariant(issue.kind)),
+        Some(issue) => Err(CoreError::Invariant(issue)),
     }
+}
+
+fn invariant(record_id: &platenpus_contracts::RecordId, kind: IssueKind) -> CoreError {
+    CoreError::Invariant(VerificationIssue::new(record_id.clone(), kind))
 }
 
 pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
-    fsx::require(root)?;
+    require(root)?;
     preflighted(root).map(|chain| chain.entries().cloned().collect())
 }
 
 pub fn records(root: &Path) -> Result<Vec<LedgerRecord>, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
-    fsx::require(root)?;
+    require(root)?;
     preflighted(root).map(|chain| chain.records().into_iter().cloned().collect())
 }
 
@@ -170,9 +199,9 @@ fn preflighted(root: &Path) -> Result<Chain, CoreError> {
 }
 
 fn locked(root: &Path) -> Result<fsx::ArchiveLock, CoreError> {
-    fsx::require(root)?;
+    require(root)?;
     let lock = fsx::ArchiveLock::acquire(root)?;
-    fsx::require(root)?;
+    require(root)?;
     Ok(lock)
 }
 
@@ -199,21 +228,24 @@ pub fn append(
     let record = record.validated().map_err(CoreError::Contract)?;
     let (_lock, chain, audit) = locked_and_preflighted(root)?;
     if let LedgerRecord::Capture(capture) = &record {
-        return Err(CoreError::Invariant(IssueKind::UnmeasuredCaptureAppend {
-            capture_id: capture.id.clone(),
-        }));
-    }
-    if let Some(receipt) = settled(root, &chain, &record)? {
-        return Ok(receipt);
+        return Err(invariant(
+            &capture.id,
+            IssueKind::UnmeasuredCaptureAppend {
+                capture_id: capture.id.clone(),
+            },
+        ));
     }
     let staged = attachments
         .iter()
         .map(|attachment| stage(root, &attachment.path, attachment.dir.asset_dir()))
         .collect::<Result<Vec<_>, _>>()?;
-    admit(&chain, &record)?;
     let staged_refs = staged_refs(&staged);
-    check_assets(root, &record, &staged_refs)?;
     require_attached(&record, &staged_refs)?;
+    check_assets(root, &record, &staged_refs)?;
+    if let Some(receipt) = settled(root, &chain, &record)? {
+        return Ok(receipt);
+    }
+    admit(&chain, &record)?;
     for asset in staged {
         asset.install()?;
     }
@@ -227,9 +259,10 @@ fn require_attached(
     let referenced = crate::verify::referenced_paths([record]);
     match staged.iter().find(|(path, _)| !referenced.contains(path)) {
         None => Ok(()),
-        Some((path, _)) => Err(CoreError::Invariant(IssueKind::UnreferencedAttachment {
-            path: path.clone(),
-        })),
+        Some((path, _)) => Err(invariant(
+            record.id(),
+            IssueKind::UnreferencedAttachment { path: path.clone() },
+        )),
     }
 }
 
@@ -269,7 +302,7 @@ fn settled(
         return Ok(None);
     };
     if entry.record_raw().get() != raw.get() {
-        return Err(CoreError::Invariant(IssueKind::DuplicateId));
+        return Err(invariant(record.id(), IssueKind::DuplicateId));
     }
     existing.validate().map_err(CoreError::Contract)?;
     check_assets(root, existing, &[])?;
@@ -289,7 +322,7 @@ fn check_assets(
 ) -> Result<(), CoreError> {
     match crate::verify::asset_issues(root, record, staged).1.first() {
         None => Ok(()),
-        Some(issue) => Err(CoreError::Invariant(issue.clone())),
+        Some(kind) => Err(invariant(record.id(), kind.clone())),
     }
 }
 
@@ -586,10 +619,10 @@ impl Attachment {
 
 pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationReport, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
-    match fsx::ledger_state(root)? {
-        fsx::LedgerState::Present => {}
-        fsx::LedgerState::MissingInArchive => return Ok(crate::verify::ledger_missing()),
-        fsx::LedgerState::Absent => return Err(CoreError::NotInitialized(root.to_path_buf())),
+    match ledger_state(root)? {
+        LedgerState::Present => {}
+        LedgerState::MissingInArchive => return Ok(crate::verify::ledger_missing()),
+        LedgerState::Absent => return Err(CoreError::NotInitialized(root.to_path_buf())),
     }
     let chain = read_chain(root)?;
     Ok(crate::verify::verify(root, &chain, anchor))

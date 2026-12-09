@@ -1,8 +1,9 @@
-use platenpus_contracts::ContractError;
+use platenpus_contracts::{ContractError, RelativeAssetPath};
 use serde::Serialize;
 use std::path::PathBuf;
 
-use crate::verify::{ArchiveIssue, IssueKind};
+use crate::fsx::AssetConflict;
+use crate::verify::{ArchiveIssue, VerificationIssue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,12 +14,42 @@ pub enum ErrorKind {
     LockMissing,
     Archive,
     Invariant,
+    Asset,
     UnknownContract,
     NonUtf8Path,
     OffsetOutOfRange,
     Contract,
     Json,
     Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssetFault {
+    Missing,
+    NotRegularFile,
+    Unreadable,
+    HashMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssetIssue {
+    pub path: RelativeAssetPath,
+    pub fault: AssetFault,
+}
+
+impl AssetIssue {
+    pub fn of(path: RelativeAssetPath, conflict: AssetConflict) -> Self {
+        Self {
+            path,
+            fault: match conflict {
+                AssetConflict::Missing => AssetFault::Missing,
+                AssetConflict::NotRegularFile => AssetFault::NotRegularFile,
+                AssetConflict::Unreadable { .. } => AssetFault::Unreadable,
+                AssetConflict::HashMismatch { .. } => AssetFault::HashMismatch,
+            },
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -34,7 +65,9 @@ pub enum CoreError {
     #[error("archive integrity failure: {0}")]
     Archive(ArchiveIssue),
     #[error("record would break a verified archive invariant: {0}")]
-    Invariant(IssueKind),
+    Invariant(VerificationIssue),
+    #[error("stored asset {0:?}")]
+    Asset(AssetIssue),
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),
     #[error("path is not valid UTF-8: {0}")]
@@ -56,6 +89,15 @@ pub enum CoreError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorDetail<'a> {
+    Issue(&'a VerificationIssue),
+    AssetIssue(&'a AssetIssue),
+    ArchiveIssue(&'a ArchiveIssue),
+    Contract(&'a ContractError),
+}
+
 impl CoreError {
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
@@ -72,6 +114,7 @@ impl CoreError {
             Self::LockMissing(_) => ErrorKind::LockMissing,
             Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
+            Self::Asset(_) => ErrorKind::Asset,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,
             Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
             Self::OffsetOutOfRange { .. } => ErrorKind::OffsetOutOfRange,
@@ -81,23 +124,12 @@ impl CoreError {
         }
     }
 
-    pub const fn issue(&self) -> Option<&IssueKind> {
+    pub const fn detail(&self) -> Option<ErrorDetail<'_>> {
         match self {
-            Self::Invariant(issue) => Some(issue),
-            _ => None,
-        }
-    }
-
-    pub const fn archive_issue(&self) -> Option<&ArchiveIssue> {
-        match self {
-            Self::Archive(issue) => Some(issue),
-            _ => None,
-        }
-    }
-
-    pub const fn contract(&self) -> Option<&ContractError> {
-        match self {
-            Self::Contract(error) => Some(error),
+            Self::Invariant(issue) => Some(ErrorDetail::Issue(issue)),
+            Self::Asset(issue) => Some(ErrorDetail::AssetIssue(issue)),
+            Self::Archive(issue) => Some(ErrorDetail::ArchiveIssue(issue)),
+            Self::Contract(error) => Some(ErrorDetail::Contract(error)),
             _ => None,
         }
     }
