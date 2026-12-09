@@ -4,6 +4,7 @@ use platenpus_contracts::{
     Sha256Digest,
 };
 use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::path::Path;
@@ -209,20 +210,49 @@ fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -
     buffer
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct JsonRecord(Box<RawValue>);
+
+impl JsonRecord {
+    pub fn new(raw: Box<RawValue>) -> Self {
+        Self(raw)
+    }
+
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn as_raw(&self) -> &RawValue {
+        &self.0
+    }
+}
+
+impl Serialize for JsonRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Box::<RawValue>::deserialize(deserializer).map(Self)
+    }
+}
+
+impl PartialEq for JsonRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for JsonRecord {}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerEntry {
     prev_entry_sha256: Option<Sha256Digest>,
     entry_sha256: Sha256Digest,
-    record: Box<RawValue>,
-}
-
-impl PartialEq for LedgerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.prev_entry_sha256 == other.prev_entry_sha256
-            && self.entry_sha256 == other.entry_sha256
-            && self.record.get() == other.record.get()
-    }
+    record: JsonRecord,
 }
 
 impl LedgerEntry {
@@ -234,7 +264,7 @@ impl LedgerEntry {
         Ok(Self {
             entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &raw)),
             prev_entry_sha256,
-            record: raw,
+            record: JsonRecord::new(raw),
         })
     }
 
@@ -247,11 +277,14 @@ impl LedgerEntry {
     }
 
     pub fn record_raw(&self) -> &RawValue {
-        &self.record
+        self.record.as_raw()
     }
 
     pub fn self_hashed(&self) -> bool {
-        fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record)) == self.entry_sha256
+        fsx::hash_bytes(&chain_preimage(
+            &self.prev_entry_sha256,
+            self.record.as_raw(),
+        )) == self.entry_sha256
     }
 }
 
@@ -326,7 +359,10 @@ pub fn read_manifest_state(root: &Path) -> ManifestState {
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             return ManifestState::Missing;
         }
-        Err(error) => return ManifestState::Unreadable(UnreadableCause::of(&error)),
+        Err(CoreError::Io { source, .. }) => {
+            return ManifestState::Unreadable(UnreadableCause::of(&source));
+        }
+        Err(_) => return ManifestState::Unreadable(UnreadableCause::InvalidJson),
     };
     let probe: ManifestVersionProbe = match serde_json::from_slice(&bytes) {
         Ok(probe) => probe,
@@ -400,14 +436,6 @@ pub struct Chain {
 impl Chain {
     pub fn depth(&self) -> usize {
         self.lines.len()
-    }
-
-    pub(crate) fn is_linked_for_manifest(&self) -> bool {
-        !self
-            .damage()
-            .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
-            && self.lines.iter().all(|line| line.linked)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
@@ -492,7 +520,7 @@ impl Chain {
         }
     }
 
-    pub fn manifest_issue(&self, chain_valid: bool) -> Option<ArchiveIssue> {
+    pub fn manifest_issue(&self) -> Option<ArchiveIssue> {
         let hashes = self.hashes();
         match &self.manifest {
             ManifestState::Missing => Some(ArchiveIssue::ManifestMissing),
@@ -507,7 +535,7 @@ impl Chain {
             }
             ManifestState::Parsed(manifest) => match manifest.relation(&hashes) {
                 ManifestRelation::Current => None,
-                ManifestRelation::Behind if chain_valid => {
+                ManifestRelation::Behind if self.is_linked() => {
                     Some(ArchiveIssue::ManifestBehindLedger {
                         manifest_seq: manifest.record_count,
                         ledger_seq: hashes.len(),
@@ -523,6 +551,14 @@ impl Chain {
                 }
             },
         }
+    }
+
+    fn is_linked(&self) -> bool {
+        !self
+            .damage()
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
+            && self.lines.iter().all(|line| line.linked)
     }
 }
 
@@ -579,7 +615,7 @@ fn chain_line(
             let previous_matches =
                 !anchored || entry.prev_entry_sha256.as_ref() == previous.as_ref();
             let linked = previous_matches && entry.self_hashed();
-            let record = LedgerRecord::from_json(entry.record.get()).ok();
+            let record = LedgerRecord::from_json(entry.record_raw().get()).ok();
             *previous = Some(entry.entry_sha256.clone());
             ChainLine {
                 number,

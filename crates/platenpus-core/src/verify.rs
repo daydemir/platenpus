@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::ledger::{CaptureReference, Chain, ReferenceCheck};
-use crate::{CoreError, LedgerRecord, fsx};
+use crate::{LedgerRecord, fsx};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerificationIssue {
     pub record_id: RecordId,
@@ -38,17 +38,11 @@ impl IoErrorKind {
 pub enum UnreadableCause {
     Io(IoErrorKind),
     InvalidJson,
-    NonUtf8Name,
 }
 
 impl UnreadableCause {
-    pub fn of(error: &CoreError) -> Self {
-        match error {
-            CoreError::Json(_) => Self::InvalidJson,
-            CoreError::NonUtf8Path(_) => Self::NonUtf8Name,
-            CoreError::Io { source, .. } => Self::Io(IoErrorKind::of(source.kind())),
-            _ => Self::Io(IoErrorKind::Other),
-        }
+    pub fn of(error: &std::io::Error) -> Self {
+        Self::Io(IoErrorKind::of(error.kind()))
     }
 }
 
@@ -141,6 +135,8 @@ pub enum ArchiveIssue {
     UnexpectedEntry { path: RelativeAssetPath },
     #[error("unexpected archive directory: {path}")]
     UnexpectedDirectory { path: RelativeAssetPath },
+    #[error("archive entry name is not portable: {path_lossy}")]
+    NonPortableEntry { path_lossy: String },
     #[error("archive directory is unreadable: {cause:?}")]
     ArchiveUnreadable { cause: UnreadableCause },
 }
@@ -336,8 +332,8 @@ impl LogicalAudit {
             }
             LedgerRecord::Evaluation(_) => self.evaluation_runs += 1,
         }
-        for (path, sha256) in asset_refs(record) {
-            if !fsx::is_content_addressed(&path, &sha256) {
+        for (dir, path, sha256) in asset_refs(record) {
+            if !content_addressed(dir, &path, &sha256) {
                 issues.push(VerificationIssue::new(
                     id.clone(),
                     IssueKind::NonContentAddressedAsset { path },
@@ -586,7 +582,7 @@ pub(crate) fn verify(
     let mut audit = LogicalAudit::default();
     let mut issues = Vec::new();
     let mut archive_issues = chain.damage();
-    if let Some(issue) = chain.manifest_issue(chain.is_linked_for_manifest()) {
+    if let Some(issue) = chain.manifest_issue() {
         archive_issues.push(issue);
     }
     if let Some(anchor) = anchor
@@ -609,28 +605,43 @@ pub(crate) fn verify(
         issues.extend(checked.issues);
     }
     issues.extend(audit.final_issues());
-    match stray_assets(root, &referenced_paths(records.iter().copied())) {
-        Ok(scan) => {
-            archive_issues.extend(
-                scan.orphans
-                    .into_iter()
-                    .map(|path| ArchiveIssue::OrphanAsset { path }),
-            );
-            archive_issues.extend(
-                scan.unexpected
-                    .into_iter()
-                    .map(|path| ArchiveIssue::UnexpectedDirectory { path }),
-            );
-            archive_issues.extend(
-                scan.unexpected_entries
-                    .into_iter()
-                    .map(|path| ArchiveIssue::UnexpectedEntry { path }),
-            );
+    let scan = stray_assets(root, &referenced_paths(records.iter().copied()));
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(error) => {
+            archive_issues.push(ArchiveIssue::ArchiveUnreadable {
+                cause: UnreadableCause::of(&error),
+            });
+            return VerificationReport {
+                ok: false,
+                records_checked: records.len(),
+                assets_checked,
+                logical_items_checked: audit.item_count(),
+                archive_issues,
+                issues,
+            };
         }
-        Err(error) => archive_issues.push(ArchiveIssue::ArchiveUnreadable {
-            cause: UnreadableCause::of(&error),
-        }),
-    }
+    };
+    archive_issues.extend(
+        scan.orphans
+            .into_iter()
+            .map(|path| ArchiveIssue::OrphanAsset { path }),
+    );
+    archive_issues.extend(
+        scan.unexpected
+            .into_iter()
+            .map(|path| ArchiveIssue::UnexpectedDirectory { path }),
+    );
+    archive_issues.extend(
+        scan.unexpected_entries
+            .into_iter()
+            .map(|path| ArchiveIssue::UnexpectedEntry { path }),
+    );
+    archive_issues.extend(
+        scan.non_portable
+            .into_iter()
+            .map(|path_lossy| ArchiveIssue::NonPortableEntry { path_lossy }),
+    );
     let ok = issues.is_empty() && archive_issues.is_empty();
     VerificationReport {
         ok,
@@ -647,28 +658,30 @@ pub(crate) fn referenced_paths<'a>(
 ) -> BTreeSet<RelativeAssetPath> {
     records
         .into_iter()
-        .flat_map(|record| asset_refs(record).into_iter().map(|(path, _)| path))
+        .flat_map(|record| asset_refs(record).into_iter().map(|(_, path, _)| path))
         .collect()
 }
 
-fn asset_refs(record: &LedgerRecord) -> Vec<(RelativeAssetPath, Sha256Digest)> {
+fn asset_refs(record: &LedgerRecord) -> Vec<(fsx::AssetDir, RelativeAssetPath, Sha256Digest)> {
     match record {
         LedgerRecord::Capture(capture) => capture
             .channel_planes
             .iter()
-            .map(|plane| (plane.path.clone(), plane.sha256.clone()))
-            .chain(
-                capture
-                    .icc_profile_ref
-                    .iter()
-                    .map(|profile| (profile.path.clone(), profile.sha256.clone())),
-            )
+            .map(|plane| (fsx::AssetDir::Raw, plane.path.clone(), plane.sha256.clone()))
+            .chain(capture.icc_profile_ref.iter().map(|profile| {
+                (
+                    fsx::AssetDir::Profiles,
+                    profile.path.clone(),
+                    profile.sha256.clone(),
+                )
+            }))
             .collect(),
         LedgerRecord::Render(render) => render
             .preview_path
             .iter()
             .map(|path| {
                 (
+                    fsx::AssetDir::Preview,
                     path.clone(),
                     render.output_artifacts.preview_srgb_sha256.clone(),
                 )
@@ -677,7 +690,13 @@ fn asset_refs(record: &LedgerRecord) -> Vec<(RelativeAssetPath, Sha256Digest)> {
         LedgerRecord::Export(receipt) => receipt
             .retained_payload_path
             .iter()
-            .map(|path| (path.clone(), receipt.payload_sha256.clone()))
+            .map(|path| {
+                (
+                    fsx::AssetDir::ExportSpool,
+                    path.clone(),
+                    receipt.payload_sha256.clone(),
+                )
+            })
             .collect(),
         LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {
             Vec::new()
@@ -685,10 +704,25 @@ fn asset_refs(record: &LedgerRecord) -> Vec<(RelativeAssetPath, Sha256Digest)> {
     }
 }
 
+fn content_addressed(
+    expected_dir: fsx::AssetDir,
+    path: &RelativeAssetPath,
+    sha256: &Sha256Digest,
+) -> bool {
+    expected_dir
+        .relative_path(sha256)
+        .is_ok_and(|expected| expected == *path)
+}
+
 pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
     asset_refs(record)
         .into_iter()
-        .find_map(|(path, sha256)| digest_issue(root, &path, &sha256))
+        .find_map(
+            |(dir, path, sha256)| match content_addressed(dir, &path, &sha256) {
+                false => Some(IssueKind::NonContentAddressedAsset { path }),
+                true => digest_issue(root, &path, &sha256),
+            },
+        )
 }
 
 struct CheckedAssets {
@@ -703,7 +737,8 @@ fn checked_assets(root: &Path, record: &LedgerRecord) -> CheckedAssets {
         checked: findings.len(),
         issues: findings
             .into_iter()
-            .filter_map(|(path, sha256)| digest_issue(root, &path, &sha256))
+            .filter(|(dir, path, sha256)| content_addressed(*dir, path, sha256))
+            .filter_map(|(_, path, sha256)| digest_issue(root, &path, &sha256))
             .map(|kind| VerificationIssue::new(record_id.clone(), kind))
             .collect(),
     }
@@ -726,7 +761,7 @@ fn digest_issue(
         Err(error) => {
             return Some(IssueKind::AssetUnreadable {
                 path: path.clone(),
-                cause: UnreadableCause::Io(IoErrorKind::of(error.kind())),
+                cause: UnreadableCause::of(&error),
             });
         }
     }
@@ -747,22 +782,34 @@ pub(crate) struct StrayScan {
     pub orphans: Vec<RelativeAssetPath>,
     pub unexpected: Vec<RelativeAssetPath>,
     pub unexpected_entries: Vec<RelativeAssetPath>,
+    pub non_portable: Vec<String>,
+}
+
+impl StrayScan {
+    pub fn surviving(&self) -> bool {
+        !(self.orphans.is_empty()
+            && self.unexpected.is_empty()
+            && self.unexpected_entries.is_empty()
+            && self.non_portable.is_empty())
+    }
 }
 
 pub(crate) fn stray_assets(
     root: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-) -> Result<StrayScan, CoreError> {
+) -> std::io::Result<StrayScan> {
     let archive = fsx::archive_root(root);
     let mut scan = StrayScan {
         orphans: Vec::new(),
         unexpected: Vec::new(),
         unexpected_entries: Vec::new(),
+        non_portable: Vec::new(),
     };
     walk_archive(&archive, &archive, references, &mut scan)?;
     scan.orphans.sort_unstable();
     scan.unexpected.sort_unstable();
     scan.unexpected_entries.sort_unstable();
+    scan.non_portable.sort_unstable();
     Ok(scan)
 }
 
@@ -771,19 +818,23 @@ fn walk_archive(
     directory: &Path,
     references: &BTreeSet<RelativeAssetPath>,
     scan: &mut StrayScan,
-) -> Result<(), CoreError> {
+) -> std::io::Result<()> {
     let listing = match std::fs::read_dir(directory) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(CoreError::io(directory, source)),
+        Err(error) => return Err(error),
     };
     for entry in listing {
-        let entry = entry.map_err(|source| CoreError::io(directory, source))?;
+        let entry = entry?;
         let path = entry.path();
-        let relative = relative_path(archive, &path)?;
-        let file_type = entry
-            .file_type()
-            .map_err(|source| CoreError::io(&path, source))?;
+        let relative = match relative_path(archive, &path) {
+            Ok(relative) => relative,
+            Err(lossy) => {
+                scan.non_portable.push(lossy);
+                continue;
+            }
+        };
+        let file_type = entry.file_type()?;
         if file_type.is_dir() {
             if relative.as_str() == fsx::QUARANTINE_DIR {
                 continue;
@@ -795,7 +846,8 @@ fn walk_archive(
             }
         } else if !file_type.is_file() {
             scan.unexpected_entries.push(relative);
-        } else if !references.contains(&relative) && !is_archive_bookkeeping(&relative) {
+        } else if !references.contains(&relative) && !fsx::BOOKKEEPING.contains(&relative.as_str())
+        {
             scan.orphans.push(relative);
         }
     }
@@ -807,21 +859,15 @@ fn classify_directory(relative: &RelativeAssetPath) -> bool {
     text.contains('/') || fsx::AssetDir::from_name(text).is_none()
 }
 
-fn relative_path(archive: &Path, path: &Path) -> Result<RelativeAssetPath, CoreError> {
-    let outside = || CoreError::OutsideArchive(path.to_path_buf());
-    let relative = path.strip_prefix(archive).map_err(|_| outside())?;
+fn relative_path(archive: &Path, path: &Path) -> Result<RelativeAssetPath, String> {
+    let relative = path
+        .strip_prefix(archive)
+        .map_err(|_| path.to_string_lossy().into_owned())?;
+    let lossy = || relative.to_string_lossy().replace('\\', "/");
     let segments = relative
         .iter()
-        .map(|segment| {
-            segment
-                .to_str()
-                .ok_or_else(|| CoreError::NonUtf8Path(path.to_path_buf()))
-        })
-        .collect::<Result<Vec<_>, CoreError>>()?;
-    RelativeAssetPath::new(segments.join("/")).map_err(CoreError::Contract)
-}
-
-fn is_archive_bookkeeping(relative: &RelativeAssetPath) -> bool {
-    let text = relative.as_str();
-    text == fsx::LEDGER_FILE || text == fsx::MANIFEST_FILE || text == fsx::LOCK_FILE
+        .map(|segment| segment.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(lossy)?;
+    RelativeAssetPath::new(segments.join("/")).map_err(|_| lossy())
 }

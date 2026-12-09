@@ -13,6 +13,7 @@ pub const QUARANTINE_DIR: &str = "quarantine";
 pub const LEDGER_FILE: &str = "ledger.jsonl";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const LOCK_FILE: &str = ".lock";
+pub const BOOKKEEPING: [&str; 3] = [LEDGER_FILE, MANIFEST_FILE, LOCK_FILE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssetDir {
@@ -46,25 +47,17 @@ impl AssetDir {
         Self::ALL.into_iter().find(|dir| dir.name() == name)
     }
 
-    pub fn relative_path(self, digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
-        let name = match self.extension() {
-            Some(extension) => format!("{}/{}.{extension}", self.name(), digest.hex()),
-            None => format!("{}/{}", self.name(), digest.hex()),
-        };
-        RelativeAssetPath::new(name).map_err(CoreError::Contract)
+    pub fn file_name(self, digest: &Sha256Digest) -> String {
+        match self.extension() {
+            Some(extension) => format!("{}.{extension}", digest.hex()),
+            None => digest.hex().to_owned(),
+        }
     }
-}
 
-pub fn is_content_addressed(path: &RelativeAssetPath, digest: &Sha256Digest) -> bool {
-    let Some((directory, _)) = path.as_str().split_once('/') else {
-        return false;
-    };
-    let Some(directory) = AssetDir::from_name(directory) else {
-        return false;
-    };
-    directory
-        .relative_path(digest)
-        .is_ok_and(|expected| expected == *path)
+    pub fn relative_path(self, digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
+        RelativeAssetPath::new(format!("{}/{}", self.name(), self.file_name(digest)))
+            .map_err(CoreError::Contract)
+    }
 }
 
 const CHUNK: usize = 65536;
@@ -99,40 +92,30 @@ pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(Sha256::digest(bytes).into())
 }
 
-pub fn hash_file(path: &Path) -> Result<Sha256Digest, CoreError> {
-    let file = File::open(path).map_err(|source| CoreError::io(path, source))?;
-    hash_copy(&mut BufReader::new(file), path, None)
+pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
+    hash_reader(&mut BufReader::new(File::open(path)?), None)
 }
 
-fn hash_copy(
+fn hash_reader(
     reader: &mut impl Read,
-    source: &Path,
-    mut sink: Option<(&mut File, &Path)>,
-) -> Result<Sha256Digest, CoreError> {
+    mut sink: Option<&mut File>,
+) -> std::io::Result<Sha256Digest> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| CoreError::io(source, error))?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             return Ok(Sha256Digest::from_bytes(hasher.finalize().into()));
         }
         hasher.update(&buffer[..read]);
-        if let Some((file, destination)) = sink.as_mut() {
-            file.write_all(&buffer[..read])
-                .map_err(|error| CoreError::io(*destination, error))?;
+        if let Some(file) = sink.as_mut() {
+            file.write_all(&buffer[..read])?;
         }
     }
 }
 
 pub fn ensure_dir(path: &Path) -> Result<(), CoreError> {
     fs::create_dir_all(path).map_err(|source| CoreError::io(path, source))
-}
-
-pub fn ensure_root(root: &Path) -> Result<(), CoreError> {
-    ensure_dir(&archive_root(root))?;
-    ensure_dir(&raw_dir(root))
 }
 
 pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
@@ -142,7 +125,7 @@ pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
 }
 
 pub struct ArchiveLock {
-    file: File,
+    file: Option<File>,
 }
 
 impl ArchiveLock {
@@ -157,13 +140,26 @@ impl ArchiveLock {
             .open(&path)
             .map_err(|source| CoreError::io(&path, source))?;
         file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { file })
+        Ok(Self { file: Some(file) })
+    }
+
+    pub fn shared(root: &Path) -> Result<Self, CoreError> {
+        let path = lock_path(root);
+        if !path.exists() {
+            return Ok(Self { file: None });
+        }
+        let file = File::open(&path).map_err(|source| CoreError::io(&path, source))?;
+        file.lock_shared()
+            .map_err(|source| CoreError::io(&path, source))?;
+        Ok(Self { file: Some(file) })
     }
 }
 
 impl Drop for ArchiveLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -341,23 +337,39 @@ pub fn staged_asset(
     })
 }
 
-pub fn stage_bytes(
-    destination: &Path,
-    bytes: &[u8],
-    digest: &Sha256Digest,
-) -> Result<(), CoreError> {
-    if hash_bytes(bytes) != *digest {
-        return Err(CoreError::CorruptAsset(destination.to_path_buf()));
+pub fn stage_stream(
+    dir: &Path,
+    source: &Path,
+    name_for: impl FnOnce(&Sha256Digest) -> String,
+) -> Result<Sha256Digest, CoreError> {
+    ensure_dir(dir)?;
+    let (temp, mut output) = create_temp(&dir.join("staged"))?;
+    let hashed = stream_hash(source, &temp, &mut output);
+    drop(output);
+    let digest = match hashed {
+        Ok(digest) => digest,
+        Err(error) => {
+            discard(&temp);
+            return Err(error);
+        }
+    };
+    match install_staged(&temp, &dir.join(name_for(&digest)), &digest) {
+        Ok(()) => Ok(digest),
+        Err(error) => {
+            discard(&temp);
+            Err(error)
+        }
     }
+}
+
+fn install_staged(temp: &Path, destination: &Path, digest: &Sha256Digest) -> Result<(), CoreError> {
     if staged_current(destination, digest)? {
+        discard(temp);
         return Ok(());
     }
-    install_temp(destination, |temp, mut output| {
-        output
-            .write_all(bytes)
-            .and_then(|()| output.sync_all())
-            .map_err(|source| CoreError::io(temp, source))
-    })
+    set_read_only(temp)?;
+    fs::rename(temp, destination).map_err(|source| CoreError::io(destination, source))?;
+    sync_dir(parent_of(destination)?)
 }
 
 fn install_temp(
@@ -383,24 +395,13 @@ fn staged_current(destination: &Path, digest: &Sha256Digest) -> Result<bool, Cor
         Ok(meta) if !meta.file_type().is_file() => {
             Err(CoreError::CorruptAsset(destination.to_path_buf()))
         }
-        Ok(_) => match hash_file(destination)? {
+        Ok(_) => match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
             found if found == *digest => Ok(true),
             _ => Err(CoreError::CorruptAsset(destination.to_path_buf())),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(CoreError::io(destination, source)),
     }
-}
-
-pub fn stage_sidecar(
-    root: &Path,
-    directory: AssetDir,
-    bytes: &[u8],
-) -> Result<RelativeAssetPath, CoreError> {
-    let digest = hash_bytes(bytes);
-    let relative = directory.relative_path(&digest)?;
-    stage_bytes(&archive_root(root).join(relative.as_str()), bytes, &digest)?;
-    Ok(relative)
 }
 
 fn set_read_only(path: &Path) -> Result<(), CoreError> {
@@ -411,21 +412,24 @@ fn set_read_only(path: &Path) -> Result<(), CoreError> {
     fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
 }
 
+fn stream_hash(source: &Path, temp: &Path, output: &mut File) -> Result<Sha256Digest, CoreError> {
+    let mut input =
+        BufReader::new(File::open(source).map_err(|error| CoreError::io(source, error))?);
+    let digest =
+        hash_reader(&mut input, Some(output)).map_err(|error| CoreError::io(temp, error))?;
+    output
+        .sync_all()
+        .map_err(|error| CoreError::io(temp, error))?;
+    Ok(digest)
+}
+
 fn stream_verified(
     source: &Path,
     temp: &Path,
     mut output: File,
     digest: &Sha256Digest,
 ) -> Result<(), CoreError> {
-    let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
-    let found = hash_copy(
-        &mut BufReader::new(input),
-        source,
-        Some((&mut output, temp)),
-    )?;
-    output
-        .sync_all()
-        .map_err(|error| CoreError::io(temp, error))?;
+    let found = stream_hash(source, temp, &mut output)?;
     match found == *digest {
         true => Ok(()),
         false => Err(CoreError::CorruptAsset(source.to_path_buf())),
@@ -536,26 +540,25 @@ pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
     if ledger_path(root).is_file() {
         return Ok(LedgerState::Present);
     }
-    match archive_remnants(root)? {
-        true => Ok(LedgerState::MissingInArchive),
-        false => Ok(LedgerState::Absent),
+    match archive_entries(root)?.is_empty() {
+        true => Ok(LedgerState::Absent),
+        false => Ok(LedgerState::MissingInArchive),
     }
 }
 
-fn archive_remnants(root: &Path) -> Result<bool, CoreError> {
+pub fn archive_entries(root: &Path) -> Result<Vec<PathBuf>, CoreError> {
     let archive = archive_root(root);
-    let mut listing = match fs::read_dir(&archive) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let mut entries = match fs::read_dir(&archive) {
+        Ok(listing) => listing
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| CoreError::io(&archive, source))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(CoreError::io(&archive, source)),
     };
-    for entry in listing.by_ref() {
-        let entry = entry.map_err(|source| CoreError::io(&archive, source))?;
-        if entry.file_name() != LOCK_FILE {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    entries.retain(|path| path.file_name().is_none_or(|name| name != LOCK_FILE));
+    entries.sort();
+    Ok(entries)
 }
 
 pub fn require(root: &Path) -> Result<(), CoreError> {

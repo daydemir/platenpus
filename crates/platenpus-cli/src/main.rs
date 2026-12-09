@@ -6,8 +6,8 @@ use platenpus_contracts::{
     relative_optical_density,
 };
 use platenpus_core::{
-    ArchiveIssue, CoreError, ErrorKind, IngestRequest, LedgerRecord, append, ingest_file, init,
-    repair_manifest, status, verify,
+    ArchiveIssue, CoreError, ErrorKind, IngestRequest, LedgerRecord, SidecarDir, append,
+    ingest_file, init, repair_manifest, stage_sidecar, status, verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -65,6 +65,18 @@ enum Command {
     Append {
         #[arg(long, value_name = "FILE")]
         record: PathBuf,
+    },
+    #[command(about = "Stage one sidecar under its content address and print it")]
+    Stage {
+        #[arg(
+            long,
+            value_name = "DIR",
+            value_enum,
+            help = "Sidecar directory to stage into"
+        )]
+        dir: SidecarDir,
+        #[arg(long, value_name = "FILE", help = "Source bytes to hash and stage")]
+        file: PathBuf,
     },
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
@@ -214,6 +226,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 std::fs::read_to_string(&record).map_err(|error| CoreError::io(&record, error))?;
             emit(&append(root, LedgerRecord::from_json(&text)?)?)
         }
+        Command::Stage { dir, file } => emit(&stage_sidecar(root, dir, &file)?),
         Command::Density {
             transmittance,
             base_transmittance,

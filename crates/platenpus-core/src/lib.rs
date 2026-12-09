@@ -8,11 +8,11 @@ mod store;
 mod verify;
 
 pub use error::{CoreError, ErrorKind};
-pub use fsx::{AssetDir, stage_sidecar};
+pub use fsx::AssetDir;
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
-    ArchiveSummary, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt, append, entries,
-    ingest_file, init, records, repair_manifest, status, verify,
+    ArchiveSummary, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt, SidecarDir, append,
+    entries, ingest_file, init, records, repair_manifest, stage_sidecar, status, verify,
 };
 pub use verify::{
     ArchiveIssue, IoErrorKind, IssueKind, UnreadableCause, VerificationIssue, VerificationReport,

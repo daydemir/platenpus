@@ -854,6 +854,63 @@ fn a_torn_multibyte_tail_repairs_without_utf8_errors() {
 }
 
 #[test]
+fn stage_places_a_sidecar_at_its_content_address_read_only() {
+    let workspace = Workspace::new("stage");
+    workspace.init();
+    let source = workspace.scan("sidecars", "preview.jpg", b"staged-preview-bytes");
+    let staged = workspace.value(&["stage", "--dir", "preview", "--file", &source]);
+    let digest = digest_of(b"staged-preview-bytes");
+    assert_eq!(staged["sha256"], json!(digest));
+    assert_eq!(
+        staged["path"],
+        json!(format!("preview/{}.jpg", digest.hex()))
+    );
+    let stored = workspace
+        .archive()
+        .join(staged["path"].as_str().expect("path"));
+    assert_eq!(
+        std::fs::read(&stored).expect("stored"),
+        b"staged-preview-bytes"
+    );
+    assert!(
+        std::fs::metadata(&stored)
+            .expect("stored metadata")
+            .permissions()
+            .readonly(),
+        "a staged sidecar is read-only"
+    );
+    assert_eq!(
+        workspace.value(&["stage", "--dir", "export-spool", "--file", &source])["path"],
+        json!(format!("export_spool/{}.jpg", digest.hex()))
+    );
+    assert_eq!(
+        workspace.value(&["stage", "--dir", "profiles", "--file", &source])["path"],
+        json!(format!("profiles/{}.icc", digest.hex()))
+    );
+    let found = workspace.verify_fail();
+    assert_eq!(
+        found["archive_issues"],
+        json!([
+            { "kind": "orphan_asset", "path": format!("export_spool/{}.jpg", digest.hex()) },
+            { "kind": "orphan_asset", "path": format!("preview/{}.jpg", digest.hex()) },
+            { "kind": "orphan_asset", "path": format!("profiles/{}.icc", digest.hex()) },
+        ]),
+        "a staged sidecar stays a truthful orphan until a record references it"
+    );
+
+    let uninitialized = Workspace::new("stage-uninitialized");
+    let source = uninitialized.scan("sidecars", "preview.jpg", b"staged-preview-bytes");
+    uninitialized.fails_with(
+        &["stage", "--dir", "preview", "--file", &source],
+        "not_initialized",
+    );
+    uninitialized.fails_with(
+        &["stage", "--dir", "raw", "--file", &source],
+        "invalid_arguments",
+    );
+}
+
+#[test]
 fn repair_manifest_requires_a_known_anchor_for_a_missing_manifest() {
     let workspace = Workspace::new("repair-anchor");
     workspace.init();

@@ -68,12 +68,10 @@ pub enum GateName {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvalGateResult {
-    #[serde(rename = "pass")]
     Pass,
-    #[serde(rename = "fail")]
     Fail,
-    #[serde(rename = "not_measured")]
     NotMeasured,
 }
 

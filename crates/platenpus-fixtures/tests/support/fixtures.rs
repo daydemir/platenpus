@@ -2,7 +2,7 @@ use platenpus_contracts::{
     BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };
 use platenpus_core::{
-    ArchiveManifest, AssetDir, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, append,
+    ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, SidecarDir, append,
     ingest_file, init, stage_sidecar,
 };
 use sha2::{Digest, Sha256};
@@ -32,6 +32,12 @@ pub struct WorkedBox {
 
 pub const ICC_BYTES: &[u8] = b"icc-profile";
 
+pub fn sidecar_source(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = root.join(name);
+    std::fs::write(&path, bytes).expect("sidecar source");
+    path
+}
+
 pub fn icc_path() -> String {
     format!("profiles/{}.icc", digest_of(ICC_BYTES).hex())
 }
@@ -54,10 +60,18 @@ impl WorkedBox {
         let back = tiff_rgb(0x22, 0x40);
         let front_sha = digest_of(&front);
         let back_sha = digest_of(&back);
-        let staged_preview =
-            stage_sidecar(&root, AssetDir::Preview, PREVIEW_BYTES).expect("preview sidecar");
-        let staged_payload = stage_sidecar(&root, AssetDir::ExportSpool, PAYLOAD_BYTES)
-            .expect("retained payload sidecar");
+        let staged_preview = stage_sidecar(
+            &root,
+            SidecarDir::Preview,
+            &sidecar_source(&root, "preview.jpg", PREVIEW_BYTES),
+        )
+        .expect("preview sidecar");
+        let staged_payload = stage_sidecar(
+            &root,
+            SidecarDir::ExportSpool,
+            &sidecar_source(&root, "payload.jpg", PAYLOAD_BYTES),
+        )
+        .expect("retained payload sidecar");
         let profile = root.join("incoming-profile.icc");
         std::fs::write(&profile, ICC_BYTES).expect("profile");
         for request in [
@@ -81,8 +95,8 @@ impl WorkedBox {
             root,
             front_sha,
             back_sha,
-            preview_path: staged_preview.as_str().to_owned(),
-            payload_path: staged_payload.as_str().to_owned(),
+            preview_path: staged_preview.path.as_str().to_owned(),
+            payload_path: staged_payload.path.as_str().to_owned(),
         }
     }
 
@@ -175,7 +189,7 @@ pub fn digest_of(bytes: &[u8]) -> Sha256Digest {
 }
 
 pub fn captured(receipt: &SealedReceipt) -> CaptureRecord {
-    serde_json::from_str(receipt.record.get()).expect("capture record")
+    serde_json::from_str(receipt.record_raw().get()).expect("capture record")
 }
 
 pub fn capture_value(id: &str, path: &str, sha: &Sha256Digest) -> serde_json::Value {

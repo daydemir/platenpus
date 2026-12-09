@@ -138,7 +138,7 @@ impl ExportIntentAndReceipt {
             (ReceiptStatus::UncertainLostAck, None) => Err(ContractError::FieldValueMismatch(
                 Field::RetainedPayloadPath,
             )),
-            (_, _) if self.status.is_settled() && self.remote_id.is_none() => {
+            _ if self.status.is_settled() && self.remote_id.is_none() => {
                 Err(ContractError::FieldValueMismatch(Field::RemoteId))
             }
             _ => Ok(()),

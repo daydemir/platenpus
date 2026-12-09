@@ -3,20 +3,14 @@ use serde::{Deserialize, Serialize};
 use crate::ContractError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EdtfPrecision {
-    #[serde(rename = "day")]
     Day,
-    #[serde(rename = "month")]
     Month,
-    #[serde(rename = "year")]
     Year,
-    #[serde(rename = "season")]
     Season,
-    #[serde(rename = "decade")]
     Decade,
-    #[serde(rename = "circa_year")]
     CircaYear,
-    #[serde(rename = "circa_month")]
     CircaMonth,
 }
 
