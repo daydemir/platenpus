@@ -1,7 +1,7 @@
 use platenpus_contracts::{
-    AssertionRecord, AssertionState, AttemptId, BackStatus, ChannelPlane, DestinationKind,
-    FieldName, ItemRevisionRefs, LogicalItemId, PlaneRole, ReceiptStatus, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, SideSelection, SubjectKind,
+    AssertionRecord, AssertionState, AssertionSubject, AttemptId, BackStatus, DestinationKind,
+    FieldName, ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
+    RelativeAssetPath, Revision, Sha256Digest, SideSelection,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,43 @@ pub struct VerificationIssue {
     pub kind: IssueKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IoErrorKind {
+    NotFound,
+    PermissionDenied,
+    Other,
+}
+
+impl IoErrorKind {
+    pub const fn of(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableCause {
+    Io(IoErrorKind),
+    InvalidJson,
+    NonUtf8Name,
+}
+
+impl UnreadableCause {
+    pub fn of(error: &CoreError) -> Self {
+        match error {
+            CoreError::Json(_) => Self::InvalidJson,
+            CoreError::NonUtf8Path(_) => Self::NonUtf8Name,
+            CoreError::Io { source, .. } => Self::Io(IoErrorKind::of(source.kind())),
+            _ => Self::Io(IoErrorKind::Other),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueKind {
@@ -25,11 +62,13 @@ pub enum IssueKind {
     InvalidContract(#[from] platenpus_contracts::ContractError),
     #[error("asset missing: {path}")]
     AssetMissing { path: RelativeAssetPath },
-    #[error("asset unreadable: {path}: {detail}")]
+    #[error("asset unreadable: {path}: {cause:?}")]
     AssetUnreadable {
         path: RelativeAssetPath,
-        detail: String,
+        cause: UnreadableCause,
     },
+    #[error("capture bytes were never measured before append: {capture_id}")]
+    UnmeasuredCaptureAppend { capture_id: RecordId },
     #[error("asset hash mismatch: {path}: {found}")]
     AssetHashMismatch {
         path: RelativeAssetPath,
@@ -67,8 +106,8 @@ pub enum IssueKind {
 pub enum ArchiveIssue {
     #[error("manifest.json is missing")]
     ManifestMissing,
-    #[error("manifest.json is unreadable: {detail}")]
-    ManifestUnreadable { detail: String },
+    #[error("manifest.json is unreadable: {cause:?}")]
+    ManifestUnreadable { cause: UnreadableCause },
     #[error("manifest format version {found} is unsupported, expected {expected}")]
     ManifestVersionUnsupported { found: u32, expected: u32 },
     #[error("manifest holds {manifest_seq} record(s) but the ledger holds {ledger_seq}")]
@@ -101,8 +140,8 @@ pub enum ArchiveIssue {
     OrphanAsset { path: RelativeAssetPath },
     #[error("unexpected archive directory: {path}")]
     UnexpectedDirectory { path: RelativeAssetPath },
-    #[error("archive directory is unreadable: {detail}")]
-    ArchiveUnreadable { detail: String },
+    #[error("archive directory is unreadable: {cause:?}")]
+    ArchiveUnreadable { cause: UnreadableCause },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,7 +164,7 @@ impl VerificationIssue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum AssertionSubject {
+enum AssertionSubjectKey {
     Item,
     Face(RecordId),
 }
@@ -134,14 +173,14 @@ enum AssertionSubject {
 struct ExportKey {
     logical_item_id: LogicalItemId,
     destination: DestinationKind,
-    target_id: String,
+    target_id: NonBlankText,
     side_selection: SideSelection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RevisionScope {
     Geometry(LogicalItemId),
-    Assertion(LogicalItemId, FieldName, AssertionSubject),
+    Assertion(LogicalItemId, FieldName, AssertionSubjectKey),
     Render(LogicalItemId),
     Export(ExportKey),
 }
@@ -492,19 +531,11 @@ impl LogicalAudit {
     }
 
     pub(crate) fn assertions_by_state(&self) -> BTreeMap<AssertionState, usize> {
-        let mut found: BTreeMap<AssertionState, usize> = BTreeMap::new();
-        for (_, state) in self.heads.assertions.values() {
-            *found.entry(*state).or_insert(0) += 1;
-        }
-        found
+        tally(self.heads.assertions.values().map(|(_, state)| *state))
     }
 
     pub(crate) fn receipts_by_status(&self) -> BTreeMap<ReceiptStatus, usize> {
-        let mut found: BTreeMap<ReceiptStatus, usize> = BTreeMap::new();
-        for (_, status) in self.heads.receipts.values() {
-            *found.entry(*status).or_insert(0) += 1;
-        }
-        found
+        tally(self.heads.receipts.values().map(|(_, status)| *status))
     }
 
     pub(crate) fn geometry_revisions(&self) -> BTreeMap<LogicalItemId, Vec<Revision>> {
@@ -526,10 +557,20 @@ impl LogicalAudit {
     }
 }
 
-fn assertion_subject(record: &AssertionRecord) -> AssertionSubject {
-    match (record.subject_kind, &record.subject_key) {
-        (SubjectKind::FaceRegion, Some(key)) => AssertionSubject::Face(key.clone()),
-        _ => AssertionSubject::Item,
+fn tally<K: Ord + Copy>(keys: impl Iterator<Item = K>) -> BTreeMap<K, usize> {
+    let mut found = BTreeMap::new();
+    for key in keys {
+        *found.entry(key).or_insert(0) += 1;
+    }
+    found
+}
+
+fn assertion_subject(record: &AssertionRecord) -> AssertionSubjectKey {
+    match &record.subject {
+        AssertionSubject::FaceRegion { subject_key } => {
+            AssertionSubjectKey::Face(subject_key.clone())
+        }
+        AssertionSubject::Item {} => AssertionSubjectKey::Item,
     }
 }
 
@@ -569,7 +610,7 @@ pub(crate) fn verify(
             ));
         }
         issues.extend(audit.observe(record));
-        check_assets(root, record, &mut issues);
+        issues.extend(asset_issues(root, record));
     }
     issues.extend(audit.final_issues());
     match stray_assets(root, &referenced_paths(records.iter().copied())) {
@@ -586,7 +627,7 @@ pub(crate) fn verify(
             );
         }
         Err(error) => archive_issues.push(ArchiveIssue::ArchiveUnreadable {
-            detail: error.to_string(),
+            cause: UnreadableCause::of(&error),
         }),
     }
     let ok = issues.is_empty() && archive_issues.is_empty();
@@ -626,45 +667,44 @@ fn record_paths(record: &LedgerRecord) -> Vec<RelativeAssetPath> {
     paths
 }
 
-fn check_assets(root: &Path, record: &LedgerRecord, issues: &mut Vec<VerificationIssue>) {
-    let record_id = record.id().clone();
-    let mut push = |kind: Option<IssueKind>| {
-        if let Some(kind) = kind {
-            issues.push(VerificationIssue::new(record_id.clone(), kind));
-        }
-    };
-    for plane in record.channel_planes() {
-        push(asset_issue(root, plane));
-    }
+pub(crate) fn asset_issues(root: &Path, record: &LedgerRecord) -> Vec<VerificationIssue> {
+    let record_id = record.id();
+    let mut kinds: Vec<IssueKind> = record
+        .channel_planes()
+        .iter()
+        .filter_map(|plane| digest_issue(root, &plane.path, &plane.sha256))
+        .collect();
     match record {
-        LedgerRecord::Capture(capture) => push(profile_issue(root, capture)),
-        LedgerRecord::Render(render) => push(render.preview_path.as_ref().and_then(|path| {
-            digest_issue(root, path, &render.output_artifacts.preview_srgb_sha256)
-        })),
-        LedgerRecord::Export(receipt) => {
-            if let Some(path) = &receipt.retained_payload_path {
-                push(digest_issue(root, path, &receipt.payload_sha256));
-            }
+        LedgerRecord::Capture(capture) => kinds.extend(
+            capture
+                .icc_profile_ref
+                .as_ref()
+                .and_then(|profile| digest_issue(root, &profile.path, &profile.sha256)),
+        ),
+        LedgerRecord::Render(render) => {
+            kinds.extend(render.preview_path.as_ref().and_then(|path| {
+                digest_issue(root, path, &render.output_artifacts.preview_srgb_sha256)
+            }))
         }
+        LedgerRecord::Export(receipt) => kinds.extend(
+            receipt
+                .retained_payload_path
+                .as_ref()
+                .and_then(|path| digest_issue(root, path, &receipt.payload_sha256)),
+        ),
         LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
     }
-}
-
-fn asset_issue(root: &Path, plane: &ChannelPlane) -> Option<IssueKind> {
-    digest_issue(root, &plane.path, &plane.sha256)
+    kinds
+        .into_iter()
+        .map(|kind| VerificationIssue::new(record_id.clone(), kind))
+        .collect()
 }
 
 pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
-    let mut issues = Vec::new();
-    check_assets(root, record, &mut issues);
-    issues.into_iter().next().map(|issue| issue.kind)
-}
-
-fn profile_issue(root: &Path, capture: &platenpus_contracts::CaptureRecord) -> Option<IssueKind> {
-    capture
-        .icc_profile_ref
-        .as_ref()
-        .and_then(|profile| digest_issue(root, &profile.path, &profile.sha256))
+    asset_issues(root, record)
+        .into_iter()
+        .next()
+        .map(|issue| issue.kind)
 }
 
 fn digest_issue(
@@ -684,7 +724,7 @@ fn digest_issue(
         Err(error) => {
             return Some(IssueKind::AssetUnreadable {
                 path: path.clone(),
-                detail: error.to_string(),
+                cause: UnreadableCause::Io(IoErrorKind::of(error.kind())),
             });
         }
     }
@@ -696,7 +736,7 @@ fn digest_issue(
         }),
         Err(error) => Some(IssueKind::AssetUnreadable {
             path: path.clone(),
-            detail: error.to_string(),
+            cause: UnreadableCause::of(&error),
         }),
     }
 }

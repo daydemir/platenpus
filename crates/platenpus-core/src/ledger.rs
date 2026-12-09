@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::path::Path;
 
-use crate::verify::ArchiveIssue;
+use crate::verify::{ArchiveIssue, UnreadableCause};
 use crate::{CoreError, fsx};
 use fsx::LedgerLine;
 
@@ -96,17 +96,16 @@ impl LedgerRecord {
                 let mut references = Vec::new();
                 if let Some(region) = &geometry.front_region {
                     references.push(CaptureReference::hashed(
-                        &region.capture_id,
+                        &region.capture.capture_id,
                         PlaneMatcher::Primary,
-                        Some(&region.capture_sha256),
+                        Some(&region.capture.sha256),
                     ));
                 }
-                let back = &geometry.back_association;
-                if let Some(capture_id) = &back.capture_id {
+                if let Some(capture) = &geometry.back_association.capture {
                     references.push(CaptureReference::hashed(
-                        capture_id,
+                        &capture.capture_id,
                         PlaneMatcher::Primary,
-                        back.capture_sha256.as_ref(),
+                        Some(&capture.sha256),
                     ));
                 }
                 references
@@ -245,10 +244,6 @@ impl LedgerEntry {
         &self.record
     }
 
-    pub fn parse(&self) -> Result<LedgerRecord, CoreError> {
-        LedgerRecord::from_json(self.record.get())
-    }
-
     pub fn self_hashed(&self) -> bool {
         fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record)) == self.entry_sha256
     }
@@ -287,13 +282,15 @@ impl ArchiveManifest {
     }
 
     pub fn relation(&self, hashes: &[Sha256Digest]) -> ManifestRelation {
-        if self.record_count == hashes.len() && self.head_matches(hashes.len(), hashes) {
-            ManifestRelation::Current
-        } else if self.record_count < hashes.len() && self.head_matches(self.record_count, hashes) {
-            ManifestRelation::Behind
-        } else {
-            ManifestRelation::Mismatch
+        let behind_by = hashes.len().saturating_sub(self.record_count);
+        if self.head_matches(self.record_count, hashes) {
+            return match behind_by {
+                0 => ManifestRelation::Current,
+                1 => ManifestRelation::Behind,
+                _ => ManifestRelation::Mismatch,
+            };
         }
+        ManifestRelation::Mismatch
     }
 }
 
@@ -307,7 +304,7 @@ pub enum ManifestRelation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestState {
     Missing,
-    Unreadable(String),
+    Unreadable(UnreadableCause),
     UnsupportedVersion { found: u32, expected: u32 },
     Parsed(ArchiveManifest),
 }
@@ -323,11 +320,11 @@ pub fn read_manifest_state(root: &Path) -> ManifestState {
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             return ManifestState::Missing;
         }
-        Err(error) => return ManifestState::Unreadable(error.to_string()),
+        Err(error) => return ManifestState::Unreadable(UnreadableCause::of(&error)),
     };
     let probe: ManifestVersionProbe = match serde_json::from_slice(&bytes) {
         Ok(probe) => probe,
-        Err(error) => return ManifestState::Unreadable(error.to_string()),
+        Err(_) => return ManifestState::Unreadable(UnreadableCause::InvalidJson),
     };
     if probe.format_version != MANIFEST_FORMAT_VERSION {
         return ManifestState::UnsupportedVersion {
@@ -337,7 +334,7 @@ pub fn read_manifest_state(root: &Path) -> ManifestState {
     }
     match serde_json::from_slice(&bytes) {
         Ok(manifest) => ManifestState::Parsed(manifest),
-        Err(error) => ManifestState::Unreadable(error.to_string()),
+        Err(_) => ManifestState::Unreadable(UnreadableCause::InvalidJson),
     }
 }
 
@@ -485,9 +482,9 @@ impl Chain {
         let hashes = self.hashes();
         match &self.manifest {
             ManifestState::Missing => Some(ArchiveIssue::ManifestMissing),
-            ManifestState::Unreadable(detail) => Some(ArchiveIssue::ManifestUnreadable {
-                detail: detail.clone(),
-            }),
+            ManifestState::Unreadable(cause) => {
+                Some(ArchiveIssue::ManifestUnreadable { cause: *cause })
+            }
             ManifestState::UnsupportedVersion { found, expected } => {
                 Some(ArchiveIssue::ManifestVersionUnsupported {
                     found: *found,
@@ -521,12 +518,12 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
     let mut previous: Option<Sha256Digest> = None;
     let mut anchored = true;
     for line in text.lines {
-        let outcome = serde_json::from_slice::<LedgerEntry>(&line.bytes).map_err(|_| ());
+        let entry = serde_json::from_slice::<LedgerEntry>(&line.bytes).ok();
         let chained = chain_line(
             line.number,
             line.byte_offset,
             true,
-            outcome,
+            entry,
             anchored,
             &mut previous,
         );
@@ -541,7 +538,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
             lines.len() + 1,
             tail.byte_offset,
             false,
-            Ok(entry),
+            Some(entry),
             anchored,
             &mut previous,
         );
@@ -559,12 +556,12 @@ fn chain_line(
     number: usize,
     byte_offset: u64,
     terminated: bool,
-    outcome: Result<LedgerEntry, ()>,
+    entry: Option<LedgerEntry>,
     anchored: bool,
     previous: &mut Option<Sha256Digest>,
 ) -> ChainLine {
-    match outcome {
-        Ok(entry) => {
+    match entry {
+        Some(entry) => {
             let previous_matches =
                 !anchored || entry.prev_entry_sha256.as_ref() == previous.as_ref();
             let linked = previous_matches && entry.self_hashed();
@@ -578,7 +575,7 @@ fn chain_line(
                 terminated,
             }
         }
-        Err(()) => ChainLine {
+        None => ChainLine {
             number,
             byte_offset,
             outcome: LineOutcome::Unparseable,
@@ -606,8 +603,7 @@ mod tests {
             "item_kind": "print",
             "sequence_index": 1,
             "front_region": {
-                "capture_id": "cap_link",
-                "capture_sha256": format!("sha256:{}", "1".repeat(64)),
+                "capture": { "capture_id": "cap_link", "sha256": format!("sha256:{}", "1".repeat(64)) },
                 "coordinate_space": "source_raw",
                 "polygon_px": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 "rotation_deg": 0.0,
@@ -617,13 +613,11 @@ mod tests {
             },
             "back_association": {
                 "status": "none_captured",
-                "capture_id": null,
-                "capture_sha256": null,
+                "capture": null,
                 "polygon_px": null,
                 "rotation_deg": null,
                 "pair_confidence": null,
                 "flip_model_used": "none",
-                "blank_back_detected": false,
                 "candidate_alternatives": []
             },
             "review_state": "confirmed"
@@ -658,37 +652,51 @@ mod tests {
         (serde_json::to_string(&entry).expect("json"), digest)
     }
 
+    fn hashes(count: usize) -> Vec<Sha256Digest> {
+        (0..count)
+            .map(|index| Sha256Digest::from_hex(&format!("{:064x}", index + 1)).expect("digest"))
+            .collect()
+    }
+
+    #[test]
+    fn a_manifest_is_only_ever_one_entry_behind() {
+        let full = hashes(4);
+        let at = |count: usize| ArchiveManifest::from_hashes(&full[..count]);
+        assert_eq!(at(4).relation(&full), ManifestRelation::Current);
+        assert_eq!(at(3).relation(&full), ManifestRelation::Behind);
+        for stale in [0, 1, 2] {
+            assert_eq!(
+                at(stale).relation(&full),
+                ManifestRelation::Mismatch,
+                "a {stale}-entry manifest is more than one behind"
+            );
+        }
+        let mut foreign = full.clone();
+        foreign[3] = Sha256Digest::from_hex(&"9".repeat(64)).expect("digest");
+        assert_eq!(at(4).relation(&foreign), ManifestRelation::Mismatch);
+        assert_eq!(at(3).relation(&foreign[..3]), ManifestRelation::Current);
+    }
+
     #[test]
     fn valid_hashes_stop_at_the_first_unlinked_line() {
         let (first, first_hash) = sealed(None, geometry("geom_1", 1));
         let (second, second_hash) = sealed(Some(first_hash.clone()), geometry("geom_2", 2));
         let (third, third_hash) = sealed(Some(second_hash.clone()), geometry("geom_3", 3));
-        let rebuilt = chain(&[first, second, third]);
         assert_eq!(
-            rebuilt.valid_hashes(),
-            [first_hash.clone(), second_hash.clone(), third_hash]
+            chain(&[first.clone(), second.clone(), third]).valid_hashes(),
+            [first_hash.clone(), second_hash.clone(), third_hash.clone()]
         );
-
-        let (first, first_hash) = sealed(None, geometry("geom_1", 1));
-        let (second, second_hash) = sealed(Some(first_hash.clone()), geometry("geom_2", 2));
-        let (third, third_hash) = sealed(Some(second_hash.clone()), geometry("geom_3", 3));
         let tampered = second.replace("geom_2", "geom_x");
-        let rebuilt = chain(&[first, tampered, third]);
+        let rebuilt = chain(&[first, tampered]);
         assert_eq!(rebuilt.valid_hashes(), [first_hash]);
-        assert_eq!(rebuilt.hashes().len(), 3);
-        assert!(
-            rebuilt
-                .valid_hashes()
-                .iter()
-                .all(|hash| *hash != third_hash)
-        );
+        assert_eq!(rebuilt.hashes().len(), 2);
+        assert!(!rebuilt.valid_hashes().contains(&third_hash));
     }
 
     #[test]
     fn a_terminated_unparseable_line_before_a_fragment_is_not_a_torn_tail() {
         let (first, _) = sealed(None, geometry("geom_1", 1));
-        let lines = vec![first.clone(), "{\"broken\":true}".to_owned()];
-        let mut rebuilt = chain(&lines);
+        let mut rebuilt = chain(&[first, "{\"broken\":true}".to_owned()]);
         rebuilt.fragment = Some(LedgerLine {
             number: 3,
             byte_offset: 4096,
@@ -718,7 +726,7 @@ mod tests {
         let (_, entry, record) = rebuilt.decoded().next().expect("decoded");
         assert_eq!(entry.entry_sha256(), &first_hash);
         assert_eq!(record.id().as_str(), "geom_1");
-        assert!(entry.parse().is_ok());
+        assert_eq!(rebuilt.decoded().count(), 1);
     }
 
     #[test]

@@ -13,8 +13,8 @@ mod render;
 mod scalar;
 
 pub use assertion::{
-    AssertedBy, AssertionRecord, AssertionState, AssertionValue, Evidence, EvidenceSide, FieldName,
-    Provenance, SubjectKind,
+    AssertedBy, AssertionRecord, AssertionState, AssertionSubject, AssertionValue, Evidence,
+    EvidenceSide, FieldName, Provenance, SubjectKind,
 };
 pub use capture::{
     AcquisitionKind, ActualSettings, AssetDigestRef, Backend, BitDepth, CaptureRecord,
@@ -23,6 +23,7 @@ pub use capture::{
     Transport,
 };
 pub use density::relative_optical_density;
+pub(crate) use density::validate_epsilon;
 pub use digest::Sha256Digest;
 pub use edtf::{EdtfDate, EdtfPrecision};
 pub use evaluation::{
@@ -35,17 +36,17 @@ pub use export::{
     TzInferenceRule,
 };
 pub use geometry::{
-    AffineMatrix, BackAssociation, BackStatus, CandidateAlternative, CoordinateSpace, FlipModel,
-    FrontRegion, ItemGeometryRecord, ItemKind, OutputDimensions, PointPx, RetainedBorderIntent,
-    ReviewState,
+    AffineMatrix, BackAssociation, BackStatus, CandidateAlternative, CaptureDigestRef,
+    CoordinateSpace, FlipModel, FrontRegion, ItemGeometryRecord, ItemKind, OutputDimensions,
+    PointPx, RetainedBorderIntent, ReviewState,
 };
 pub use render::{
     ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
     IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,
     StockMedium, UserOverrideKind, WorkingSpace,
 };
-pub(crate) use scalar::require_text;
 pub use scalar::{
     AttemptId, BaselineId, BatchId, Contract, ContractError, CorpusId, GitSha, LogicalItemId,
-    MetricName, PersonId, ProducerVersion, RecordId, RelativeAssetPath, Revision, UtcTimestamp,
+    MetricName, NonBlankText, PersonId, ProducerVersion, RecordId, RelativeAssetPath, Revision,
+    UtcTimestamp,
 };

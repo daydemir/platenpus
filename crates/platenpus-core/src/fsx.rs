@@ -132,18 +132,19 @@ pub fn sync_dir(_path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn suffixed(name: &str, index: usize) -> String {
-    if index == 0 {
-        return name.to_owned();
-    }
+fn suffixed(name: &str, index: usize) -> Result<String, CoreError> {
     let path = Path::new(name);
+    let file_name = file_name_str(path)?;
+    if index == 0 {
+        return Ok(file_name.to_owned());
+    }
     let stem = path
         .file_stem()
         .and_then(|value| value.to_str())
-        .unwrap_or(name);
+        .ok_or_else(|| CoreError::NonUtf8Path(path.to_path_buf()))?;
     match path.extension().and_then(|value| value.to_str()) {
-        Some(extension) => format!("{stem}-{index}.{extension}"),
-        None => format!("{stem}-{index}"),
+        Some(extension) => Ok(format!("{stem}-{index}.{extension}")),
+        None => Ok(format!("{stem}-{index}")),
     }
 }
 
@@ -155,7 +156,7 @@ fn create_new_suffixed(dir: &Path, name: &str) -> Result<(PathBuf, File), CoreEr
     ensure_dir(dir)?;
     let mut index = 0;
     loop {
-        let candidate = dir.join(suffixed(name, index));
+        let candidate = dir.join(suffixed(name, index)?);
         match OpenOptions::new()
             .write(true)
             .create_new(true)

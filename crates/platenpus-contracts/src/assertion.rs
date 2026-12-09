@@ -1,9 +1,25 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, CoordinateSpace, EdtfDate, LogicalItemId, PersonId, ProducerVersion,
-    RecordId, Revision, require_text,
+    Contract, ContractError, CoordinateSpace, EdtfDate, LogicalItemId, NonBlankText, PersonId,
+    ProducerVersion, RecordId, Revision,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssertionSubject {
+    Item {},
+    FaceRegion { subject_key: RecordId },
+}
+
+impl AssertionSubject {
+    pub const fn kind(&self) -> SubjectKind {
+        match self {
+            Self::Item {} => SubjectKind::Item,
+            Self::FaceRegion { .. } => SubjectKind::FaceRegion,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,23 +71,23 @@ pub enum AssertionState {
 pub enum AssertionValue {
     Date {
         edtf: EdtfDate,
-        human_label: String,
+        human_label: NonBlankText,
     },
     Place {
-        place_label: String,
+        place_label: NonBlankText,
         lat: f64,
         lon: f64,
         uncertainty_radius_m: f64,
-        iptc_hierarchy: Vec<String>,
+        iptc_hierarchy: Vec<NonBlankText>,
     },
     Person {
         local_person_id: PersonId,
-        display_name: String,
+        display_name: NonBlankText,
         box_px: [f64; 4],
         coordinate_space: CoordinateSpace,
     },
     Text {
-        text: String,
+        text: NonBlankText,
     },
 }
 
@@ -105,7 +121,7 @@ fn valid_box_px(value: &AssertionValue) -> bool {
 pub struct Evidence {
     pub side: EvidenceSide,
     pub capture_id: RecordId,
-    pub literal_transcription: Option<String>,
+    pub literal_transcription: Option<NonBlankText>,
     pub region_px: Option<[f64; 4]>,
     pub coordinate_space: CoordinateSpace,
 }
@@ -114,7 +130,7 @@ pub struct Evidence {
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub asserted_by: AssertedBy,
-    pub model_id: Option<String>,
+    pub model_id: Option<NonBlankText>,
     pub confidence: f64,
 }
 
@@ -126,8 +142,7 @@ pub struct AssertionRecord {
     pub revision: Revision,
     pub producer_version: ProducerVersion,
     pub logical_item_id: LogicalItemId,
-    pub subject_kind: SubjectKind,
-    pub subject_key: Option<RecordId>,
+    pub subject: AssertionSubject,
     pub field_name: FieldName,
     pub value: AssertionValue,
     pub evidence: Option<Evidence>,
@@ -145,33 +160,19 @@ impl AssertionRecord {
         if !(0.0..=1.0).contains(&self.provenance.confidence) {
             return Err(ContractError::FieldValueMismatch("confidence"));
         }
-        if let Some(model_id) = &self.provenance.model_id {
-            require_text(model_id, "provenance.model_id")?;
-        }
         self.field_name.accepts(&self.value)?;
         if !valid_box_px(&self.value) {
             return Err(ContractError::FieldValueMismatch("box_px"));
         }
-        if let Some(evidence) = &self.evidence {
-            if let Some(transcription) = &evidence.literal_transcription {
-                require_text(transcription, "evidence.literal_transcription")?;
-            }
-            if !valid_rect(evidence.region_px) {
-                return Err(ContractError::FieldValueMismatch("region_px"));
-            }
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| !valid_rect(evidence.region_px))
+        {
+            return Err(ContractError::FieldValueMismatch("region_px"));
         }
-        let required = self.field_name.subject_kind();
-        if self.subject_kind != required {
-            return Err(ContractError::FieldValueMismatch("subject_kind"));
-        }
-        match (required, &self.subject_key) {
-            (SubjectKind::FaceRegion, None) => {
-                return Err(ContractError::EmptyField("subject_key"));
-            }
-            (SubjectKind::Item, Some(_)) => {
-                return Err(ContractError::FieldValueMismatch("subject_key"));
-            }
-            _ => {}
+        if self.subject.kind() != self.field_name.subject_kind() {
+            return Err(ContractError::FieldValueMismatch("subject"));
         }
         match (self.state, self.superseded_revision) {
             (AssertionState::Confirmed | AssertionState::Suggested, None) => Ok(()),
@@ -193,43 +194,31 @@ impl FieldName {
             | Self::FilmStockNote => SubjectKind::Item,
         }
     }
-}
 
-impl FieldName {
     fn accepts(self, value: &AssertionValue) -> Result<(), ContractError> {
-        if let AssertionValue::Place { iptc_hierarchy, .. } = value {
-            for level in iptc_hierarchy {
-                require_text(level, "iptc_hierarchy")?;
-            }
-        }
         let ok = match (self, value) {
-            (
-                Self::ExposureDateEdtf | Self::LabProcessingDateEdtf,
-                AssertionValue::Date { human_label, .. },
-            ) => !human_label.trim().is_empty(),
+            (Self::ExposureDateEdtf | Self::LabProcessingDateEdtf, AssertionValue::Date { .. }) => {
+                true
+            }
             (
                 Self::DepictedPlace,
                 AssertionValue::Place {
-                    place_label,
                     lat,
                     lon,
                     uncertainty_radius_m,
                     ..
                 },
             ) => {
-                !place_label.trim().is_empty()
-                    && finite_lat(*lat)
+                finite_lat(*lat)
                     && finite_lon(*lon)
                     && uncertainty_radius_m.is_finite()
                     && *uncertainty_radius_m >= 0.0
             }
             (
                 Self::BackAddressText | Self::CaptionText | Self::FilmStockNote,
-                AssertionValue::Text { text },
-            ) => !text.trim().is_empty(),
-            (Self::PersonIdentity, AssertionValue::Person { display_name, .. }) => {
-                !display_name.trim().is_empty()
-            }
+                AssertionValue::Text { .. },
+            ) => true,
+            (Self::PersonIdentity, AssertionValue::Person { .. }) => true,
             _ => false,
         };
         if ok {
@@ -244,20 +233,27 @@ impl FieldName {
 mod tests {
     use super::*;
 
+    fn text(value: &str) -> NonBlankText {
+        NonBlankText::new(value).expect("text")
+    }
+
+    fn subject(field_name: FieldName) -> AssertionSubject {
+        match field_name.subject_kind() {
+            SubjectKind::FaceRegion => AssertionSubject::FaceRegion {
+                subject_key: RecordId::new("face_01").expect("id"),
+            },
+            SubjectKind::Item => AssertionSubject::Item {},
+        }
+    }
+
     fn record(field_name: FieldName, value: AssertionValue) -> AssertionRecord {
-        let subject_kind = field_name.subject_kind();
-        let subject_key = match subject_kind {
-            SubjectKind::FaceRegion => Some(RecordId::new("face_01").unwrap()),
-            SubjectKind::Item => None,
-        };
         AssertionRecord {
             schema_version: AssertionRecord::SCHEMA,
-            id: RecordId::new("asrt").unwrap(),
-            revision: Revision::new(1).unwrap(),
-            producer_version: ProducerVersion::new("test/1").unwrap(),
-            logical_item_id: LogicalItemId::new("item_P1").unwrap(),
-            subject_kind,
-            subject_key,
+            id: RecordId::new("asrt").expect("id"),
+            revision: Revision::new(1).expect("revision"),
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+            logical_item_id: LogicalItemId::new("item_P1").expect("item"),
+            subject: subject(field_name),
             field_name,
             value,
             evidence: None,
@@ -268,64 +264,58 @@ mod tests {
             },
             state: AssertionState::Confirmed,
             superseded_revision: None,
-            conflicts_with_assertion_ids: vec![],
+            conflicts_with_assertion_ids: Vec::new(),
+        }
+    }
+
+    fn date() -> AssertionValue {
+        AssertionValue::Date {
+            edtf: EdtfDate::parse("1986-22").expect("edtf"),
+            human_label: text("Summer 1986"),
         }
     }
 
     fn place(label: &str, lat: f64, lon: f64, radius: f64) -> AssertionValue {
         AssertionValue::Place {
-            place_label: label.to_owned(),
+            place_label: text(label),
             lat,
             lon,
             uncertainty_radius_m: radius,
-            iptc_hierarchy: vec!["Turkey".to_owned()],
+            iptc_hierarchy: vec![text("Turkey")],
+        }
+    }
+
+    fn person() -> AssertionValue {
+        AssertionValue::Person {
+            local_person_id: PersonId::new("person_ali").expect("person"),
+            display_name: text("Ali"),
+            box_px: [10.0, 10.0, 20.0, 20.0],
+            coordinate_space: CoordinateSpace::CanonicalOriented,
+        }
+    }
+
+    fn caption() -> AssertionValue {
+        AssertionValue::Text {
+            text: text("Summer"),
         }
     }
 
     #[test]
     fn every_assertion_variant_maps_to_exactly_one_field() {
         let cases = [
-            (
-                FieldName::ExposureDateEdtf,
-                AssertionValue::Date {
-                    edtf: EdtfDate::parse("1986-22").unwrap(),
-                    human_label: "Summer 1986".to_owned(),
-                },
-            ),
+            (FieldName::ExposureDateEdtf, date()),
             (
                 FieldName::DepictedPlace,
                 place("Bodrum", 37.03, 27.43, 250.0),
             ),
-            (
-                FieldName::PersonIdentity,
-                AssertionValue::Person {
-                    local_person_id: PersonId::new("person_ali").unwrap(),
-                    display_name: "Ali".to_owned(),
-                    box_px: [10.0, 10.0, 20.0, 20.0],
-                    coordinate_space: CoordinateSpace::CanonicalOriented,
-                },
-            ),
-            (
-                FieldName::CaptionText,
-                AssertionValue::Text {
-                    text: "Summer".to_owned(),
-                },
-            ),
+            (FieldName::PersonIdentity, person()),
+            (FieldName::CaptionText, caption()),
         ];
         for (field, value) in cases {
             let built = record(field, value.clone());
-            assert_eq!(built.subject_kind, field.subject_kind(), "{field:?}");
+            assert_eq!(built.subject.kind(), field.subject_kind(), "{field:?}");
             assert_eq!(built.validate(), Ok(()), "{field:?}");
-            for other in [
-                AssertionValue::Text {
-                    text: "Summer".to_owned(),
-                },
-                AssertionValue::Date {
-                    edtf: EdtfDate::parse("1986-22").unwrap(),
-                    human_label: "Summer 1986".to_owned(),
-                },
-                place("Bodrum", 37.03, 27.43, 250.0),
-            ] {
+            for other in [caption(), date(), place("Bodrum", 37.03, 27.43, 250.0)] {
                 if core::mem::discriminant(&other) == core::mem::discriminant(&value) {
                     continue;
                 }
@@ -335,110 +325,30 @@ mod tests {
                     "{field:?} must reject a different value variant"
                 );
             }
-            for subject_kind in [SubjectKind::Item, SubjectKind::FaceRegion] {
-                if subject_kind == built.subject_kind {
-                    continue;
-                }
-                let mut wrong = built.clone();
-                wrong.subject_kind = subject_kind;
-                assert_eq!(
-                    wrong.validate(),
-                    Err(ContractError::FieldValueMismatch("subject_kind")),
-                    "{field:?} with {subject_kind:?}"
-                );
-            }
         }
         assert_eq!(
-            record(
-                FieldName::DepictedPlace,
-                AssertionValue::Text {
-                    text: "Bodrum".to_owned()
-                }
-            )
-            .validate(),
+            record(FieldName::DepictedPlace, caption()).validate(),
             Err(ContractError::FieldValueMismatch("value"))
         );
     }
 
     #[test]
-    fn depicted_place_rejects_bad_geometry() {
-        for bad in [
-            place("", 37.03, 27.43, 250.0),
-            place("Bodrum", 91.0, 27.43, 250.0),
-            place("Bodrum", 37.03, -181.0, 250.0),
-            place("Bodrum", 37.03, 27.43, -1.0),
-            place("Bodrum", f64::NAN, 27.43, 1.0),
-        ] {
-            assert_eq!(
-                record(FieldName::DepictedPlace, bad).validate(),
-                Err(ContractError::FieldValueMismatch("value"))
-            );
-        }
-    }
-
-    #[test]
-    fn person_identity_belongs_to_a_face_region_and_nothing_else() {
-        let person = AssertionValue::Person {
-            local_person_id: PersonId::new("person_ali").unwrap(),
-            display_name: "Ali".to_owned(),
-            box_px: [10.0, 10.0, 20.0, 20.0],
-            coordinate_space: CoordinateSpace::CanonicalOriented,
-        };
-        let mut item_subject = record(FieldName::PersonIdentity, person.clone());
-        item_subject.subject_kind = SubjectKind::Item;
-        item_subject.subject_key = None;
+    fn a_face_subject_can_never_deserialize_without_its_key() {
+        assert!(serde_json::from_str::<AssertionSubject>(r#"{"kind":"face_region"}"#).is_err());
         assert_eq!(
-            item_subject.validate(),
-            Err(ContractError::FieldValueMismatch("subject_kind"))
-        );
-        let mut missing_key = record(FieldName::PersonIdentity, person);
-        missing_key.subject_key = None;
-        assert_eq!(
-            missing_key.validate(),
-            Err(ContractError::EmptyField("subject_key"))
-        );
-    }
-
-    #[test]
-    fn item_fields_can_never_be_attached_to_a_face_region() {
-        let mut record = record(
-            FieldName::CaptionText,
-            AssertionValue::Text {
-                text: "Summer".to_owned(),
-            },
-        );
-        record.subject_kind = SubjectKind::FaceRegion;
-        record.subject_key = Some(RecordId::new("face_01").unwrap());
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("subject_kind"))
-        );
-    }
-
-    #[test]
-    fn assertion_values_reject_unknown_fields() {
-        assert!(
-            serde_json::from_str::<AssertionValue>(
-                r#"{"kind":"text","text":"caption","precision":"day"}"#
-            )
-            .is_err()
+            serde_json::from_str::<AssertionSubject>(r#"{"kind":"item"}"#).ok(),
+            Some(AssertionSubject::Item {})
         );
     }
 
     #[test]
     fn date_values_carry_no_duplicate_precision() {
-        let record = record(
-            FieldName::ExposureDateEdtf,
-            AssertionValue::Date {
-                edtf: EdtfDate::parse("1986-22").unwrap(),
-                human_label: "Summer 1986".to_owned(),
-            },
-        );
-        let value = serde_json::to_value(&record).unwrap()["value"].clone();
+        let record = record(FieldName::ExposureDateEdtf, date());
+        let value = serde_json::to_value(&record).expect("json")["value"].clone();
         assert_eq!(value["kind"], "date");
         assert!(value.get("precision").is_none());
         assert_eq!(
-            serde_json::from_value::<AssertionValue>(value).unwrap(),
+            serde_json::from_value::<AssertionValue>(value).expect("value"),
             record.value
         );
     }

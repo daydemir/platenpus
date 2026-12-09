@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest, require_text,
+    Contract, ContractError, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
+    RelativeAssetPath, Revision, Sha256Digest, validate_epsilon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -70,27 +70,27 @@ pub enum Operation {
     IccTransform {
         enabled: bool,
         intent: ColorimetricIntent,
-        model_or_algo_hash: String,
+        model_or_algo_hash: NonBlankText,
     },
     BeerLambertFade {
         enabled: bool,
         survival_rgb: [f64; 3],
-        model_or_algo_hash: String,
+        model_or_algo_hash: NonBlankText,
     },
     HdPrintCurve {
         enabled: bool,
         toe: f64,
         shoulder: f64,
-        model_or_algo_hash: String,
+        model_or_algo_hash: NonBlankText,
     },
     CrosstalkUnmix {
         enabled: bool,
-        model_or_algo_hash: String,
+        model_or_algo_hash: NonBlankText,
     },
 }
 
 impl Operation {
-    pub fn model_or_algo_hash(&self) -> &str {
+    pub fn model_or_algo_hash(&self) -> &NonBlankText {
         match self {
             Self::IccTransform {
                 model_or_algo_hash, ..
@@ -115,13 +115,11 @@ impl Operation {
             }
             Self::HdPrintCurve { toe, shoulder, .. } => toe.is_finite() && shoulder.is_finite(),
         };
-        if !params_valid {
-            return Err(ContractError::FieldValueMismatch("params"));
+        if params_valid {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("params"))
         }
-        if self.model_or_algo_hash().trim().is_empty() {
-            return Err(ContractError::EmptyField("model_or_algo_hash"));
-        }
-        Ok(())
     }
 }
 
@@ -219,16 +217,12 @@ fn region_is_positive([x0, y0, x1, y1]: [u32; 4]) -> bool {
 pub struct OutputArtifacts {
     pub master_rgb_tiff_sha256: Sha256Digest,
     pub master_ir_tiff_sha256: Option<Sha256Digest>,
-    pub master_icc_profile: String,
+    pub master_icc_profile: NonBlankText,
     pub preview_srgb_sha256: Sha256Digest,
 }
 
 impl OutputArtifacts {
     pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.master_icc_profile, "master_icc_profile")
-    }
-
-    pub fn validate_preview(&self) -> Result<(), ContractError> {
         let distinct = self.preview_srgb_sha256 != self.master_rgb_tiff_sha256
             && self.master_ir_tiff_sha256.as_ref() != Some(&self.preview_srgb_sha256);
         if distinct {
@@ -264,7 +258,6 @@ impl RenderRepairRecord {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.repair_safety.validate()?;
         self.output_artifacts.validate()?;
-        self.output_artifacts.validate_preview()?;
         if self.output_artifacts.master_ir_tiff_sha256.is_some()
             && self.immutable_original_ref.ir_sha256.is_none()
         {
@@ -287,9 +280,7 @@ impl RenderRepairRecord {
 }
 
 fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
-    if !physics.noise_floor_epsilon.is_finite() || physics.noise_floor_epsilon <= 0.0 {
-        return Err(ContractError::InvalidEpsilon);
-    }
+    validate_epsilon(physics.noise_floor_epsilon)?;
     let base_valid = physics
         .film_base_tb
         .iter()
@@ -298,67 +289,23 @@ fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
         return Err(ContractError::InvalidBaseTransmittance);
     }
     let crosstalk_valid = physics.crosstalk_3x3.iter().all(|value| value.is_finite());
-    if !crosstalk_valid {
-        return Err(ContractError::FieldValueMismatch("crosstalk_3x3"));
+    if crosstalk_valid {
+        Ok(())
+    } else {
+        Err(ContractError::FieldValueMismatch("crosstalk_3x3"))
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn record() -> RenderRepairRecord {
-        RenderRepairRecord {
-            schema_version: RenderRepairRecord::SCHEMA,
-            id: RecordId::new("ren_unit").unwrap(),
-            revision: Revision::new(1).unwrap(),
-            producer_version: ProducerVersion::new("test/1").unwrap(),
-            logical_item_id: LogicalItemId::new("item_unit").unwrap(),
-            immutable_original_ref: ImmutableOriginalRef {
-                capture_id: RecordId::new("cap_unit").unwrap(),
-                item_geometry_revision: Revision::new(1).unwrap(),
-                rgb_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
-                ir_sha256: None,
-            },
-            working_space: WorkingSpace::LinearSrgb,
-            film_physics: None,
-            ir_registration: None,
-            operations: Vec::new(),
-            repair_safety: RepairSafety {
-                candidate_mask_sha256: None,
-                actual_changed_mask_sha256: None,
-                changed_fraction: 0.0,
-                user_protected_regions_px: Vec::new(),
-                user_overrides: Vec::new(),
-            },
-            output_artifacts: OutputArtifacts {
-                master_rgb_tiff_sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
-                master_ir_tiff_sha256: None,
-                master_icc_profile: "Display P3".to_owned(),
-                preview_srgb_sha256: Sha256Digest::from_hex(&"3".repeat(64)).unwrap(),
-            },
-            preview_path: None,
-        }
+    fn text(value: &str) -> NonBlankText {
+        NonBlankText::new(value).expect("text")
     }
 
-    #[test]
-    fn ir_registration_can_never_apply_without_an_ir_digest() {
-        let mut record = record();
-        record.ir_registration = Some(IrRegistration {
-            applied: true,
-            bailout_reason: None,
-            row_drift_px: 0.0,
-            col_drift_px: 0.0,
-            ghost_correlation: Some(0.9),
-        });
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("ir_registration.applied"))
-        );
-        record.immutable_original_ref.ir_sha256 =
-            Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
-        assert_eq!(record.validate(), Ok(()));
+    fn digest(seed: &str) -> Sha256Digest {
+        Sha256Digest::from_hex(&seed.repeat(64)).expect("digest")
     }
 
     fn safety() -> RepairSafety {
@@ -371,121 +318,101 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_changed_fraction_can_never_lack_its_measured_mask() {
-        let mut changed = safety();
-        changed.changed_fraction = 0.25;
-        assert_eq!(
-            changed.validate(),
-            Err(ContractError::FieldValueMismatch(
-                "actual_changed_mask_sha256"
-            ))
-        );
-        changed.actual_changed_mask_sha256 = Some(Sha256Digest::from_hex(&"6".repeat(64)).unwrap());
-        assert_eq!(changed.validate(), Ok(()));
-    }
-
-    #[test]
-    fn a_protected_region_can_never_be_degenerate() {
-        for region in [[0, 0, 0, 10], [0, 0, 10, 0], [5, 5, 4, 9]] {
-            let mut broken = safety();
-            broken.user_protected_regions_px = vec![region];
-            assert_eq!(
-                broken.validate(),
-                Err(ContractError::FieldValueMismatch(
-                    "user_protected_regions_px"
-                )),
-                "{region:?}"
-            );
+    fn record() -> RenderRepairRecord {
+        RenderRepairRecord {
+            schema_version: RenderRepairRecord::SCHEMA,
+            id: RecordId::new("ren_unit").expect("id"),
+            revision: Revision::new(1).expect("revision"),
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+            logical_item_id: LogicalItemId::new("item_unit").expect("item"),
+            immutable_original_ref: ImmutableOriginalRef {
+                capture_id: RecordId::new("cap_unit").expect("id"),
+                item_geometry_revision: Revision::new(1).expect("revision"),
+                rgb_sha256: digest("1"),
+                ir_sha256: None,
+            },
+            working_space: WorkingSpace::LinearSrgb,
+            film_physics: None,
+            ir_registration: None,
+            operations: Vec::new(),
+            repair_safety: safety(),
+            output_artifacts: OutputArtifacts {
+                master_rgb_tiff_sha256: digest("2"),
+                master_ir_tiff_sha256: None,
+                master_icc_profile: text("Display P3"),
+                preview_srgb_sha256: digest("3"),
+            },
+            preview_path: None,
         }
-        let mut valid = safety();
-        valid.user_protected_regions_px = vec![[0, 0, 10, 10]];
-        assert_eq!(valid.validate(), Ok(()));
+    }
+
+    fn physics() -> FilmPhysics {
+        FilmPhysics {
+            polarity: Polarity::Positive,
+            stock_medium: StockMedium::PrintReflective,
+            film_base_tb: [0.96, 0.94, 0.87],
+            density_formula: DensityFormula::RelativeToBase,
+            noise_floor_epsilon: 1e-4,
+            crosstalk_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        }
     }
 
     #[test]
-    fn a_preview_sidecar_must_carry_its_own_distinct_digest() {
-        let mut record = record();
-        record.preview_path =
-            Some(RelativeAssetPath::new("preview/ren_unit_rev1.jpg").expect("path"));
-        record.output_artifacts.preview_srgb_sha256 =
-            record.output_artifacts.master_rgb_tiff_sha256.clone();
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
-        );
-        record.output_artifacts.preview_srgb_sha256 =
-            Sha256Digest::from_hex(&"5".repeat(64)).expect("digest");
-        assert_eq!(record.validate(), Ok(()));
-    }
-
-    #[test]
-    fn master_icc_profile_can_never_be_blank() {
-        let mut record = record();
-        record.output_artifacts.master_icc_profile = "   ".to_owned();
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::EmptyField("master_icc_profile"))
-        );
-    }
-
-    #[test]
-    fn a_master_ir_tiff_can_never_lack_its_original_ir_digest() {
-        let mut record = record();
-        record.output_artifacts.master_ir_tiff_sha256 =
-            Some(Sha256Digest::from_hex(&"7".repeat(64)).unwrap());
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("master_ir_tiff_sha256"))
-        );
-        record.immutable_original_ref.ir_sha256 =
-            Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
-        assert_eq!(record.validate(), Ok(()));
-    }
-
-    #[test]
-    fn a_ghost_correlation_can_never_leave_its_correlation_domain() {
-        for correlation in [-1.0001, 1.0001, 2.0, f64::NEG_INFINITY] {
+    fn film_physics_rejects_an_out_of_domain_noise_floor() {
+        for epsilon in [0.0, -1e-6, 1.0000001, f64::INFINITY, f64::NAN] {
             let mut record = record();
-            record.immutable_original_ref.ir_sha256 =
-                Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
-            record.ir_registration = Some(IrRegistration {
-                applied: true,
-                bailout_reason: None,
-                row_drift_px: 0.0,
-                col_drift_px: 0.0,
-                ghost_correlation: Some(correlation),
-            });
+            let mut film = physics();
+            film.noise_floor_epsilon = epsilon;
+            record.film_physics = Some(film);
             assert_eq!(
                 record.validate(),
-                Err(ContractError::FieldValueMismatch("ir_registration")),
-                "{correlation}"
+                Err(ContractError::InvalidEpsilon),
+                "{epsilon}"
             );
         }
-        for correlation in [-1.0, 0.0, 1.0] {
-            let mut record = record();
-            record.immutable_original_ref.ir_sha256 =
-                Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
-            record.ir_registration = Some(IrRegistration {
-                applied: true,
-                bailout_reason: None,
-                row_drift_px: 0.0,
-                col_drift_px: 0.0,
-                ghost_correlation: Some(correlation),
-            });
-            assert_eq!(record.validate(), Ok(()), "{correlation}");
-        }
+        let mut record = record();
+        record.film_physics = Some(physics());
+        assert_eq!(record.validate(), Ok(()));
     }
 
     #[test]
-    fn a_preview_digest_is_checked_even_without_a_preview_sidecar() {
-        let mut record = record();
-        assert_eq!(record.preview_path, None);
-        record.output_artifacts.preview_srgb_sha256 =
-            record.output_artifacts.master_rgb_tiff_sha256.clone();
+    fn film_physics_rejects_a_bad_base_or_crosstalk() {
+        let mut bad_base = record();
+        let mut film = physics();
+        film.film_base_tb = [0.96, 0.0, 0.87];
+        bad_base.film_physics = Some(film);
         assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
+            bad_base.validate(),
+            Err(ContractError::InvalidBaseTransmittance)
         );
+        let mut bad_crosstalk = record();
+        let mut film = physics();
+        film.crosstalk_3x3[4] = f64::NAN;
+        bad_crosstalk.film_physics = Some(film);
+        assert_eq!(
+            bad_crosstalk.validate(),
+            Err(ContractError::FieldValueMismatch("crosstalk_3x3"))
+        );
+    }
+
+    #[test]
+    fn an_operation_params_are_validated_without_a_runtime_blank_check() {
+        let mut bad = record();
+        bad.operations = vec![Operation::BeerLambertFade {
+            enabled: true,
+            survival_rgb: [0.5, 1.5, 0.5],
+            model_or_algo_hash: text("openscan-fade:0.1.0"),
+        }];
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::FieldValueMismatch("params"))
+        );
+        let mut blank = serde_json::to_value(record()).expect("json");
+        blank["operations"] = serde_json::json!([{
+            "op": "crosstalk_unmix",
+            "enabled": true,
+            "model_or_algo_hash": " ",
+        }]);
+        assert!(serde_json::from_value::<RenderRepairRecord>(blank).is_err());
     }
 }

@@ -39,13 +39,6 @@ pub enum ContractError {
     FieldValueMismatch(&'static str),
 }
 
-pub(crate) fn require_text(value: &str, field: &'static str) -> Result<(), ContractError> {
-    if value.trim().is_empty() {
-        return Err(ContractError::EmptyField(field));
-    }
-    Ok(())
-}
-
 macro_rules! string_newtype {
     ($name:ident, $field:literal, $validate:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,6 +94,7 @@ macro_rules! string_newtype {
     };
 }
 
+string_newtype!(NonBlankText, "text", |_| Ok(()));
 string_newtype!(RecordId, "id", |_| Ok(()));
 string_newtype!(LogicalItemId, "logical_item_id", |_| Ok(()));
 string_newtype!(BatchId, "batch_id", |_| Ok(()));
@@ -217,11 +211,9 @@ impl Contract {
 }
 
 string_newtype!(RelativeAssetPath, "path", |value| {
-    let portable = value == value.trim()
-        && !value.starts_with('/')
+    let portable = !value.starts_with('/')
         && !value.ends_with('/')
         && !value.contains(['\\', ':'])
-        && !value.chars().any(char::is_control)
         && value
             .split('/')
             .all(|segment| !matches!(segment, "" | "." | ".."));

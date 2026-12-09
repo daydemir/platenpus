@@ -93,7 +93,6 @@ Produced by: Tier 1–3 drivers & File Ingest → Consumed by: `climb-crop`, `cl
         "dpi_y": { "type": "number" },
         "bit_depth_per_channel": { "type": "integer" },
         "effective_bit_depth_verified": { "type": "boolean" },
-        "has_ir_plane": { "type": "boolean" },
         "ir_verified_non_synthetic": { "type": "boolean" }
       }
     },
@@ -182,19 +181,24 @@ Produced by: `climb-crop` (Auto-split & Flip-pair) → Consumed by: `climb-color
     },
     "back_association": {
       "type": "object",
-      "required": ["status", "blank_back_detected"],
+      "required": ["status", "capture"],
       "properties": {
         "status": {
           "enum": ["paired_auto", "paired_confirmed", "paired_blank", "unmatched", "ambiguous", "none_captured"],
-          "description": "capture_id and capture_sha256 are present together. paired_* requires both, no other status may carry them on a non-orphan item, and orphan_back requires both with status unmatched or ambiguous."
+          "description": "blank_back_detected is derived from paired_blank rather than stored. paired_* requires capture, no other status may carry it on a non-orphan item, and orphan_back requires it with status unmatched or ambiguous."
         },
-        "capture_id": { "type": ["string", "null"] },
-        "capture_sha256": { "type": ["string", "null"] },
+        "capture": {
+          "type": ["object", "null"],
+          "required": ["capture_id", "sha256"],
+          "properties": {
+            "capture_id": { "type": "string" },
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        },
         "polygon_px": { "type": ["array", "null"] },
         "rotation_deg": { "type": ["number", "null"] },
         "pair_confidence": { "type": ["number", "null"] },
         "flip_model_used": { "enum": ["duplex", "sheet_horizontal", "sheet_vertical", "individual_in_place", "manual", "none"] },
-        "blank_back_detected": { "type": "boolean" },
         "candidate_alternatives": { "type": "array", "items": { "type": "object" } }
       }
     },
@@ -300,7 +304,7 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
   "type": "object",
   "required": [
     "schema_version", "id", "revision", "producer_version", "logical_item_id",
-    "subject_kind", "subject_key", "field_name", "value", "provenance", "state"
+    "subject", "field_name", "value", "provenance", "state"
   ],
   "properties": {
     "schema_version": { "const": "assertion.v1" },
@@ -308,10 +312,9 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
     "revision": { "type": "integer", "minimum": 1 },
     "producer_version": { "type": "string" },
     "logical_item_id": { "type": "string" },
-    "subject_kind": { "enum": ["item", "face_region"] },
-    "subject_key": {
-      "type": ["string", "null"],
-      "description": "Stable face identity anchor (the face-cluster id). Required for face_region and forbidden for item. Supersede lineage for faces is keyed on this value, never on box_px."
+    "subject": {
+      "type": "object",
+      "description": "Tagged subject. {\"kind\":\"item\"} carries nothing else; {\"kind\":\"face_region\",\"subject_key\":\"<face cluster id>\"} carries the stable face identity anchor. Supersede lineage for faces is keyed on this value, never on box_px, and the compiler forbids a face subject without a key."
     },
     "field_name": {
       "enum": [
@@ -496,7 +499,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "device": { "manufacturer": "Epson", "model": "Perfection V850 Pro", "transport": "ica", "serial_hash": null },
     "backend": { "name": "imagecapturecore", "version": "macOS-15.4" },
     "requested_settings": { "dpi": 600, "bit_depth_per_channel": 16, "media_source": "platen", "request_ir": false, "exposure_ev": null },
-    "actual_settings": { "dpi_x": 600, "dpi_y": 600, "bit_depth_per_channel": 16, "effective_bit_depth_verified": true, "has_ir_plane": false, "ir_verified_non_synthetic": false },
+    "actual_settings": { "dpi_x": 600, "dpi_y": 600, "bit_depth_per_channel": 16, "effective_bit_depth_verified": true, "ir_verified_non_synthetic": false },
     "dimensions_px": { "width": 5100, "height": 7020, "exif_orientation": 1 },
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
@@ -528,7 +531,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "device": { "manufacturer": "Epson", "model": "Perfection V850 Pro", "transport": "ica", "serial_hash": null },
     "backend": { "name": "imagecapturecore", "version": "macOS-15.4" },
     "requested_settings": { "dpi": 600, "bit_depth_per_channel": 16, "media_source": "platen", "request_ir": false, "exposure_ev": null },
-    "actual_settings": { "dpi_x": 600, "dpi_y": 600, "bit_depth_per_channel": 16, "effective_bit_depth_verified": true, "has_ir_plane": false, "ir_verified_non_synthetic": false },
+    "actual_settings": { "dpi_x": 600, "dpi_y": 600, "bit_depth_per_channel": 16, "effective_bit_depth_verified": true, "ir_verified_non_synthetic": false },
     "dimensions_px": { "width": 5100, "height": 7020, "exif_orientation": 1 },
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
@@ -557,8 +560,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "item_kind": "print",
     "sequence_index": 1,
     "front_region": {
-      "capture_id": "cap_front_01",
-      "capture_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "capture": { "capture_id": "cap_front_01", "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
       "coordinate_space": "source_raw",
       "polygon_px": [[120.0, 140.0], [2520.0, 145.0], [2512.0, 3745.0], [112.0, 3740.0]],
       "rotation_deg": -0.15,
@@ -568,13 +570,11 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "back_association": {
       "status": "paired_auto",
-      "capture_id": "cap_back_01",
-      "capture_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "capture": { "capture_id": "cap_back_01", "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222" },
       "polygon_px": [[2585.0, 138.0], [4985.0, 142.0], [4980.0, 3742.0], [2580.0, 3738.0]],
       "rotation_deg": 0.1,
       "pair_confidence": 0.99,
       "flip_model_used": "sheet_horizontal",
-      "blank_back_detected": false,
       "candidate_alternatives": []
     },
     "review_state": "confirmed"
@@ -588,8 +588,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "item_kind": "print",
     "sequence_index": 2,
     "front_region": {
-      "capture_id": "cap_front_01",
-      "capture_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "capture": { "capture_id": "cap_front_01", "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
       "coordinate_space": "source_raw",
       "polygon_px": [[2600.0, 180.0], [5000.0, 180.0], [5000.0, 3780.0], [2600.0, 3780.0]],
       "rotation_deg": 0.0,
@@ -599,13 +598,11 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "back_association": {
       "status": "ambiguous",
-      "capture_id": "cap_back_01",
-      "capture_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "capture": { "capture_id": "cap_back_01", "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222" },
       "polygon_px": [[290.0, 310.0], [2619.0, 891.0], [1748.0, 4384.0], [-581.0, 3803.0]],
       "rotation_deg": 14.0,
       "pair_confidence": 0.42,
       "flip_model_used": "sheet_horizontal",
-      "blank_back_detected": false,
       "candidate_alternatives": [{ "capture_id": "cap_back_01", "reason": "centroid_shift_gt_25mm_after_flip" }]
     },
     "review_state": "suggested"
@@ -619,8 +616,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "item_kind": "print",
     "sequence_index": 2,
     "front_region": {
-      "capture_id": "cap_front_01",
-      "capture_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "capture": { "capture_id": "cap_front_01", "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
       "coordinate_space": "source_raw",
       "polygon_px": [[2600.0, 180.0], [5000.0, 180.0], [5000.0, 3780.0], [2600.0, 3780.0]],
       "rotation_deg": 0.0,
@@ -630,13 +626,11 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "back_association": {
       "status": "paired_confirmed",
-      "capture_id": "cap_back_01",
-      "capture_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "capture": { "capture_id": "cap_back_01", "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222" },
       "polygon_px": [[290.0, 310.0], [2619.0, 891.0], [1748.0, 4384.0], [-581.0, 3803.0]],
       "rotation_deg": 14.0,
       "pair_confidence": 1.0,
       "flip_model_used": "manual",
-      "blank_back_detected": false,
       "candidate_alternatives": []
     },
     "review_state": "user_adjusted"
@@ -650,8 +644,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "item_kind": "print",
     "sequence_index": 3,
     "front_region": {
-      "capture_id": "cap_front_01",
-      "capture_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "capture": { "capture_id": "cap_front_01", "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
       "coordinate_space": "source_raw",
       "polygon_px": [[140.0, 3920.0], [2540.0, 3920.0], [2540.0, 6900.0], [140.0, 6900.0]],
       "rotation_deg": 0.0,
@@ -661,13 +654,11 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "back_association": {
       "status": "paired_blank",
-      "capture_id": "cap_back_01",
-      "capture_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "capture": { "capture_id": "cap_back_01", "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222" },
       "polygon_px": [[2560.0, 3920.0], [4960.0, 3920.0], [4960.0, 6900.0], [2560.0, 6900.0]],
       "rotation_deg": 0.0,
       "pair_confidence": 0.98,
       "flip_model_used": "sheet_horizontal",
-      "blank_back_detected": true,
       "candidate_alternatives": []
     },
     "review_state": "confirmed"
@@ -718,9 +709,9 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "revision": 1,
     "producer_version": "openscan-enrich/0.1.0",
     "logical_item_id": "item_P1",
-    "subject_kind": "item",
+    "subject": { "kind": "item" },
     "field_name": "exposure_date_edtf",
-    "value": { "edtf": "1986-22", "precision": "season", "human_label": "Summer 1986" },
+    "value": { "kind": "date", "edtf": "1986-22", "human_label": "Summer 1986" },
     "evidence": {
       "side": "back",
       "capture_id": "cap_back_01",
@@ -739,7 +730,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "revision": 1,
     "producer_version": "openscan-enrich/0.1.0",
     "logical_item_id": "item_P1",
-    "subject_kind": "item",
+    "subject": { "kind": "item" },
     "field_name": "lab_processing_date_edtf",
     "value": { "edtf": "1986-09-04", "precision": "day", "human_label": "1986-09-04 (Lab print stamp)" },
     "evidence": {
@@ -760,8 +751,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "revision": 1,
     "producer_version": "openscan-enrich/0.1.0",
     "logical_item_id": "item_P2",
-    "subject_kind": "face_region",
-    "subject_key": "face_mehmet_01",
+    "subject": { "kind": "face_region", "subject_key": "face_mehmet_01" },
     "field_name": "person_identity",
     "value": { "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": { "side": "front", "capture_id": "cap_front_01", "literal_transcription": null, "region_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
@@ -776,8 +766,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "revision": 2,
     "producer_version": "openscan-ui/0.1.0",
     "logical_item_id": "item_P2",
-    "subject_kind": "face_region",
-    "subject_key": "face_mehmet_01",
+    "subject": { "kind": "face_region", "subject_key": "face_mehmet_01" },
     "field_name": "person_identity",
     "value": { "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": null,
@@ -792,8 +781,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "revision": 3,
     "producer_version": "openscan-ui/0.1.0",
     "logical_item_id": "item_P2",
-    "subject_kind": "face_region",
-    "subject_key": "face_mehmet_01",
+    "subject": { "kind": "face_region", "subject_key": "face_mehmet_01" },
     "field_name": "person_identity",
     "value": { "local_person_id": "person_ali", "display_name": "Ali Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": null,
@@ -862,7 +850,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
 
 > **Traceability Guarantee:** From the records above, any independent auditor can reconstruct:
 > - Original immutable front & back captures (`cap_front_01`, `cap_back_01`),
-> - Exact manual recovery of `P2`'s shifted back (`geom_p2_rev1 -> geom_p2_rev2`) while preserving `P3`'s blank back (`capture_id` present, `blank_back_detected: true`),
+> - Exact manual recovery of `P2`'s shifted back (`geom_p2_rev1 -> geom_p2_rev2`) while preserving `P3`'s blank back (`capture` present, status `paired_blank`),
 > - Why `P1` retains seasonal EDTF `1986-22` alongside the September lab print stamp without overwriting either,
 > - Why `P2`'s face was reassigned cleanly from `Mehmet` to `Ali` (`rev 1 -> 2 -> 3`), and
 > - How `P2`'s lost Google Photos acknowledgment recovered using identical retained bytes (`sha256:6666...`) without duplicating `P1` or `P3`.

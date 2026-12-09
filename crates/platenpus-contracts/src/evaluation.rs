@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use crate::{
-    BaselineId, Contract, ContractError, CorpusId, GitSha, MetricName, ProducerVersion, RecordId,
-    Revision, Sha256Digest, require_text,
+    BaselineId, Contract, ContractError, CorpusId, GitSha, MetricName, NonBlankText,
+    ProducerVersion, RecordId, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -96,18 +96,10 @@ impl EvalStratumScore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostEnvironment {
-    pub os: String,
-    pub os_version: String,
-    pub cpu: String,
+    pub os: NonBlankText,
+    pub os_version: NonBlankText,
+    pub cpu: NonBlankText,
     pub memory_bytes: NonZeroU64,
-}
-
-impl HostEnvironment {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.os, "host_environment.os")?;
-        require_text(&self.os_version, "host_environment.os_version")?;
-        require_text(&self.cpu, "host_environment.cpu")
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,7 +108,7 @@ pub struct Scores {
     pub point_estimate: f64,
     pub ci95_low: f64,
     pub ci95_high: f64,
-    pub per_stratum: Option<BTreeMap<String, EvalStratumScore>>,
+    pub per_stratum: Option<BTreeMap<NonBlankText, EvalStratumScore>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,10 +143,10 @@ pub struct EvaluationRunRecord {
     pub candidate_git_sha: GitSha,
     pub artifact_sha256: Sha256Digest,
     pub host_environment: Option<HostEnvironment>,
-    pub hypothesis: String,
+    pub hypothesis: NonBlankText,
     pub preregistered_primary_metric: MetricName,
     pub gates: BTreeMap<GateName, EvalGateResult>,
-    pub missing_cells: Vec<String>,
+    pub missing_cells: Vec<NonBlankText>,
     pub random_seed: Option<u64>,
     pub sample_unit: SampleUnit,
     pub scores: Scores,
@@ -176,16 +168,14 @@ impl EvaluationRunRecord {
         {
             return Err(ContractError::FieldValueMismatch("scores"));
         }
-        require_text(&self.hypothesis, "hypothesis")?;
-        if let Some(host) = &self.host_environment {
-            host.validate()?;
-        }
         self.cost_and_time.validate()?;
-        for cell in &self.missing_cells {
-            require_text(cell, "missing_cells")?;
-        }
-        for (stratum, score) in self.scores.per_stratum.iter().flatten() {
-            require_text(stratum, "per_stratum")?;
+        for score in self
+            .scores
+            .per_stratum
+            .iter()
+            .flatten()
+            .map(|(_, score)| score)
+        {
             score.validate()?;
         }
         Ok(())
@@ -196,38 +186,6 @@ impl EvaluationRunRecord {
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
-
-    fn run() -> EvaluationRunRecord {
-        let text = serde_json::json!({
-            "schema_version": "evaluation_run.v1",
-            "id": "eval_unit",
-            "revision": 1,
-            "producer_version": "platenpus-climb/0.1.0",
-            "climb_name": "climb-crop",
-            "corpus_id": "corpus_v0_dev",
-            "split": "v0_dev",
-            "baseline_id": "baseline_crop_v0",
-            "candidate_git_sha": "0350681",
-            "artifact_sha256": format!("sha256:{}", "7".repeat(64)),
-            "host_environment": null,
-            "hypothesis": "Edge-only deskew raises corner accuracy",
-            "preregistered_primary_metric": "corner_rmse_px",
-            "gates": { "deterministic_rerun": "pass" },
-            "missing_cells": [],
-            "random_seed": null,
-            "sample_unit": "bed",
-            "scores": {
-                "point_estimate": 1.8,
-                "ci95_low": 1.7,
-                "ci95_high": 1.9,
-                "per_stratum": { "print": { "point_estimate": 1.8, "sample_count": 24 } },
-            },
-            "cost_and_time": { "wall_seconds": 1.0, "council_tokens_cost_units": 0.5 },
-            "decision": "keep_new_best",
-        })
-        .to_string();
-        serde_json::from_str(&text).expect("evaluation run")
-    }
 
     #[test]
     fn a_stratum_can_never_hold_zero_samples() {
@@ -243,36 +201,7 @@ mod tests {
             "sample_count": 3,
         }))
         .expect("score");
-        assert_eq!(score.sample_count, NonZeroU32::new(3).unwrap());
+        assert_eq!(score.sample_count, NonZeroU32::new(3).expect("count"));
         assert_eq!(score.validate(), Ok(()));
-    }
-
-    #[test]
-    fn a_hypothesis_missing_cell_or_stratum_key_can_never_be_blank() {
-        let base = run();
-        assert_eq!(base.validate(), Ok(()));
-
-        let mut blank_hypothesis = base.clone();
-        blank_hypothesis.hypothesis = "   ".to_owned();
-        assert_eq!(
-            blank_hypothesis.validate(),
-            Err(ContractError::EmptyField("hypothesis"))
-        );
-
-        let mut blank_cell = base.clone();
-        blank_cell.missing_cells = vec![" \t".to_owned()];
-        assert_eq!(
-            blank_cell.validate(),
-            Err(ContractError::EmptyField("missing_cells"))
-        );
-
-        let mut blank_stratum = base;
-        if let Some(per_stratum) = blank_stratum.scores.per_stratum.as_mut() {
-            per_stratum.insert(String::new(), *per_stratum.values().next().unwrap());
-        }
-        assert_eq!(
-            blank_stratum.validate(),
-            Err(ContractError::EmptyField("per_stratum"))
-        );
     }
 }

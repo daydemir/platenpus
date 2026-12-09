@@ -43,6 +43,10 @@ enum Command {
     Ingest {
         #[arg(long, value_name = "FILE")]
         source: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        icc_profile: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        ir_plane: Option<PathBuf>,
         #[arg(long, value_parser = value_parser!(RecordId))]
         capture_id: RecordId,
         #[arg(long, value_parser = value_parser!(BatchId))]
@@ -185,6 +189,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Ingest {
             source,
+            icc_profile,
+            ir_plane,
             capture_id,
             batch_id,
             side,
@@ -193,6 +199,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             root,
             IngestRequest {
                 source_path: source,
+                icc_profile,
+                ir_plane,
                 capture_id,
                 batch_id,
                 side,

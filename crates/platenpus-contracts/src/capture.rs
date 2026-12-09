@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use crate::{
-    BatchId, Contract, ContractError, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest, UtcTimestamp, require_text,
+    BatchId, Contract, ContractError, NonBlankText, ProducerVersion, RecordId, RelativeAssetPath,
+    Revision, Sha256Digest, UtcTimestamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -46,6 +46,12 @@ pub enum Transport {
     CameraFile,
 }
 
+impl Transport {
+    pub const fn is_file(self) -> bool {
+        matches!(self, Self::File | Self::CameraFile)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaSource {
@@ -55,6 +61,12 @@ pub enum MediaSource {
     TpuNegative,
     TpuPositive,
     File,
+}
+
+impl MediaSource {
+    pub const fn is_file(self) -> bool {
+        matches!(self, Self::File)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -158,31 +170,17 @@ pub enum PlaneRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
-    pub manufacturer: String,
-    pub model: String,
+    pub manufacturer: NonBlankText,
+    pub model: NonBlankText,
     pub transport: Transport,
     pub serial_hash: Option<Sha256Digest>,
-}
-
-impl Device {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.manufacturer, "device.manufacturer")?;
-        require_text(&self.model, "device.model")
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
-    pub name: String,
-    pub version: String,
-}
-
-impl Backend {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.name, "backend.name")?;
-        require_text(&self.version, "backend.version")
-    }
+    pub name: NonBlankText,
+    pub version: NonBlankText,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,7 +214,6 @@ pub struct ActualSettings {
     pub dpi_y: f64,
     pub bit_depth_per_channel: BitDepth,
     pub effective_bit_depth_verified: bool,
-    pub has_ir_plane: bool,
     pub ir_verified_non_synthetic: bool,
 }
 
@@ -225,11 +222,6 @@ impl ActualSettings {
         let positive = |value: f64| value.is_finite() && value > 0.0;
         if !positive(self.dpi_x) || !positive(self.dpi_y) {
             return Err(ContractError::FieldValueMismatch("actual_settings.dpi"));
-        }
-        if !self.has_ir_plane && self.ir_verified_non_synthetic {
-            return Err(ContractError::FieldValueMismatch(
-                "actual_settings.ir_verified_non_synthetic",
-            ));
         }
         Ok(())
     }
@@ -256,13 +248,12 @@ pub struct ChannelPlane {
     pub role: PlaneRole,
     pub channel_order: ChannelOrder,
     pub path: RelativeAssetPath,
-    pub original_filename: String,
+    pub original_filename: NonBlankText,
     pub sha256: Sha256Digest,
 }
 
 impl ChannelPlane {
     pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.original_filename, "channel_planes.original_filename")?;
         let channel_order_matches = match self.role {
             PlaneRole::Rgb => matches!(self.channel_order, ChannelOrder::Rgb | ChannelOrder::Bgr),
             PlaneRole::Gray => self.channel_order == ChannelOrder::Gray,
@@ -312,6 +303,7 @@ impl CaptureRecord {
         if self.channel_planes.is_empty() {
             return Err(ContractError::EmptyField("channel_planes"));
         }
+        let file_ingest = self.acquisition_kind == AcquisitionKind::FileIngest;
         if self.acquisition_kind.measures_hardware()
             && (self.device.is_none()
                 || self.backend.is_none()
@@ -324,33 +316,35 @@ impl CaptureRecord {
         {
             return Err(ContractError::FieldValueMismatch("acquisition_kind"));
         }
-        if self.acquisition_kind == AcquisitionKind::FileIngest && self.actual_settings.is_some() {
+        if file_ingest && self.actual_settings.is_some() {
             return Err(ContractError::FieldValueMismatch("actual_settings"));
         }
-        if self.acquisition_kind.measures_hardware() {
-            let declares_file = self
-                .device
-                .as_ref()
-                .is_some_and(|device| device.transport == Transport::File)
-                || self
-                    .requested_settings
-                    .as_ref()
-                    .is_some_and(|settings| settings.media_source == MediaSource::File);
-            if declares_file {
-                return Err(ContractError::FieldValueMismatch("acquisition_kind"));
+        let transport_coherent = match file_ingest {
+            true => {
+                self.requested_settings.is_none()
+                    && self
+                        .device
+                        .as_ref()
+                        .is_none_or(|device| device.transport.is_file())
             }
+            false => {
+                self.device
+                    .as_ref()
+                    .is_none_or(|device| !device.transport.is_file())
+                    && self
+                        .requested_settings
+                        .as_ref()
+                        .is_none_or(|settings| !settings.media_source.is_file())
+            }
+        };
+        if !transport_coherent {
+            return Err(ContractError::FieldValueMismatch("acquisition_kind"));
         }
         if let Some(actual) = &self.actual_settings {
             actual.validate()?;
         }
         if let Some(requested) = &self.requested_settings {
             requested.validate()?;
-        }
-        if let Some(device) = &self.device {
-            device.validate()?;
-        }
-        if let Some(backend) = &self.backend {
-            backend.validate()?;
         }
         for plane in &self.channel_planes {
             plane.validate()?;
@@ -359,11 +353,13 @@ impl CaptureRecord {
             .channel_planes
             .iter()
             .any(|plane| plane.role == PlaneRole::Ir);
-        if let Some(actual) = &self.actual_settings
-            && actual.has_ir_plane != declares_ir_plane
+        if self
+            .actual_settings
+            .as_ref()
+            .is_some_and(|actual| actual.ir_verified_non_synthetic && !declares_ir_plane)
         {
             return Err(ContractError::FieldValueMismatch(
-                "actual_settings.has_ir_plane",
+                "actual_settings.ir_verified_non_synthetic",
             ));
         }
         if let (Some(effective), Some(container)) =
@@ -405,25 +401,39 @@ impl CaptureRecord {
 mod tests {
     use super::*;
 
-    fn capture() -> CaptureRecord {
+    fn text(value: &str) -> NonBlankText {
+        NonBlankText::new(value).expect("text")
+    }
+
+    fn plane(role: PlaneRole, channel_order: ChannelOrder, seed: u8) -> ChannelPlane {
+        ChannelPlane {
+            role,
+            channel_order,
+            path: RelativeAssetPath::new(format!("raw/{}", "1".repeat(64))).expect("path"),
+            original_filename: text(&format!("{seed}.tif")),
+            sha256: Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+        }
+    }
+
+    fn hardware() -> CaptureRecord {
         CaptureRecord {
             schema_version: Contract::CaptureV1,
-            id: RecordId::new("cap_unit").unwrap(),
-            revision: Revision::new(1).unwrap(),
-            producer_version: ProducerVersion::new("test/1").unwrap(),
-            batch_id: BatchId::new("batch_unit").unwrap(),
+            id: RecordId::new("cap_unit").expect("id"),
+            revision: Revision::new(1).expect("revision"),
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+            batch_id: BatchId::new("batch_unit").expect("batch"),
             physical_side: PhysicalSide::Front,
             pass_index: NonZeroU32::MIN,
             acquisition_kind: AcquisitionKind::DirectOs,
             device: Some(Device {
-                manufacturer: "Epson".to_owned(),
-                model: "V850".to_owned(),
+                manufacturer: text("Epson"),
+                model: text("V850"),
                 transport: Transport::Ica,
                 serial_hash: None,
             }),
             backend: Some(Backend {
-                name: "imagecapturecore".to_owned(),
-                version: "1".to_owned(),
+                name: text("imagecapturecore"),
+                version: text("1"),
             }),
             requested_settings: Some(RequestedSettings {
                 dpi: 600.0,
@@ -437,7 +447,6 @@ mod tests {
                 dpi_y: 600.0,
                 bit_depth_per_channel: BitDepth::Bit16,
                 effective_bit_depth_verified: true,
-                has_ir_plane: false,
                 ir_verified_non_synthetic: false,
             }),
             dimensions_px: Some(DimensionsPx {
@@ -451,39 +460,30 @@ mod tests {
             icc_profile_ref: None,
             black_level_ref: None,
             white_level_ref: None,
-            channel_planes: vec![ChannelPlane {
-                role: PlaneRole::Rgb,
-                channel_order: ChannelOrder::Rgb,
-                path: RelativeAssetPath::new(format!("raw/{}", "1".repeat(64))).unwrap(),
-                original_filename: "a.tif".to_owned(),
-                sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
-            }],
+            channel_planes: vec![plane(PlaneRole::Rgb, ChannelOrder::Rgb, 1)],
             completion_state: CompletionState::Completed,
-            captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").unwrap(),
+            captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").expect("stamp"),
         }
     }
 
-    #[test]
-    fn every_channel_order_a_plane_role_can_carry_is_accepted() {
-        let base = capture().channel_planes[0].clone();
-        for (role, channel_order) in [
-            (PlaneRole::Rgb, ChannelOrder::Rgb),
-            (PlaneRole::Rgb, ChannelOrder::Bgr),
-            (PlaneRole::Gray, ChannelOrder::Gray),
-            (PlaneRole::Ir, ChannelOrder::Gray),
-            (PlaneRole::Ir, ChannelOrder::Ir),
-            (PlaneRole::RawOriginal, ChannelOrder::Unknown),
-        ] {
-            let mut plane = base.clone();
-            plane.role = role;
-            plane.channel_order = channel_order;
-            assert_eq!(plane.validate(), Ok(()), "{role:?}/{channel_order:?}");
+    fn ingest() -> CaptureRecord {
+        CaptureRecord {
+            acquisition_kind: AcquisitionKind::FileIngest,
+            device: None,
+            backend: None,
+            requested_settings: None,
+            actual_settings: None,
+            dimensions_px: None,
+            effective_bit_depth: None,
+            container_bit_depth: None,
+            transfer_function: None,
+            channel_planes: vec![plane(PlaneRole::RawOriginal, ChannelOrder::Unknown, 2)],
+            ..hardware()
         }
     }
 
     #[test]
     fn a_plane_role_never_carries_a_channel_order_from_another_role() {
-        let base = capture().channel_planes[0].clone();
         for (role, channel_order) in [
             (PlaneRole::Rgb, ChannelOrder::Gray),
             (PlaneRole::Rgb, ChannelOrder::Ir),
@@ -492,11 +492,8 @@ mod tests {
             (PlaneRole::Ir, ChannelOrder::Rgb),
             (PlaneRole::Ir, ChannelOrder::Bgr),
         ] {
-            let mut plane = base.clone();
-            plane.role = role;
-            plane.channel_order = channel_order;
             assert_eq!(
-                plane.validate(),
+                plane(role, channel_order, 1).validate(),
                 Err(ContractError::FieldValueMismatch("channel_order")),
                 "{role:?}/{channel_order:?}"
             );
@@ -505,68 +502,32 @@ mod tests {
 
     #[test]
     fn zero_pass_index_can_never_deserialize() {
-        let text = r#"{
-            "schema_version": "capture.v1",
-            "id": "cap_zero",
-            "revision": 1,
-            "producer_version": "platenpus-cli/0.1.0",
-            "batch_id": "batch_zero",
-            "physical_side": "front",
-            "pass_index": 0,
-            "acquisition_kind": "file_ingest",
-            "device": null,
-            "backend": null,
-            "requested_settings": null,
-            "actual_settings": null,
-            "dimensions_px": null,
-            "effective_bit_depth": null,
-            "container_bit_depth": null,
-            "transfer_function": null,
-            "icc_profile_ref": null,
-            "black_level_ref": null,
-            "white_level_ref": null,
-            "channel_planes": [],
-            "completion_state": "completed",
-            "captured_at_utc": "2026-12-08T10:01:12Z"
-        }"#;
-        assert!(serde_json::from_str::<CaptureRecord>(text).is_err());
+        let mut value = serde_json::to_value(ingest()).expect("json");
+        value["pass_index"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<CaptureRecord>(value).is_err());
     }
 
     #[test]
     fn ir_can_never_be_verified_without_an_ir_plane() {
-        let mut record = capture();
-        record
-            .actual_settings
-            .as_mut()
-            .unwrap()
-            .ir_verified_non_synthetic = true;
+        let mut record = hardware();
+        if let Some(actual) = record.actual_settings.as_mut() {
+            actual.ir_verified_non_synthetic = true;
+        }
         assert_eq!(
             record.validate(),
             Err(ContractError::FieldValueMismatch(
                 "actual_settings.ir_verified_non_synthetic"
             ))
         );
-        record.actual_settings.as_mut().unwrap().has_ir_plane = true;
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch(
-                "actual_settings.has_ir_plane"
-            ))
-        );
-        record.channel_planes.push(ChannelPlane {
-            role: PlaneRole::Ir,
-            channel_order: ChannelOrder::Gray,
-            path: RelativeAssetPath::new(format!("raw/{}", "2".repeat(64))).unwrap(),
-            original_filename: "ir.tif".to_owned(),
-            sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
-        });
+        record
+            .channel_planes
+            .push(plane(PlaneRole::Ir, ChannelOrder::Gray, 2));
         assert_eq!(record.validate(), Ok(()));
     }
 
     #[test]
-    fn effective_bit_depth_can_never_exceed_the_container() {
-        let mut record = capture();
-        record.effective_bit_depth = Some(BitDepth::Bit16);
+    fn effective_bit_depth_can_never_exceed_the_container_or_the_measured_depth() {
+        let mut record = hardware();
         record.container_bit_depth = Some(ContainerBitDepth::Bit8);
         assert_eq!(
             record.validate(),
@@ -583,118 +544,87 @@ mod tests {
             actual.bit_depth_per_channel = BitDepth::Bit8;
         }
         assert_eq!(record.validate(), Ok(()));
-    }
-
-    #[test]
-    fn a_hardware_capture_can_never_claim_the_file_transport() {
-        let mut record = capture();
-        if let Some(device) = record.device.as_mut() {
-            device.transport = Transport::File;
-        }
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("acquisition_kind"))
-        );
-
-        let mut record = capture();
-        if let Some(settings) = record.requested_settings.as_mut() {
-            settings.media_source = MediaSource::File;
-        }
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("acquisition_kind"))
-        );
-    }
-
-    #[test]
-    fn file_ingest_can_never_claim_hardware_measured_settings() {
-        let mut record = capture();
-        record.acquisition_kind = AcquisitionKind::FileIngest;
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch("actual_settings"))
-        );
-
-        let mut unverified = capture();
-        unverified.acquisition_kind = AcquisitionKind::FileIngest;
-        if let Some(actual) = unverified.actual_settings.as_mut() {
-            actual.effective_bit_depth_verified = false;
-        }
-        assert_eq!(
-            unverified.validate(),
-            Err(ContractError::FieldValueMismatch("actual_settings"))
-        );
-
-        let mut record = capture();
-        record.acquisition_kind = AcquisitionKind::FileIngest;
-        record.device = None;
-        record.backend = None;
-        record.requested_settings = None;
-        record.actual_settings = None;
-        record.dimensions_px = None;
-        record.effective_bit_depth = None;
-        record.container_bit_depth = None;
-        record.transfer_function = None;
-        assert_eq!(record.validate(), Ok(()));
-    }
-
-    #[test]
-    fn an_effective_bit_depth_can_never_exceed_the_measured_settings() {
-        let mut record = capture();
         record.effective_bit_depth = Some(BitDepth::Bit16);
-        if let Some(actual) = record.actual_settings.as_mut() {
-            actual.bit_depth_per_channel = BitDepth::Bit8;
-        }
         assert_eq!(
             record.validate(),
             Err(ContractError::FieldValueMismatch("effective_bit_depth"))
         );
-        if let Some(actual) = record.actual_settings.as_mut() {
-            actual.bit_depth_per_channel = BitDepth::Bit16;
+    }
+
+    #[test]
+    fn a_hardware_capture_can_never_claim_a_file_transport_or_file_media_source() {
+        for mutate in [
+            (|record: &mut CaptureRecord| {
+                if let Some(device) = record.device.as_mut() {
+                    device.transport = Transport::File;
+                }
+            }) as fn(&mut CaptureRecord),
+            |record: &mut CaptureRecord| {
+                if let Some(settings) = record.requested_settings.as_mut() {
+                    settings.media_source = MediaSource::File;
+                }
+            },
+        ] {
+            let mut record = hardware();
+            mutate(&mut record);
+            assert_eq!(
+                record.validate(),
+                Err(ContractError::FieldValueMismatch("acquisition_kind"))
+            );
         }
-        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn file_ingest_can_never_claim_hardware_settings_or_a_hardware_transport() {
+        let mut measured = ingest();
+        measured.actual_settings = Some(ActualSettings {
+            dpi_x: 600.0,
+            dpi_y: 600.0,
+            bit_depth_per_channel: BitDepth::Bit16,
+            effective_bit_depth_verified: false,
+            ir_verified_non_synthetic: false,
+        });
+        assert_eq!(
+            measured.validate(),
+            Err(ContractError::FieldValueMismatch("actual_settings"))
+        );
+
+        let mut requested = ingest();
+        requested.requested_settings = Some(RequestedSettings {
+            dpi: 600.0,
+            bit_depth_per_channel: BitDepth::Bit16,
+            media_source: MediaSource::File,
+            request_ir: false,
+            exposure_ev: None,
+        });
+        assert_eq!(
+            requested.validate(),
+            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        );
+
+        let mut camera = ingest();
+        camera.device = Some(Device {
+            manufacturer: text("Canon"),
+            model: text("R5"),
+            transport: Transport::Ica,
+            serial_hash: None,
+        });
+        assert_eq!(
+            camera.validate(),
+            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        );
+
+        assert_eq!(ingest().validate(), Ok(()));
     }
 
     #[test]
     fn identity_fields_can_never_be_blank() {
-        type Mutation = (fn(&mut CaptureRecord), &'static str);
-        let mutations: [Mutation; 5] = [
-            (
-                |record| {
-                    record
-                        .channel_planes
-                        .first_mut()
-                        .unwrap()
-                        .original_filename
-                        .clear();
-                },
-                "channel_planes.original_filename",
-            ),
-            (
-                |record| record.device.as_mut().unwrap().manufacturer = "  ".to_owned(),
-                "device.manufacturer",
-            ),
-            (
-                |record| record.device.as_mut().unwrap().model.clear(),
-                "device.model",
-            ),
-            (
-                |record| record.backend.as_mut().unwrap().name = "\t".to_owned(),
-                "backend.name",
-            ),
-            (
-                |record| record.backend.as_mut().unwrap().version.clear(),
-                "backend.version",
-            ),
-        ];
-        for (mutate, field) in mutations {
-            let mut record = capture();
-            mutate(&mut record);
-            assert_eq!(
-                record.validate(),
-                Err(ContractError::EmptyField(field)),
-                "{field}"
-            );
+        for invalid in ["", "  ", "\t", " x", "x "] {
+            assert!(NonBlankText::new(invalid).is_err(), "{invalid:?}");
         }
+        assert_eq!(
+            NonBlankText::new("Epson").map(|value| value.to_string()),
+            Ok("Epson".to_owned())
+        );
     }
 }

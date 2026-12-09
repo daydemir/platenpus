@@ -469,7 +469,8 @@ def collect_code_snapshot(max_bytes: int = 750000) -> str:
     used = 0
     crates_dir = REPO_ROOT / "crates"
     if crates_dir.exists():
-        files = sorted(list(crates_dir.rglob("Cargo.toml")) + list(crates_dir.rglob("*.rs")))
+        raw_files = list(crates_dir.rglob("Cargo.toml")) + list(crates_dir.rglob("*.rs"))
+        files = sorted(raw_files, key=lambda p: (1 if "/tests/" in str(p) else 0, str(p)))
         manifest = "\n".join(str(p.relative_to(REPO_ROOT)) for p in files)
         parts.append(f"=== WORKSPACE FILES ({len(files)}) ===\n{manifest}\n")
         for path in files:

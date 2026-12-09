@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::{
-    AttemptId, Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, require_text,
+    AttemptId, Contract, ContractError, EdtfDate, LogicalItemId, NonBlankText, ProducerVersion,
+    RecordId, RelativeAssetPath, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -55,6 +55,10 @@ impl ReceiptStatus {
     pub const fn is_settled(self) -> bool {
         matches!(self, Self::Succeeded | Self::Reconciled)
     }
+
+    pub const fn requires_remote_id(self) -> bool {
+        self.is_settled()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -88,15 +92,8 @@ pub enum FieldOutcome {
 #[serde(deny_unknown_fields)]
 pub struct Destination {
     pub kind: DestinationKind,
-    pub target_id: String,
-    pub contract_version: String,
-}
-
-impl Destination {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.target_id, "destination.target_id")?;
-        require_text(&self.contract_version, "destination.contract_version")
-    }
+    pub target_id: NonBlankText,
+    pub contract_version: NonBlankText,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +129,7 @@ pub struct ExportIntentAndReceipt {
     pub payload_sha256: Sha256Digest,
     pub retained_payload_path: Option<RelativeAssetPath>,
     pub status: ReceiptStatus,
-    pub remote_id: Option<String>,
+    pub remote_id: Option<NonBlankText>,
     pub field_outcomes: BTreeMap<FieldTarget, FieldOutcome>,
 }
 
@@ -141,20 +138,14 @@ impl ExportIntentAndReceipt {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
-        self.destination.validate()?;
-        match (self.status, &self.retained_payload_path, &self.remote_id) {
-            (ReceiptStatus::UncertainLostAck, None, _) => {
+        match (self.status, &self.retained_payload_path) {
+            (ReceiptStatus::UncertainLostAck, None) => {
                 Err(ContractError::FieldValueMismatch("retained_payload_path"))
             }
-            (ReceiptStatus::Reconciled | ReceiptStatus::Succeeded, _, None) => {
+            (_, _) if self.status.requires_remote_id() && self.remote_id.is_none() => {
                 Err(ContractError::FieldValueMismatch("remote_id"))
             }
-            _ => match &self.remote_id {
-                Some(id) if id.trim().is_empty() => {
-                    Err(ContractError::FieldValueMismatch("remote_id"))
-                }
-                _ => Ok(()),
-            },
+            _ => Ok(()),
         }
     }
 }
@@ -165,31 +156,81 @@ mod tests {
 
     #[test]
     fn destination_identity_can_never_be_blank() {
-        for (target_id, contract_version, field) in [
-            ("", "gphotos_v1", "destination.target_id"),
-            ("  ", "gphotos_v1", "destination.target_id"),
-            ("album", "", "destination.contract_version"),
-            ("album", "\t", "destination.contract_version"),
+        for (target_id, contract_version) in [
+            ("", "gphotos_v1"),
+            ("  ", "gphotos_v1"),
+            ("album", ""),
+            ("album", "\t"),
         ] {
-            let destination = Destination {
-                kind: DestinationKind::GooglePhotos,
-                target_id: target_id.to_owned(),
-                contract_version: contract_version.to_owned(),
-            };
-            assert_eq!(
-                destination.validate(),
-                Err(ContractError::EmptyField(field)),
-                "{field}"
+            let text = serde_json::json!({
+                "kind": "google_photos",
+                "target_id": target_id,
+                "contract_version": contract_version,
+            })
+            .to_string();
+            assert!(
+                serde_json::from_str::<Destination>(&text).is_err(),
+                "{target_id:?}/{contract_version:?} must be rejected"
             );
         }
-        assert!(
-            Destination {
-                kind: DestinationKind::GooglePhotos,
-                target_id: "album".to_owned(),
-                contract_version: "gphotos_v1".to_owned(),
-            }
-            .validate()
-            .is_ok()
+        let destination: Destination = serde_json::from_str(
+            r#"{"kind":"google_photos","target_id":"album","contract_version":"gphotos_v1"}"#,
+        )
+        .expect("destination");
+        assert_eq!(destination.target_id.as_str(), "album");
+        assert_eq!(destination.contract_version.as_str(), "gphotos_v1");
+    }
+
+    #[test]
+    fn a_settled_receipt_needs_a_remote_id_and_a_lost_ack_needs_its_payload() {
+        let base = serde_json::json!({
+            "schema_version": "export_receipt.v1",
+            "id": "exp_unit",
+            "revision": 1,
+            "producer_version": "test/1",
+            "attempt_id": "batch_unit",
+            "destination": {
+                "kind": "google_photos",
+                "target_id": "album",
+                "contract_version": "gphotos_v1",
+            },
+            "logical_item_id": "item_unit",
+            "item_revision_refs": { "geometry_rev": 1, "render_rev": 1, "assertion_revs": [] },
+            "field_projection_policy": {
+                "edtf_display_anchor_used": null,
+                "person_tags_to_keywords": false,
+                "back_handling": "separate_linked_asset",
+                "tz_inference_rule": "exact_offset",
+            },
+            "side_selection": "front_primary",
+            "payload_sha256": format!("sha256:{}", "1".repeat(64)),
+            "retained_payload_path": null,
+            "status": "succeeded",
+            "remote_id": null,
+            "field_outcomes": {},
+        });
+        let decode = |value: serde_json::Value| {
+            serde_json::from_value::<ExportIntentAndReceipt>(value).expect("receipt")
+        };
+        assert_eq!(
+            decode(base.clone()).validate(),
+            Err(ContractError::FieldValueMismatch("remote_id"))
         );
+        let mut present = base.clone();
+        present["remote_id"] = serde_json::json!("GP_MEDIA_1");
+        assert_eq!(decode(present).validate(), Ok(()));
+
+        let mut lost = base.clone();
+        lost["status"] = serde_json::json!("uncertain_lost_ack");
+        assert_eq!(
+            decode(lost.clone()).validate(),
+            Err(ContractError::FieldValueMismatch("retained_payload_path"))
+        );
+        lost["retained_payload_path"] = serde_json::json!("export_spool/unit.jpg");
+        assert_eq!(decode(lost).validate(), Ok(()));
+
+        let mut blank_remote = base;
+        blank_remote["remote_id"] = serde_json::json!(" ");
+        assert!(serde_json::from_value::<ExportIntentAndReceipt>(blank_remote).is_err());
     }
 }
