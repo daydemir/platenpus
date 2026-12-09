@@ -499,12 +499,15 @@ pub fn archive_kinds(
 
 pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> LedgerEntry {
     let entry_sha256 = entry_hash(&prev_entry_sha256, &record);
-    serde_json::from_value(serde_json::json!({
-        "prev_entry_sha256": prev_entry_sha256,
-        "entry_sha256": entry_sha256,
-        "record": record,
-    }))
-    .expect("forged ledger entry")
+    let previous = match &prev_entry_sha256 {
+        Some(digest) => format!("\"{digest}\""),
+        None => "null".to_owned(),
+    };
+    let text = format!(
+        r#"{{"prev_entry_sha256":{previous},"entry_sha256":"{entry_sha256}","record":{}}}"#,
+        record.get()
+    );
+    serde_json::from_str(&text).expect("forged ledger entry")
 }
 
 fn entry_hash(previous: &Option<Sha256Digest>, record: &RawValue) -> Sha256Digest {

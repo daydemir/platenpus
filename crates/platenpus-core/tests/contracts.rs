@@ -1,7 +1,6 @@
 use platenpus_contracts::{
-    AssertionRecord, AssertionValue, BackStatus, CaptureRecord, ContractError, CostAndTime,
-    EvaluationRunRecord, Field, IrRegistration, ItemGeometryRecord, PlaneRole, RelativeAssetPath,
-    RenderRepairRecord,
+    AssertionRecord, BackStatus, CaptureRecord, ContractError, CostAndTime, EvaluationRunRecord,
+    Field, IrRegistration, ItemGeometryRecord, PlaneRole, RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{
     CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, verify,
@@ -202,14 +201,11 @@ fn assertion_rejects_every_degenerate_box_and_evidence_region() {
         [0.0; 4],
         [f64::NAN, 10.0, 20.0, 20.0],
     ] {
-        let mut record = base.clone();
-        if let AssertionValue::Person { box_px: slot, .. } = &mut record.value {
-            *slot = box_px;
-        }
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch(Field::BoxPx)),
-            "{box_px:?}"
+        let mut record = record_value_as_value(&base);
+        record["value"]["box_px"] = serde_json::json!(box_px);
+        assert!(
+            serde_json::from_value::<AssertionRecord>(record).is_err(),
+            "{box_px:?} must never deserialize as a positive box"
         );
     }
 
@@ -219,16 +215,17 @@ fn assertion_rejects_every_degenerate_box_and_evidence_region() {
         [300.0, 1200.0, 1600.0, 1200.0],
         [f64::INFINITY, 1200.0, 1600.0, 1500.0],
     ] {
-        let mut record = evidence.clone();
-        if let Some(found) = record.evidence.as_mut() {
-            found.region_px = Some(region);
-        }
-        assert_eq!(
-            record.validate(),
-            Err(ContractError::FieldValueMismatch(Field::RegionPx)),
-            "{region:?}"
+        let mut record = record_value_as_value(&evidence);
+        record["evidence"]["region_px"] = serde_json::json!(region);
+        assert!(
+            serde_json::from_value::<AssertionRecord>(record).is_err(),
+            "{region:?} must never deserialize as a positive region"
         );
     }
+}
+
+fn record_value_as_value(record: &AssertionRecord) -> Value {
+    serde_json::to_value(record).expect("json")
 }
 
 #[test]
@@ -320,13 +317,12 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
     );
     render.repair_safety.actual_changed_mask_sha256 = Some(digest_of(b"changed-mask"));
     assert_eq!(render.validate(), Ok(()));
-    render.repair_safety.user_protected_regions_px = vec![[10, 10, 10, 20]];
-    assert_eq!(
-        render.validate(),
-        Err(ContractError::FieldValueMismatch(
-            Field::UserProtectedRegionsPx
-        ))
-    );
+    render.repair_safety.user_protected_regions_px =
+        vec![platenpus_contracts::BoundsPx::new([10, 10, 20, 20]).expect("region")];
+    assert_eq!(render.validate(), Ok(()));
+    let mut json = serde_json::to_value(&render).expect("json");
+    json["repair_safety"]["user_protected_regions_px"] = serde_json::json!([[10, 10, 10, 20]]);
+    assert!(serde_json::from_value::<RenderRepairRecord>(json).is_err());
 }
 
 #[test]

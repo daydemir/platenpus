@@ -90,21 +90,76 @@ impl From<PointPx> for [f64; 2] {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "[f64; 9]", into = "[f64; 9]")]
-pub struct AffineMatrix([f64; 9]);
+#[serde(try_from = "[f64; 4]", into = "[f64; 4]")]
+pub struct RectF64([f64; 4]);
 
-impl AffineMatrix {
+impl RectF64 {
+    pub fn new([x0, y0, x1, y1]: [f64; 4]) -> Result<Self, ContractError> {
+        let finite = [x0, y0, x1, y1].iter().all(|value| value.is_finite());
+        if !finite || x1 <= x0 || y1 <= y0 {
+            return Err(ContractError::FieldValueMismatch(Field::RectPx));
+        }
+        Ok(Self([x0, y0, x1, y1]))
+    }
+}
+
+impl TryFrom<[f64; 4]> for RectF64 {
+    type Error = ContractError;
+
+    fn try_from(values: [f64; 4]) -> Result<Self, Self::Error> {
+        Self::new(values)
+    }
+}
+
+impl From<RectF64> for [f64; 4] {
+    fn from(value: RectF64) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[u32; 4]", into = "[u32; 4]")]
+pub struct BoundsPx([u32; 4]);
+
+impl BoundsPx {
+    pub fn new([x0, y0, x1, y1]: [u32; 4]) -> Result<Self, ContractError> {
+        if x1 <= x0 || y1 <= y0 {
+            return Err(ContractError::FieldValueMismatch(
+                Field::UserProtectedRegionsPx,
+            ));
+        }
+        Ok(Self([x0, y0, x1, y1]))
+    }
+}
+
+impl TryFrom<[u32; 4]> for BoundsPx {
+    type Error = ContractError;
+
+    fn try_from(values: [u32; 4]) -> Result<Self, Self::Error> {
+        Self::new(values)
+    }
+}
+
+impl From<BoundsPx> for [u32; 4] {
+    fn from(value: BoundsPx) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "[f64; 9]", into = "[f64; 9]")]
+pub struct Matrix3x3([f64; 9]);
+
+impl Matrix3x3 {
     pub fn new(values: [f64; 9]) -> Result<Self, ContractError> {
         if !values.iter().all(|value| value.is_finite()) {
-            return Err(ContractError::FieldValueMismatch(
-                Field::SourceToCanonical3x3,
-            ));
+            return Err(ContractError::FieldValueMismatch(Field::Matrix3x3));
         }
         Ok(Self(values))
     }
 }
 
-impl TryFrom<[f64; 9]> for AffineMatrix {
+impl TryFrom<[f64; 9]> for Matrix3x3 {
     type Error = ContractError;
 
     fn try_from(values: [f64; 9]) -> Result<Self, Self::Error> {
@@ -112,8 +167,8 @@ impl TryFrom<[f64; 9]> for AffineMatrix {
     }
 }
 
-impl From<AffineMatrix> for [f64; 9] {
-    fn from(value: AffineMatrix) -> Self {
+impl From<Matrix3x3> for [f64; 9] {
+    fn from(value: Matrix3x3) -> Self {
         value.0
     }
 }
@@ -159,7 +214,7 @@ pub struct FrontRegion {
     pub coordinate_space: CoordinateSpace,
     pub polygon_px: Vec<PointPx>,
     pub rotation_deg: f64,
-    pub source_to_canonical_3x3: AffineMatrix,
+    pub source_to_canonical_3x3: Matrix3x3,
     pub retained_border_intent: RetainedBorderIntent,
     pub output_dimensions_px: Option<OutputDimensions>,
 }
@@ -299,10 +354,8 @@ mod tests {
             coordinate_space: CoordinateSpace::SourceRaw,
             polygon_px: corners(),
             rotation_deg: 0.0,
-            source_to_canonical_3x3: AffineMatrix::new([
-                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-            ])
-            .expect("matrix"),
+            source_to_canonical_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .expect("matrix"),
             retained_border_intent: RetainedBorderIntent::TightContent,
             output_dimensions_px: None,
         }

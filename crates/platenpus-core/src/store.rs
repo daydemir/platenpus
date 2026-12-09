@@ -220,7 +220,7 @@ pub fn append(
     record: LedgerRecord,
     attachments: &[Attachment],
 ) -> Result<SealedReceipt, CoreError> {
-    let record = record.validated().map_err(CoreError::Contract)?;
+    record.validate().map_err(CoreError::Contract)?;
     let (_lock, chain, audit, logical) = locked_and_checked(root)?;
     if let LedgerRecord::Capture(capture) = &record {
         return Err(invariant(
@@ -248,25 +248,24 @@ pub fn append(
     commit_locked(root, &audit.hashes, record)
 }
 
-fn require_attached(
-    record: &LedgerRecord,
-    staged: &[(RelativeAssetPath, Sha256Digest)],
-) -> Result<(), CoreError> {
+fn require_attached(record: &LedgerRecord, staged: &[AssetDigestRef]) -> Result<(), CoreError> {
     let referenced = crate::verify::referenced_paths([record]);
-    match staged.iter().find(|(path, _)| !referenced.contains(path)) {
+    match staged
+        .iter()
+        .find(|asset| !referenced.contains(&asset.path))
+    {
         None => Ok(()),
-        Some((path, _)) => Err(invariant(
+        Some(asset) => Err(invariant(
             record.id(),
-            IssueKind::UnreferencedAttachment { path: path.clone() },
+            IssueKind::UnreferencedAttachment {
+                path: asset.path.clone(),
+            },
         )),
     }
 }
 
-fn staged_refs(staged: &[StagedAsset]) -> Vec<(RelativeAssetPath, Sha256Digest)> {
-    staged
-        .iter()
-        .map(|asset| (asset.path().clone(), asset.sha256().clone()))
-        .collect()
+fn staged_refs(staged: &[StagedAsset]) -> Vec<AssetDigestRef> {
+    staged.iter().map(StagedAsset::digest_ref).collect()
 }
 
 fn commit_locked(
@@ -320,7 +319,7 @@ fn preflight_staged(staged: &[StagedAsset]) -> Result<(), CoreError> {
 fn check_assets(
     root: &Path,
     record: &LedgerRecord,
-    staged: &[(RelativeAssetPath, Sha256Digest)],
+    staged: &[AssetDigestRef],
 ) -> Result<(), CoreError> {
     match crate::verify::asset_issues(root, record, staged).1.first() {
         None => Ok(()),
@@ -339,12 +338,18 @@ pub fn repair_manifest(
     let references = crate::verify::referenced_paths(surviving.iter().copied());
     let scan = crate::verify::stray_assets(root, &references)
         .map_err(|source| CoreError::io(fsx::archive_root(root), source))?;
+    let (_, quarantine_strays) = crate::verify::quarantine_audit(root);
     repairable(&audit)?;
-    verify_anchor(&chain, anchor.as_ref(), !scan.is_empty())?;
-    preflight_repair(root, &surviving, &scan)?;
+    verify_anchor(
+        &chain,
+        anchor.as_ref(),
+        !scan.is_empty() || !quarantine_strays.is_empty(),
+    )?;
+    preflight_repair(root, &surviving, &scan, &quarantine_strays)?;
     let ledger_action = repair_ledger(root, &audit)?;
     assert_repaired(&read_chain(root)?.audit())?;
-    let quarantined_assets = quarantine_orphans(root, &scan)?;
+    let mut quarantined_assets = recover_quarantine_temps(&quarantine_strays)?;
+    quarantined_assets.extend(quarantine_orphans(root, &scan)?);
     let manifest = ArchiveManifest::from_hashes(&audit.hashes);
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
     Ok(RepairReceipt {
@@ -354,10 +359,25 @@ pub fn repair_manifest(
     })
 }
 
+fn recover_quarantine_temps(
+    strays: &[crate::verify::QuarantineStray],
+) -> Result<Vec<AssetDigestRef>, CoreError> {
+    strays
+        .iter()
+        .filter_map(|stray| match stray {
+            crate::verify::QuarantineStray::Temp {
+                source, original, ..
+            } => Some(fsx::publish_recovered(source, original)),
+            crate::verify::QuarantineStray::Issue(_) => None,
+        })
+        .collect()
+}
+
 fn preflight_repair(
     root: &Path,
     surviving: &[&LedgerRecord],
     scan: &[ArchiveIssue],
+    quarantine_strays: &[crate::verify::QuarantineStray],
 ) -> Result<(), CoreError> {
     audited(surviving.iter().copied())?;
     for record in surviving {
@@ -365,6 +385,10 @@ fn preflight_repair(
     }
     match scan
         .iter()
+        .chain(quarantine_strays.iter().filter_map(|stray| match stray {
+            crate::verify::QuarantineStray::Temp { .. } => None,
+            crate::verify::QuarantineStray::Issue(issue) => Some(issue),
+        }))
         .find(|issue| !matches!(issue, ArchiveIssue::OrphanAsset { .. }))
     {
         None => Ok(()),
@@ -504,14 +528,6 @@ pub(crate) struct StagedAsset {
 }
 
 impl StagedAsset {
-    fn path(&self) -> &RelativeAssetPath {
-        self.staged.relative()
-    }
-
-    fn sha256(&self) -> &Sha256Digest {
-        self.staged.digest()
-    }
-
     fn install(self) -> Result<(), CoreError> {
         self.staged.install()
     }
@@ -522,8 +538,8 @@ impl StagedAsset {
 
     fn digest_ref(&self) -> AssetDigestRef {
         AssetDigestRef {
-            path: self.path().clone(),
-            sha256: self.sha256().clone(),
+            path: self.staged.relative().clone(),
+            sha256: self.staged.digest().clone(),
         }
     }
 
@@ -531,9 +547,9 @@ impl StagedAsset {
         ChannelPlane {
             role,
             channel_order: ChannelOrder::Unknown,
-            path: self.path().clone(),
+            path: self.staged.relative().clone(),
             original_filename: self.original_filename.clone(),
-            sha256: self.sha256().clone(),
+            sha256: self.staged.digest().clone(),
         }
     }
 }

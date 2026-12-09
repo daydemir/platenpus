@@ -239,64 +239,133 @@ pub fn temp_name(name: &str, pid: u32, counter: u64) -> String {
     format!(".{name}.{pid}.{counter}.tmp")
 }
 
-fn create_new_suffixed(dir: &Path, name: &str) -> Result<(PathBuf, File), CoreError> {
+pub fn temp_original_name(name: &str) -> Option<&str> {
+    let inner = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (stem, counter) = inner.rsplit_once('.')?;
+    let (original, pid) = stem.rsplit_once('.')?;
+    let numeric =
+        |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    match numeric(pid) && numeric(counter) && !original.is_empty() {
+        true => Some(original),
+        false => None,
+    }
+}
+
+pub fn sanitized_name(name: &str) -> &str {
+    let mut candidate = name;
+    while let Some(original) = temp_original_name(candidate) {
+        candidate = original;
+    }
+    candidate
+}
+
+#[cfg(unix)]
+fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
     ensure_dir(dir)?;
     let mut index = 0;
     loop {
         let candidate = dir.join(suffixed(name, index)?);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+        index += 1;
+        match fs::hard_link(temp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(source) => return Err(CoreError::io(&candidate, source)),
         }
     }
 }
 
+#[cfg(windows)]
+fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
+    ensure_dir(dir)?;
+    let mut index = 0;
+    loop {
+        let candidate = dir.join(suffixed(name, index)?);
+        index += 1;
+        match fs::rename(temp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(CoreError::io(&candidate, source)),
+        }
+    }
+}
+
+fn stage_into_quarantine(
+    dir: &Path,
+    temp: &Path,
+    name: &str,
+    digest: &Sha256Digest,
+    read_only: bool,
+) -> Result<PathBuf, CoreError> {
+    let sealed = seal_temp(temp, digest, read_only).and_then(|()| publish(dir, temp, name));
+    match sealed {
+        Ok(candidate) => {
+            discard(temp);
+            sync_dir(dir)?;
+            Ok(candidate)
+        }
+        Err(error) => {
+            discard(temp);
+            Err(error)
+        }
+    }
+}
+
+fn seal_temp(temp: &Path, digest: &Sha256Digest, read_only: bool) -> Result<(), CoreError> {
+    let relative = quarantine_relative(file_name_str(temp)?)?;
+    seal(temp, digest, read_only, &relative)
+}
+
+pub fn publish_recovered(temp: &Path, original: &str) -> Result<AssetDigestRef, CoreError> {
+    let dir = parent_of(temp)?;
+    let digest = hash_file(temp).map_err(|error| CoreError::io(temp, error))?;
+    let candidate = stage_into_quarantine(dir, temp, original, &digest, true)?;
+    Ok(AssetDigestRef {
+        path: quarantine_relative(file_name_str(&candidate)?)?,
+        sha256: digest,
+    })
+}
+
 pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
-    let (candidate, mut file) = create_new_suffixed(dir, name)?;
+    ensure_dir(dir)?;
+    let (temp, mut file) = create_temp(&dir.join(name))?;
+    let digest = hash_bytes(bytes);
     let written = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|source| CoreError::io(&candidate, source));
+        .map_err(|source| CoreError::io(&temp, source));
     drop(file);
-    if let Err(error) = written {
-        discard(&candidate);
-        return Err(error);
+    match written {
+        Ok(()) => stage_into_quarantine(dir, &temp, name, &digest, true),
+        Err(error) => {
+            discard(&temp);
+            Err(error)
+        }
     }
-    sync_dir(dir)?;
-    Ok(candidate)
 }
 
 pub fn move_new(root: &Path, source: &Path) -> Result<AssetDigestRef, CoreError> {
     let dir = quarantine_dir(root);
     ensure_dir(&dir)?;
-    let name = file_name_str(source)?.to_owned();
+    let name = sanitized_name(file_name_str(source)?).to_owned();
     let read_only = fs::metadata(source)
         .map_err(|error| CoreError::io(source, error))?
         .permissions()
         .readonly();
-    let (destination, mut output) = create_new_suffixed(&dir, &name)?;
-    let relative = quarantine_relative(file_name_str(&destination)?)?;
-    let written = stream_hash(source, &destination, &mut output);
+    let (temp, mut output) = create_temp(&dir.join(&name))?;
+    let written = stream_hash(source, &temp, &mut output);
     drop(output);
-    let finished = written
-        .and_then(|digest| seal(&destination, &digest, read_only, &relative).map(|()| digest))
-        .and_then(|digest| sync_dir(&dir).map(|()| digest));
-    let digest = match finished {
+    let digest = match written {
         Ok(digest) => digest,
         Err(error) => {
-            discard(&destination);
+            discard(&temp);
             return Err(error);
         }
     };
+    let candidate = stage_into_quarantine(&dir, &temp, &name, &digest, read_only)?;
     remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
     Ok(AssetDigestRef {
-        path: relative,
+        path: quarantine_relative(file_name_str(&candidate)?)?,
         sha256: digest,
     })
 }
@@ -676,6 +745,58 @@ mod tests {
         let destination = quarantine_dir(&dir).join("ledger-tail.bin");
         assert_eq!(fs::read(&destination).expect("moved"), b"tail-bytes");
         assert!(!source.exists());
+        assert_eq!(hidden_temps(&quarantine_dir(&dir)), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn hidden_temps(dir: &Path) -> Vec<String> {
+        match fs::read_dir(dir) {
+            Ok(listing) => listing
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .filter(|name| name.starts_with('.'))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn temp_names_round_trip_and_never_hide_a_final_name() {
+        for (name, pid, counter) in [
+            ("orphan.tif", 4242u32, 0u64),
+            ("ledger-tail-0.bin", 1, 99),
+            ("no-extension", 7, 12),
+        ] {
+            let temp = temp_name(name, pid, counter);
+            assert!(temp.starts_with('.') && temp.ends_with(".tmp"), "{temp}");
+            assert_eq!(temp_original_name(&temp), Some(name), "{temp}");
+            assert_eq!(sanitized_name(&temp), name);
+        }
+        for final_name in ["orphan.tif", ".hidden-orphan", "a.b.c", "..", ".tmp"] {
+            assert_eq!(temp_original_name(final_name), None, "{final_name}");
+            assert_eq!(sanitized_name(final_name), final_name);
+        }
+    }
+
+    #[test]
+    fn a_squatted_final_name_is_skipped_without_leaving_a_temp() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("quarantine-temp-cleanup");
+        let source = dir.join("orphan.tif");
+        fs::write(&source, b"orphan bytes").expect("source");
+        let quarantine = quarantine_dir(&dir);
+        fs::create_dir_all(quarantine.join("orphan.tif")).expect("blocking directory");
+        let moved = move_new(&dir, &source).expect("a directory squatter is renamed past");
+        assert_eq!(
+            moved.path,
+            quarantine_relative("orphan-1.tif").expect("path")
+        );
+        assert_eq!(
+            fs::read(quarantine.join("orphan-1.tif")).expect("published"),
+            b"orphan bytes"
+        );
+        assert!(!source.exists());
+        assert_eq!(hidden_temps(&quarantine), Vec::<String>::new());
         let _ = fs::remove_dir_all(&dir);
     }
 

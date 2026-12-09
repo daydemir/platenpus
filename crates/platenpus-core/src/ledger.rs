@@ -1,7 +1,7 @@
 use platenpus_contracts::{
-    AssertionRecord, CaptureRecord, Contract, ContractError, EvaluationRunRecord,
-    ExportIntentAndReceipt, ItemGeometryRecord, PlaneRole, RecordId, RenderRepairRecord,
-    Sha256Digest,
+    AssertionRecord, AssetDigestRef, CaptureRecord, Contract, ContractError, EvaluationRunRecord,
+    ExportIntentAndReceipt, ItemGeometryRecord, PlaneRole, RecordId, RelativeAssetPath,
+    RenderRepairRecord, Sha256Digest,
 };
 use serde::Deserialize;
 use serde::Serialize;
@@ -76,10 +76,6 @@ impl LedgerRecord {
         }
     }
 
-    pub fn validated(self) -> Result<Self, ContractError> {
-        self.validate().map(|()| self)
-    }
-
     pub fn validate(&self) -> Result<(), ContractError> {
         match self {
             Self::Capture(record) => record.validate(),
@@ -88,6 +84,47 @@ impl LedgerRecord {
             Self::Assertion(record) => record.validate(),
             Self::Export(record) => record.validate(),
             Self::Evaluation(record) => record.validate(),
+        }
+    }
+
+    pub(crate) fn asset_refs(&self) -> Vec<(fsx::AssetDir, AssetDigestRef)> {
+        let digest_ref = |path: &RelativeAssetPath, sha256: &Sha256Digest| AssetDigestRef {
+            path: path.clone(),
+            sha256: sha256.clone(),
+        };
+        match self {
+            Self::Capture(capture) => capture
+                .channel_planes
+                .iter()
+                .map(|plane| (fsx::AssetDir::Raw, digest_ref(&plane.path, &plane.sha256)))
+                .chain(
+                    capture
+                        .icc_profile_ref
+                        .iter()
+                        .map(|profile| (fsx::AssetDir::Profiles, profile.clone())),
+                )
+                .collect(),
+            Self::Render(render) => render
+                .preview_path
+                .iter()
+                .map(|path| {
+                    (
+                        fsx::AssetDir::Preview,
+                        digest_ref(path, &render.output_artifacts.preview_srgb_sha256),
+                    )
+                })
+                .collect(),
+            Self::Export(receipt) => receipt
+                .retained_payload_path
+                .iter()
+                .map(|path| {
+                    (
+                        fsx::AssetDir::ExportSpool,
+                        digest_ref(path, &receipt.payload_sha256),
+                    )
+                })
+                .collect(),
+            Self::Geometry(_) | Self::Assertion(_) | Self::Evaluation(_) => Vec::new(),
         }
     }
 

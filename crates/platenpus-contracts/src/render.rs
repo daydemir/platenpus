@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, Field, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, validate_base_transmittance, validate_epsilon,
+    BoundsPx, Contract, ContractError, Field, LogicalItemId, Matrix3x3, NonBlankText,
+    ProducerVersion, RecordId, RelativeAssetPath, Revision, Sha256Digest,
+    validate_base_transmittance, validate_epsilon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -123,7 +124,7 @@ pub struct FilmPhysics {
     pub film_base_tb: [f64; 3],
     pub density_formula: DensityFormula,
     pub noise_floor_epsilon: f64,
-    pub crosstalk_3x3: [f64; 9],
+    pub crosstalk_3x3: Matrix3x3,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,7 +165,7 @@ pub struct RepairSafety {
     pub candidate_mask_sha256: Option<Sha256Digest>,
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
     pub changed_fraction: f64,
-    pub user_protected_regions_px: Vec<[u32; 4]>,
+    pub user_protected_regions_px: Vec<BoundsPx>,
     pub user_overrides: Vec<UserOverrideKind>,
 }
 
@@ -178,21 +179,8 @@ impl RepairSafety {
                 Field::ActualChangedMaskSha256,
             ));
         }
-        if self
-            .user_protected_regions_px
-            .iter()
-            .any(|region| !region_is_positive(*region))
-        {
-            return Err(ContractError::FieldValueMismatch(
-                Field::UserProtectedRegionsPx,
-            ));
-        }
         Ok(())
     }
-}
-
-fn region_is_positive([x0, y0, x1, y1]: [u32; 4]) -> bool {
-    x1 > x0 && y1 > y0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,12 +257,7 @@ fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
     for base_transmittance in physics.film_base_tb {
         validate_base_transmittance(base_transmittance)?;
     }
-    let crosstalk_valid = physics.crosstalk_3x3.iter().all(|value| value.is_finite());
-    if crosstalk_valid {
-        Ok(())
-    } else {
-        Err(ContractError::FieldValueMismatch(Field::Crosstalk3x3))
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -334,7 +317,8 @@ mod tests {
             film_base_tb: [0.96, 0.94, 0.87],
             density_formula: DensityFormula::RelativeToBase,
             noise_floor_epsilon: 1e-4,
-            crosstalk_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            crosstalk_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .expect("crosstalk"),
         }
     }
 
@@ -366,13 +350,36 @@ mod tests {
             bad_base.validate(),
             Err(ContractError::InvalidBaseTransmittance)
         );
-        let mut bad_crosstalk = record();
-        let mut film = physics();
-        film.crosstalk_3x3[4] = f64::NAN;
-        bad_crosstalk.film_physics = Some(film);
+        let mut json = serde_json::to_value(record()).expect("json");
+        json["film_physics"] = serde_json::to_value(physics()).expect("physics");
+        json["film_physics"]["crosstalk_3x3"][4] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<RenderRepairRecord>(json).is_err());
+        let mut infinite = serde_json::to_value(physics()).expect("physics");
+        infinite["crosstalk_3x3"][4] = serde_json::json!("not-a-number");
+        assert!(serde_json::from_value::<FilmPhysics>(infinite).is_err());
+    }
+
+    #[test]
+    fn a_protected_region_can_never_collapse_to_zero_area() {
+        for region in [[10, 10, 10, 20], [10, 10, 20, 10], [20, 20, 10, 10]] {
+            assert_eq!(
+                BoundsPx::new(region),
+                Err(ContractError::FieldValueMismatch(
+                    Field::UserProtectedRegionsPx
+                )),
+                "{region:?}"
+            );
+            assert!(
+                serde_json::from_value::<BoundsPx>(serde_json::json!(region)).is_err(),
+                "{region:?} must never deserialize"
+            );
+        }
         assert_eq!(
-            bad_crosstalk.validate(),
-            Err(ContractError::FieldValueMismatch(Field::Crosstalk3x3))
+            <[u32; 4]>::from(
+                serde_json::from_value::<BoundsPx>(serde_json::json!([10, 10, 11, 11]))
+                    .expect("bounds")
+            ),
+            [10, 10, 11, 11]
         );
     }
 

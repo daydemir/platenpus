@@ -1203,6 +1203,166 @@ fn quarantine_contents_are_never_audited_as_orphans_but_are_inventoried() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_quarantine_is_an_unexpected_entry() {
+    use std::os::unix::fs::symlink;
+
+    let boxed = WorkedBox::seeded("quarantine-symlink");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    let outside = boxed.root.join("outside.bin");
+    std::fs::write(&outside, b"never followed").expect("outside");
+    symlink(&outside, quarantine.join("link.bin")).expect("symlink");
+    let found = boxed.report();
+    assert!(!found.ok);
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::UnexpectedEntry {
+            path: path("quarantine/link.bin"),
+        }]
+    );
+    assert!(found.quarantine_inventory.is_empty());
+    assert_eq!(std::fs::read(&outside).expect("outside"), b"never followed");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_quarantined_file_is_an_unreadable_archive() {
+    let boxed = WorkedBox::seeded("quarantine-unreadable");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    let file = quarantine.join("sealed.bin");
+    std::fs::write(&file, b"sealed bytes").expect("quarantined file");
+    set_mode(&file, 0o000);
+    let found = boxed.report();
+    set_mode(&file, 0o444);
+    assert!(!found.ok);
+    assert!(
+        found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ArchiveUnreadable { .. })),
+        "{found:?}"
+    );
+    assert!(found.quarantine_inventory.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_quarantine_directory_is_an_unreadable_archive() {
+    let boxed = WorkedBox::seeded("quarantine-unreadable-dir");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    set_mode(&quarantine, 0o000);
+    let found = boxed.report();
+    set_mode(&quarantine, 0o755);
+    assert!(!found.ok);
+    assert!(
+        found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ArchiveUnreadable { .. })),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_nested_directory_inside_quarantine_is_an_unexpected_directory() {
+    let boxed = WorkedBox::seeded("quarantine-subdir");
+    std::fs::create_dir_all(boxed.root.join("archive/quarantine/nested")).expect("nested");
+    let found = boxed.report();
+    assert!(!found.ok);
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::UnexpectedDirectory {
+            path: path("quarantine/nested"),
+        }]
+    );
+}
+
+#[test]
+fn a_non_portable_quarantine_name_is_reported_lossily() {
+    let boxed = WorkedBox::seeded("quarantine-non-portable");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    std::fs::write(quarantine.join("bad\nname.tif"), b"unnamed").expect("non-portable");
+    let found = boxed.report();
+    assert!(!found.ok);
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::NonPortableEntry {
+            path_lossy: "bad\nname.tif".to_owned(),
+        }]
+    );
+    assert!(found.quarantine_inventory.is_empty());
+}
+
+#[test]
+fn a_finished_quarantine_write_leaves_no_hidden_temp_behind() {
+    let boxed = WorkedBox::seeded("quarantine-no-temp");
+    let orphan = boxed.root.join("archive/raw/orphan.tif");
+    std::fs::write(&orphan, b"orphan bytes").expect("orphan");
+    rewrite_torn(&boxed.root, b"{\"torn\":true");
+    let repaired = boxed.repair().expect("repair");
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>(),
+        [path("quarantine/orphan.tif")]
+    );
+    let hidden: Vec<String> = std::fs::read_dir(boxed.root.join("archive/quarantine"))
+        .expect("quarantine")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert_eq!(hidden, Vec::<String>::new(), "{hidden:?}");
+    assert!(boxed.report().ok);
+}
+
+#[test]
+fn a_crashed_quarantine_temp_is_reported_then_recovered_by_repair() {
+    let boxed = WorkedBox::seeded("quarantine-temp");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    std::fs::write(
+        quarantine.join(".orphan.tif.4242.0.tmp"),
+        b"recovered bytes",
+    )
+    .expect("crashed temp");
+    let found = boxed.report();
+    assert!(!found.ok, "{found:?}");
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::UnexpectedEntry {
+            path: path("quarantine/.orphan.tif.4242.0.tmp"),
+        }]
+    );
+    assert!(found.quarantine_inventory.is_empty());
+
+    let repaired = boxed.repair().expect("repair recovers the temp");
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| (asset.path.clone(), asset.sha256.clone()))
+            .collect::<Vec<_>>(),
+        [(path("quarantine/orphan.tif"), digest_of(b"recovered bytes"),)]
+    );
+    let healed = boxed.report();
+    assert!(healed.ok, "{healed:?}");
+    assert_eq!(
+        healed.quarantine_inventory,
+        [AssetDigestRef {
+            path: path("quarantine/orphan.tif"),
+            sha256: digest_of(b"recovered bytes"),
+        }]
+    );
+}
+
 #[test]
 fn a_stray_archive_directory_blocks_repair() {
     for (label, directory, relative) in [
@@ -2713,6 +2873,12 @@ fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
         "{found:?}"
     );
     assert!(
+        !found
+            .archive_issues
+            .contains(&ArchiveIssue::ChainMismatch { line: SEEDED + 1 }),
+        "the forged line must be genuinely hash-linked: {found:?}"
+    );
+    assert!(
         found
             .archive_issues
             .iter()
@@ -3284,6 +3450,12 @@ fn an_undecodable_linked_entry_never_counts_as_an_anchor() {
             .iter()
             .any(|issue| matches!(issue, ArchiveIssue::AnchorMissing { .. })),
         "{found:?}"
+    );
+    assert!(
+        !found
+            .archive_issues
+            .contains(&ArchiveIssue::ChainMismatch { line: SEEDED + 1 }),
+        "the forged line must be genuinely hash-linked: {found:?}"
     );
     assert!(
         found.archive_issues.iter().any(

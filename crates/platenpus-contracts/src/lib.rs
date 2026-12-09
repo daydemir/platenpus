@@ -36,9 +36,9 @@ pub use export::{
     TzInferenceRule,
 };
 pub use geometry::{
-    AffineMatrix, BackAssociation, BackStatus, CandidateAlternative, CaptureDigestRef,
-    CoordinateSpace, FlipModel, FrontRegion, ItemGeometryRecord, ItemKind, OutputDimensions,
-    PointPx, RetainedBorderIntent, ReviewState,
+    BackAssociation, BackStatus, BoundsPx, CandidateAlternative, CaptureDigestRef, CoordinateSpace,
+    FlipModel, FrontRegion, ItemGeometryRecord, ItemKind, Matrix3x3, OutputDimensions, PointPx,
+    RectF64, RetainedBorderIntent, ReviewState,
 };
 pub use render::{
     ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,

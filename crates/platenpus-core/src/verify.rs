@@ -512,16 +512,15 @@ fn assertion_subject(record: &AssertionRecord) -> AssertionSubjectKey {
 }
 
 pub(crate) fn ledger_missing() -> VerificationReport {
-    let archive_issues = vec![ArchiveIssue::LedgerMissing];
     VerificationReport {
-        ok: archive_issues.is_empty(),
+        ok: false,
         head_entry_sha256: None,
         record_count: 0,
         anchored: false,
         records_checked: 0,
         assets_checked: 0,
         logical_items_checked: 0,
-        archive_issues,
+        archive_issues: vec![ArchiveIssue::LedgerMissing],
         issues: Vec::new(),
         quarantine_inventory: Vec::new(),
     }
@@ -570,6 +569,8 @@ pub(crate) fn verify(
             cause: UnreadableCause::of(&error),
         }),
     }
+    let (quarantine_inventory, quarantine_strays) = quarantine_audit(root);
+    archive_issues.extend(quarantine_strays.into_iter().map(QuarantineStray::issue));
     VerificationReport {
         ok: issues.is_empty() && archive_issues.is_empty(),
         head_entry_sha256: valid_hashes.last().cloned(),
@@ -580,7 +581,7 @@ pub(crate) fn verify(
         logical_items_checked: audit.item_count(),
         archive_issues,
         issues,
-        quarantine_inventory: quarantine_inventory(root),
+        quarantine_inventory,
     }
 }
 
@@ -589,50 +590,8 @@ pub(crate) fn referenced_paths<'a>(
 ) -> BTreeSet<RelativeAssetPath> {
     records
         .into_iter()
-        .flat_map(|record| asset_refs(record).into_iter().map(|(_, path, _)| path))
+        .flat_map(|record| record.asset_refs().into_iter().map(|(_, asset)| asset.path))
         .collect()
-}
-
-fn asset_refs(record: &LedgerRecord) -> Vec<(fsx::AssetDir, RelativeAssetPath, Sha256Digest)> {
-    match record {
-        LedgerRecord::Capture(capture) => capture
-            .channel_planes
-            .iter()
-            .map(|plane| (fsx::AssetDir::Raw, plane.path.clone(), plane.sha256.clone()))
-            .chain(capture.icc_profile_ref.iter().map(|profile| {
-                (
-                    fsx::AssetDir::Profiles,
-                    profile.path.clone(),
-                    profile.sha256.clone(),
-                )
-            }))
-            .collect(),
-        LedgerRecord::Render(render) => render
-            .preview_path
-            .iter()
-            .map(|path| {
-                (
-                    fsx::AssetDir::Preview,
-                    path.clone(),
-                    render.output_artifacts.preview_srgb_sha256.clone(),
-                )
-            })
-            .collect(),
-        LedgerRecord::Export(receipt) => receipt
-            .retained_payload_path
-            .iter()
-            .map(|path| {
-                (
-                    fsx::AssetDir::ExportSpool,
-                    path.clone(),
-                    receipt.payload_sha256.clone(),
-                )
-            })
-            .collect(),
-        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {
-            Vec::new()
-        }
-    }
 }
 
 fn content_addressed(
@@ -648,21 +607,18 @@ fn content_addressed(
 pub(crate) fn asset_issues(
     root: &Path,
     record: &LedgerRecord,
-    staged: &[(RelativeAssetPath, Sha256Digest)],
+    staged: &[AssetDigestRef],
 ) -> (usize, Vec<IssueKind>) {
     let mut verified = 0;
     let mut issues = Vec::new();
-    for (dir, path, sha256) in asset_refs(record) {
-        if !content_addressed(dir, &path, &sha256) {
-            issues.push(IssueKind::NonContentAddressedAsset { path });
+    for (dir, asset) in record.asset_refs() {
+        if !content_addressed(dir, &asset.path, &asset.sha256) {
+            issues.push(IssueKind::NonContentAddressedAsset { path: asset.path });
             continue;
         }
-        let staged_now = staged
-            .iter()
-            .any(|(staged_path, staged_sha)| *staged_path == path && *staged_sha == sha256);
-        match staged_now {
+        match staged.contains(&asset) {
             true => verified += 1,
-            false => match digest_issue(root, &path, &sha256) {
+            false => match digest_issue(root, &asset.path, &asset.sha256) {
                 None => verified += 1,
                 Some(kind) => issues.push(kind),
             },
@@ -694,27 +650,117 @@ pub(crate) fn stray_assets(
     Ok(strays.into_iter().map(ArchiveIssue::from).collect())
 }
 
-fn quarantine_inventory(root: &Path) -> Vec<AssetDigestRef> {
+pub(crate) fn quarantine_audit(root: &Path) -> (Vec<AssetDigestRef>, Vec<QuarantineStray>) {
     let directory = fsx::quarantine_dir(root);
-    let mut inventory: Vec<AssetDigestRef> = std::fs::read_dir(&directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| quarantined(&entry.path()))
-        .collect();
-    inventory.sort_by(|left, right| left.path.cmp(&right.path));
-    inventory
+    let mut entries = match std::fs::read_dir(&directory) {
+        Ok(listing) => match listing.collect::<Result<Vec<_>, _>>() {
+            Ok(entries) => entries,
+            Err(error) => {
+                return (
+                    Vec::new(),
+                    vec![QuarantineStray::Issue(ArchiveIssue::ArchiveUnreadable {
+                        cause: UnreadableCause::of(&error),
+                    })],
+                );
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new());
+        }
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![QuarantineStray::Issue(ArchiveIssue::ArchiveUnreadable {
+                    cause: UnreadableCause::of(&error),
+                })],
+            );
+        }
+    };
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut audit = QuarantineAudit::default();
+    for entry in entries {
+        audit.observe(&entry);
+    }
+    audit.finish()
 }
 
-fn quarantined(path: &Path) -> Option<AssetDigestRef> {
-    if !path.is_file() {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuarantineStray {
+    Temp {
+        path: RelativeAssetPath,
+        source: std::path::PathBuf,
+        original: String,
+    },
+    Issue(ArchiveIssue),
+}
+
+impl QuarantineStray {
+    pub(crate) fn issue(self) -> ArchiveIssue {
+        match self {
+            Self::Temp { path, .. } => ArchiveIssue::UnexpectedEntry { path },
+            Self::Issue(issue) => issue,
+        }
     }
-    let name = fsx::file_name_str(path).ok()?;
-    Some(AssetDigestRef {
-        path: fsx::quarantine_relative(name).ok()?,
-        sha256: fsx::hash_file(path).ok()?,
-    })
+}
+
+#[derive(Default)]
+struct QuarantineAudit {
+    inventory: Vec<AssetDigestRef>,
+    strays: Vec<QuarantineStray>,
+}
+
+impl QuarantineAudit {
+    fn observe(&mut self, entry: &std::fs::DirEntry) {
+        let name = match entry.file_name().to_str() {
+            Some(name) => name.to_owned(),
+            None => {
+                return self.issue(ArchiveIssue::NonPortableEntry {
+                    path_lossy: entry.file_name().to_string_lossy().into_owned(),
+                });
+            }
+        };
+        let relative = match fsx::quarantine_relative(&name) {
+            Ok(relative) => relative,
+            Err(_) => return self.issue(ArchiveIssue::NonPortableEntry { path_lossy: name }),
+        };
+        match entry.file_type() {
+            Err(error) => self.issue(ArchiveIssue::ArchiveUnreadable {
+                cause: UnreadableCause::of(&error),
+            }),
+            Ok(file_type) if file_type.is_dir() => {
+                self.issue(ArchiveIssue::UnexpectedDirectory { path: relative });
+            }
+            Ok(file_type) if !file_type.is_file() => {
+                self.issue(ArchiveIssue::UnexpectedEntry { path: relative });
+            }
+            Ok(_) => match fsx::temp_original_name(&name) {
+                Some(original) => self.strays.push(QuarantineStray::Temp {
+                    path: relative,
+                    source: entry.path(),
+                    original: original.to_owned(),
+                }),
+                None => match fsx::hash_file(&entry.path()) {
+                    Ok(sha256) => self.inventory.push(AssetDigestRef {
+                        path: relative,
+                        sha256,
+                    }),
+                    Err(error) => self.issue(ArchiveIssue::ArchiveUnreadable {
+                        cause: UnreadableCause::of(&error),
+                    }),
+                },
+            },
+        }
+    }
+
+    fn issue(&mut self, issue: ArchiveIssue) {
+        self.strays.push(QuarantineStray::Issue(issue));
+    }
+
+    fn finish(mut self) -> (Vec<AssetDigestRef>, Vec<QuarantineStray>) {
+        self.inventory
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        (self.inventory, self.strays)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

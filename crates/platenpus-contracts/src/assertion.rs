@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Contract, ContractError, CoordinateSpace, EdtfDate, Field, LogicalItemId, NonBlankText,
-    PersonId, ProducerVersion, RecordId, Revision,
+    PersonId, ProducerVersion, RecordId, RectF64, Revision,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ pub enum AssertionValue {
     Person {
         local_person_id: PersonId,
         display_name: NonBlankText,
-        box_px: [f64; 4],
+        box_px: RectF64,
         coordinate_space: CoordinateSpace,
     },
     Text {
@@ -99,30 +99,13 @@ fn finite_lon(lon: f64) -> bool {
     lon.is_finite() && (-180.0..=180.0).contains(&lon)
 }
 
-fn positive_rect([x0, y0, x1, y1]: [f64; 4]) -> bool {
-    [x0, y0, x1, y1].iter().all(|value| value.is_finite()) && x1 > x0 && y1 > y0
-}
-
-fn valid_rect(rect: Option<[f64; 4]>) -> bool {
-    rect.is_none_or(positive_rect)
-}
-
-fn valid_box_px(value: &AssertionValue) -> bool {
-    match value {
-        AssertionValue::Person { box_px, .. } => positive_rect(*box_px),
-        AssertionValue::Date { .. }
-        | AssertionValue::Place { .. }
-        | AssertionValue::Text { .. } => true,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub side: EvidenceSide,
     pub capture_id: RecordId,
     pub literal_transcription: Option<NonBlankText>,
-    pub region_px: Option<[f64; 4]>,
+    pub region_px: Option<RectF64>,
     pub coordinate_space: CoordinateSpace,
 }
 
@@ -161,16 +144,6 @@ impl AssertionRecord {
             return Err(ContractError::FieldValueMismatch(Field::Confidence));
         }
         self.field_name.accepts(&self.value)?;
-        if !valid_box_px(&self.value) {
-            return Err(ContractError::FieldValueMismatch(Field::BoxPx));
-        }
-        if self
-            .evidence
-            .as_ref()
-            .is_some_and(|evidence| !valid_rect(evidence.region_px))
-        {
-            return Err(ContractError::FieldValueMismatch(Field::RegionPx));
-        }
         if self.subject.kind() != self.field_name.subject_kind() {
             return Err(ContractError::FieldValueMismatch(Field::Subject));
         }
@@ -289,7 +262,7 @@ mod tests {
         AssertionValue::Person {
             local_person_id: PersonId::new("person_ali").expect("person"),
             display_name: text("Ali"),
-            box_px: [10.0, 10.0, 20.0, 20.0],
+            box_px: RectF64::new([10.0, 10.0, 20.0, 20.0]).expect("box"),
             coordinate_space: CoordinateSpace::CanonicalOriented,
         }
     }
