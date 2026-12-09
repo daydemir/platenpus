@@ -9,7 +9,6 @@ use std::path::Path;
 
 use crate::ledger::{CaptureReference, Chain, ReferenceCheck};
 use crate::{CoreError, LedgerRecord, fsx};
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerificationIssue {
     pub record_id: RecordId,
@@ -97,8 +96,8 @@ pub enum IssueKind {
     DanglingConflict { assertion_id: RecordId },
     #[error("duplicate settled export: {attempt_id}")]
     DuplicateSettledExport { attempt_id: AttemptId },
-    #[error("plane path is not content addressed: {path}")]
-    NonContentAddressedPlane { path: RelativeAssetPath },
+    #[error("asset path is not content addressed: {path}")]
+    NonContentAddressedAsset { path: RelativeAssetPath },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -138,6 +137,8 @@ pub enum ArchiveIssue {
     AnchorRequired,
     #[error("unreferenced archive asset: {path}")]
     OrphanAsset { path: RelativeAssetPath },
+    #[error("unexpected archive entry: {path}")]
+    UnexpectedEntry { path: RelativeAssetPath },
     #[error("unexpected archive directory: {path}")]
     UnexpectedDirectory { path: RelativeAssetPath },
     #[error("archive directory is unreadable: {cause:?}")]
@@ -238,16 +239,6 @@ impl LogicalAudit {
                         .entry(plane.role)
                         .or_default()
                         .insert(plane.sha256.clone());
-                    if !fsx::raw_asset_path(&plane.sha256)
-                        .is_ok_and(|expected| expected == plane.path)
-                    {
-                        issues.push(VerificationIssue::new(
-                            capture.id.clone(),
-                            IssueKind::NonContentAddressedPlane {
-                                path: plane.path.clone(),
-                            },
-                        ));
-                    }
                 }
                 self.capture_planes.insert(capture.id.clone(), planes);
                 self.capture_count += 1;
@@ -344,6 +335,14 @@ impl LogicalAudit {
                 );
             }
             LedgerRecord::Evaluation(_) => self.evaluation_runs += 1,
+        }
+        for (path, sha256) in asset_refs(record) {
+            if !fsx::is_content_addressed(&path, &sha256) {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::NonContentAddressedAsset { path },
+                ));
+            }
         }
         for reference in record.capture_references() {
             self.resolve(&id, reference, &mut issues);
@@ -587,7 +586,7 @@ pub(crate) fn verify(
     let mut audit = LogicalAudit::default();
     let mut issues = Vec::new();
     let mut archive_issues = chain.damage();
-    if let Some(issue) = chain.manifest_issue(archive_issues.is_empty()) {
+    if let Some(issue) = chain.manifest_issue(chain.is_linked_for_manifest()) {
         archive_issues.push(issue);
     }
     if let Some(anchor) = anchor
@@ -622,6 +621,11 @@ pub(crate) fn verify(
                     .into_iter()
                     .map(|path| ArchiveIssue::UnexpectedDirectory { path }),
             );
+            archive_issues.extend(
+                scan.unexpected_entries
+                    .into_iter()
+                    .map(|path| ArchiveIssue::UnexpectedEntry { path }),
+            );
         }
         Err(error) => archive_issues.push(ArchiveIssue::ArchiveUnreadable {
             cause: UnreadableCause::of(&error),
@@ -648,33 +652,37 @@ pub(crate) fn referenced_paths<'a>(
 }
 
 fn asset_refs(record: &LedgerRecord) -> Vec<(RelativeAssetPath, Sha256Digest)> {
-    let mut assets: Vec<(RelativeAssetPath, Sha256Digest)> = record
-        .channel_planes()
-        .iter()
-        .map(|plane| (plane.path.clone(), plane.sha256.clone()))
-        .collect();
     match record {
-        LedgerRecord::Capture(capture) => assets.extend(
-            capture
-                .icc_profile_ref
-                .as_ref()
-                .map(|profile| (profile.path.clone(), profile.sha256.clone())),
-        ),
-        LedgerRecord::Render(render) => assets.extend(render.preview_path.as_ref().map(|path| {
-            (
-                path.clone(),
-                render.output_artifacts.preview_srgb_sha256.clone(),
+        LedgerRecord::Capture(capture) => capture
+            .channel_planes
+            .iter()
+            .map(|plane| (plane.path.clone(), plane.sha256.clone()))
+            .chain(
+                capture
+                    .icc_profile_ref
+                    .iter()
+                    .map(|profile| (profile.path.clone(), profile.sha256.clone())),
             )
-        })),
-        LedgerRecord::Export(receipt) => assets.extend(
-            receipt
-                .retained_payload_path
-                .as_ref()
-                .map(|path| (path.clone(), receipt.payload_sha256.clone())),
-        ),
-        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
+            .collect(),
+        LedgerRecord::Render(render) => render
+            .preview_path
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    render.output_artifacts.preview_srgb_sha256.clone(),
+                )
+            })
+            .collect(),
+        LedgerRecord::Export(receipt) => receipt
+            .retained_payload_path
+            .iter()
+            .map(|path| (path.clone(), receipt.payload_sha256.clone()))
+            .collect(),
+        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {
+            Vec::new()
+        }
     }
-    assets
 }
 
 pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
@@ -738,6 +746,7 @@ fn digest_issue(
 pub(crate) struct StrayScan {
     pub orphans: Vec<RelativeAssetPath>,
     pub unexpected: Vec<RelativeAssetPath>,
+    pub unexpected_entries: Vec<RelativeAssetPath>,
 }
 
 pub(crate) fn stray_assets(
@@ -748,10 +757,12 @@ pub(crate) fn stray_assets(
     let mut scan = StrayScan {
         orphans: Vec::new(),
         unexpected: Vec::new(),
+        unexpected_entries: Vec::new(),
     };
     walk_archive(&archive, &archive, references, &mut scan)?;
     scan.orphans.sort_unstable();
     scan.unexpected.sort_unstable();
+    scan.unexpected_entries.sort_unstable();
     Ok(scan)
 }
 
@@ -770,19 +781,20 @@ fn walk_archive(
         let entry = entry.map_err(|source| CoreError::io(directory, source))?;
         let path = entry.path();
         let relative = relative_path(archive, &path)?;
-        let is_dir = entry
+        let file_type = entry
             .file_type()
-            .map_err(|source| CoreError::io(&path, source))?
-            .is_dir();
-        if is_dir {
+            .map_err(|source| CoreError::io(&path, source))?;
+        if file_type.is_dir() {
             if relative.as_str() == fsx::QUARANTINE_DIR {
                 continue;
             }
-            if classify_directory(&relative, &path)? {
+            if classify_directory(&relative) {
                 scan.unexpected.push(relative);
             } else {
                 walk_archive(archive, &path, references, scan)?;
             }
+        } else if !file_type.is_file() {
+            scan.unexpected_entries.push(relative);
         } else if !references.contains(&relative) && !is_archive_bookkeeping(&relative) {
             scan.orphans.push(relative);
         }
@@ -790,22 +802,9 @@ fn walk_archive(
     Ok(())
 }
 
-fn classify_directory(relative: &RelativeAssetPath, path: &Path) -> Result<bool, CoreError> {
+fn classify_directory(relative: &RelativeAssetPath) -> bool {
     let text = relative.as_str();
-    match text.split_once('/') {
-        None => Ok(!fsx::is_archive_dir(text)),
-        Some((parent, _)) => match fsx::is_archive_dir(parent) {
-            true => Ok(true),
-            false => Ok(!has_entries(path)?),
-        },
-    }
-}
-
-fn has_entries(path: &Path) -> Result<bool, CoreError> {
-    Ok(std::fs::read_dir(path)
-        .map_err(|source| CoreError::io(path, source))?
-        .next()
-        .is_some())
+    text.contains('/') || fsx::AssetDir::from_name(text).is_none()
 }
 
 fn relative_path(archive: &Path, path: &Path) -> Result<RelativeAssetPath, CoreError> {

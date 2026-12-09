@@ -242,7 +242,7 @@ Produced by: `climb-color` & `climb-restore` → Consumed by: `climb-design`, `c
         "polarity": { "enum": ["negative", "positive"] },
         "stock_medium": { "enum": ["c41", "e6", "kodachrome", "silver_bw", "chromogenic_bw", "print_reflective", "unknown"] },
         "film_base_Tb": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
-        "density_formula": { "const": "-log10(T / T_b)" },
+        "density_formula": { "const": "-log10(max(T, eps) / T_b)" },
         "noise_floor_epsilon": { "type": "number" },
         "crosstalk_3x3": { "type": "array", "minItems": 9, "maxItems": 9, "items": { "type": "number" } }
       }
@@ -504,7 +504,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": { "path": "archive/profiles/v850_reflective.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
+    "icc_profile_ref": { "path": "archive/profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [
@@ -536,7 +536,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": { "path": "archive/profiles/v850_reflective.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
+    "icc_profile_ref": { "path": "archive/profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [
@@ -680,7 +680,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "polarity": "positive",
       "stock_medium": "print_reflective",
       "film_base_Tb": [0.96, 0.94, 0.87],
-      "density_formula": "-log10(T / T_b)",
+      "density_formula": "-log10(max(T, eps) / T_b)",
       "noise_floor_epsilon": 0.0001,
       "crosstalk_3x3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     },
@@ -807,7 +807,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "side_selection": "front_primary",
     "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
-    "retained_payload_path": "archive/export_spool/exp_gp_p2_attempt1.jpg",
+    "retained_payload_path": "archive/export_spool/6666666666666666666666666666666666666666666666666666666666666666.jpg",
     "status": "uncertain_lost_ack",
     "remote_id": null,
     "field_outcomes": {
@@ -834,7 +834,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "side_selection": "front_primary",
     "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
-    "retained_payload_path": "archive/export_spool/exp_gp_p2_attempt1.jpg",
+    "retained_payload_path": "archive/export_spool/6666666666666666666666666666666666666666666666666666666666666666.jpg",
     "status": "reconciled",
     "remote_id": "GP_MEDIA_ITEM_987654",
     "field_outcomes": {

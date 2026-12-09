@@ -2,11 +2,146 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Text,
+    Id,
+    LogicalItemId,
+    BatchId,
+    ProducerVersion,
+    LocalPersonId,
+    CorpusId,
+    BaselineId,
+    PreregisteredPrimaryMetric,
+    AttemptId,
+    Path,
+    GitSha,
+    Confidence,
+    BoxPx,
+    RegionPx,
+    Subject,
+    SupersededRevision,
+    Value,
+    RetainedPayloadPath,
+    RemoteId,
+    PerStratum,
+    CostAndTime,
+    Scores,
+    Params,
+    IrRegistration,
+    BailoutReason,
+    ChangedFraction,
+    ActualChangedMaskSha256,
+    UserProtectedRegionsPx,
+    PreviewSrgbSha256,
+    MasterIrTiffSha256,
+    IrRegistrationApplied,
+    Crosstalk3x3,
+    PolygonPx,
+    SourceToCanonical3x3,
+    OutputDimensionsPx,
+    RotationDeg,
+    BackAssociationPolygonPx,
+    BackAssociationRotationDeg,
+    PairConfidence,
+    CaptureId,
+    ItemKind,
+    FrontRegion,
+    RequestedSettingsDpi,
+    RequestedSettingsExposureEv,
+    ActualSettingsDpi,
+    ChannelOrder,
+    ChannelPlanes,
+    AcquisitionKind,
+    ActualSettings,
+    ActualSettingsIrVerifiedNonSynthetic,
+    EffectiveBitDepth,
+    ActualSettingsBitDepthPerChannel,
+    BlackLevelRef,
+    WhiteLevelRef,
+}
+
+impl Field {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Id => "id",
+            Self::LogicalItemId => "logical_item_id",
+            Self::BatchId => "batch_id",
+            Self::ProducerVersion => "producer_version",
+            Self::LocalPersonId => "local_person_id",
+            Self::CorpusId => "corpus_id",
+            Self::BaselineId => "baseline_id",
+            Self::PreregisteredPrimaryMetric => "preregistered_primary_metric",
+            Self::AttemptId => "attempt_id",
+            Self::Path => "path",
+            Self::GitSha => "git_sha",
+            Self::Confidence => "confidence",
+            Self::BoxPx => "box_px",
+            Self::RegionPx => "region_px",
+            Self::Subject => "subject",
+            Self::SupersededRevision => "superseded_revision",
+            Self::Value => "value",
+            Self::RetainedPayloadPath => "retained_payload_path",
+            Self::RemoteId => "remote_id",
+            Self::PerStratum => "per_stratum",
+            Self::CostAndTime => "cost_and_time",
+            Self::Scores => "scores",
+            Self::Params => "params",
+            Self::IrRegistration => "ir_registration",
+            Self::BailoutReason => "bailout_reason",
+            Self::ChangedFraction => "changed_fraction",
+            Self::ActualChangedMaskSha256 => "actual_changed_mask_sha256",
+            Self::UserProtectedRegionsPx => "user_protected_regions_px",
+            Self::PreviewSrgbSha256 => "preview_srgb_sha256",
+            Self::MasterIrTiffSha256 => "master_ir_tiff_sha256",
+            Self::IrRegistrationApplied => "ir_registration.applied",
+            Self::Crosstalk3x3 => "crosstalk_3x3",
+            Self::PolygonPx => "polygon_px",
+            Self::SourceToCanonical3x3 => "source_to_canonical_3x3",
+            Self::OutputDimensionsPx => "output_dimensions_px",
+            Self::RotationDeg => "rotation_deg",
+            Self::BackAssociationPolygonPx => "back_association.polygon_px",
+            Self::BackAssociationRotationDeg => "back_association.rotation_deg",
+            Self::PairConfidence => "pair_confidence",
+            Self::CaptureId => "capture_id",
+            Self::ItemKind => "item_kind",
+            Self::FrontRegion => "front_region",
+            Self::RequestedSettingsDpi => "requested_settings.dpi",
+            Self::RequestedSettingsExposureEv => "requested_settings.exposure_ev",
+            Self::ActualSettingsDpi => "actual_settings.dpi",
+            Self::ChannelOrder => "channel_order",
+            Self::ChannelPlanes => "channel_planes",
+            Self::AcquisitionKind => "acquisition_kind",
+            Self::ActualSettings => "actual_settings",
+            Self::ActualSettingsIrVerifiedNonSynthetic => {
+                "actual_settings.ir_verified_non_synthetic"
+            }
+            Self::EffectiveBitDepth => "effective_bit_depth",
+            Self::ActualSettingsBitDepthPerChannel => "actual_settings.bit_depth_per_channel",
+            Self::BlackLevelRef => "black_level_ref",
+            Self::WhiteLevelRef => "white_level_ref",
+        }
+    }
+}
+
+impl std::fmt::Display for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum ContractError {
     #[error("field must not be empty: {0}")]
-    EmptyField(&'static str),
+    EmptyField(Field),
     #[error("sha256 digest must be sha256:<64 lowercase hex>")]
     InvalidSha256,
     #[error("invalid EDTF date: {0}")]
@@ -30,17 +165,17 @@ pub enum ContractError {
     #[error("asset path must stay inside the archive root: {0}")]
     InvalidRelativePath(String),
     #[error("text must not carry surrounding whitespace or control characters: {0}")]
-    InvalidText(&'static str),
+    InvalidText(Field),
     #[error("git sha must be 7 to 40 lowercase hex characters")]
     InvalidGitSha,
     #[error("schema version mismatch: expected {expected:?}, found {found:?}")]
     SchemaMismatch { expected: Contract, found: Contract },
     #[error("value does not match field {0}")]
-    FieldValueMismatch(&'static str),
+    FieldValueMismatch(Field),
 }
 
 macro_rules! string_newtype {
-    ($name:ident, $field:literal, $validate:expr) => {
+    ($name:ident, $field:expr, $validate:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
@@ -94,16 +229,16 @@ macro_rules! string_newtype {
     };
 }
 
-string_newtype!(NonBlankText, "text", |_| Ok(()));
-string_newtype!(RecordId, "id", |_| Ok(()));
-string_newtype!(LogicalItemId, "logical_item_id", |_| Ok(()));
-string_newtype!(BatchId, "batch_id", |_| Ok(()));
-string_newtype!(ProducerVersion, "producer_version", |_| Ok(()));
-string_newtype!(PersonId, "local_person_id", |_| Ok(()));
-string_newtype!(CorpusId, "corpus_id", |_| Ok(()));
-string_newtype!(BaselineId, "baseline_id", |_| Ok(()));
-string_newtype!(MetricName, "preregistered_primary_metric", |_| Ok(()));
-string_newtype!(AttemptId, "attempt_id", |_| Ok(()));
+string_newtype!(NonBlankText, Field::Text, |_| Ok(()));
+string_newtype!(RecordId, Field::Id, |_| Ok(()));
+string_newtype!(LogicalItemId, Field::LogicalItemId, |_| Ok(()));
+string_newtype!(BatchId, Field::BatchId, |_| Ok(()));
+string_newtype!(ProducerVersion, Field::ProducerVersion, |_| Ok(()));
+string_newtype!(PersonId, Field::LocalPersonId, |_| Ok(()));
+string_newtype!(CorpusId, Field::CorpusId, |_| Ok(()));
+string_newtype!(BaselineId, Field::BaselineId, |_| Ok(()));
+string_newtype!(MetricName, Field::PreregisteredPrimaryMetric, |_| Ok(()));
+string_newtype!(AttemptId, Field::AttemptId, |_| Ok(()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtcTimestamp(OffsetDateTime);
@@ -210,7 +345,7 @@ impl Contract {
     }
 }
 
-string_newtype!(RelativeAssetPath, "path", |value| {
+string_newtype!(RelativeAssetPath, Field::Path, |value| {
     let portable = !value.starts_with('/')
         && !value.ends_with('/')
         && !value.contains(['\\', ':'])
@@ -224,7 +359,7 @@ string_newtype!(RelativeAssetPath, "path", |value| {
     }
 });
 
-string_newtype!(GitSha, "git_sha", |value| {
+string_newtype!(GitSha, Field::GitSha, |value| {
     let valid = (7..=40).contains(&value.len())
         && value
             .bytes()
@@ -245,7 +380,7 @@ mod tests {
         for invalid in [" cap_1", "cap_1 ", "\tcap_1", "cap_1\n", "cap\u{1}_1"] {
             assert_eq!(
                 RecordId::new(invalid),
-                Err(ContractError::InvalidText("id")),
+                Err(ContractError::InvalidText(Field::Id)),
                 "{invalid:?}"
             );
         }
@@ -281,6 +416,30 @@ mod tests {
                     .is_err(),
                 "{unknown}"
             );
+        }
+    }
+
+    #[test]
+    fn every_error_field_name_serializes_as_its_contract_field() {
+        for (field, name) in [
+            (Field::Id, "id"),
+            (Field::Path, "path"),
+            (Field::ChannelPlanes, "channel_planes"),
+            (Field::RequestedSettingsDpi, "requested_settings.dpi"),
+            (
+                Field::ActualSettingsBitDepthPerChannel,
+                "actual_settings.bit_depth_per_channel",
+            ),
+            (Field::IrRegistrationApplied, "ir_registration.applied"),
+            (Field::Crosstalk3x3, "crosstalk_3x3"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(field).ok(),
+                Some(serde_json::Value::String(name.to_owned())),
+                "{field:?}"
+            );
+            assert_eq!(field.as_str(), name, "{field:?}");
+            assert_eq!(field.to_string(), name, "{field:?}");
         }
     }
 

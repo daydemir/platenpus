@@ -55,8 +55,16 @@ impl AssetDir {
     }
 }
 
-pub fn is_archive_dir(name: &str) -> bool {
-    name == QUARANTINE_DIR || AssetDir::from_name(name).is_some()
+pub fn is_content_addressed(path: &RelativeAssetPath, digest: &Sha256Digest) -> bool {
+    let Some((directory, _)) = path.as_str().split_once('/') else {
+        return false;
+    };
+    let Some(directory) = AssetDir::from_name(directory) else {
+        return false;
+    };
+    directory
+        .relative_path(digest)
+        .is_ok_and(|expected| expected == *path)
 }
 
 const CHUNK: usize = 65536;
@@ -125,10 +133,6 @@ pub fn ensure_dir(path: &Path) -> Result<(), CoreError> {
 pub fn ensure_root(root: &Path) -> Result<(), CoreError> {
     ensure_dir(&archive_root(root))?;
     ensure_dir(&raw_dir(root))
-}
-
-pub fn raw_asset_path(digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
-    AssetDir::Raw.relative_path(digest)
 }
 
 pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
@@ -329,21 +333,40 @@ pub fn staged_asset(
     source: &Path,
     digest: &Sha256Digest,
 ) -> Result<(), CoreError> {
-    match fs::symlink_metadata(destination) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(CoreError::CorruptAsset(destination.to_path_buf()));
-        }
-        Ok(_) => match hash_file(destination) {
-            Ok(found) if &found == digest => return Ok(()),
-            Ok(_) => return Err(CoreError::CorruptAsset(destination.to_path_buf())),
-            Err(error) => return Err(error),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(CoreError::io(destination, source)),
+    if staged_current(destination, digest)? {
+        return Ok(());
     }
+    install_temp(destination, |temp, output| {
+        stream_verified(source, temp, output, digest)
+    })
+}
+
+pub fn stage_bytes(
+    destination: &Path,
+    bytes: &[u8],
+    digest: &Sha256Digest,
+) -> Result<(), CoreError> {
+    if hash_bytes(bytes) != *digest {
+        return Err(CoreError::CorruptAsset(destination.to_path_buf()));
+    }
+    if staged_current(destination, digest)? {
+        return Ok(());
+    }
+    install_temp(destination, |temp, mut output| {
+        output
+            .write_all(bytes)
+            .and_then(|()| output.sync_all())
+            .map_err(|source| CoreError::io(temp, source))
+    })
+}
+
+fn install_temp(
+    destination: &Path,
+    fill: impl FnOnce(&Path, File) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
     let parent = parent_of(destination)?;
     let (temp, output) = create_temp(destination)?;
-    let staged = stream_verified(source, &temp, output, digest)
+    let staged = fill(&temp, output)
         .and_then(|()| set_read_only(&temp))
         .and_then(|()| {
             fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
@@ -353,6 +376,31 @@ pub fn staged_asset(
         return staged;
     }
     sync_dir(parent)
+}
+
+fn staged_current(destination: &Path, digest: &Sha256Digest) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(destination) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            Err(CoreError::CorruptAsset(destination.to_path_buf()))
+        }
+        Ok(_) => match hash_file(destination)? {
+            found if found == *digest => Ok(true),
+            _ => Err(CoreError::CorruptAsset(destination.to_path_buf())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CoreError::io(destination, source)),
+    }
+}
+
+pub fn stage_sidecar(
+    root: &Path,
+    directory: AssetDir,
+    bytes: &[u8],
+) -> Result<RelativeAssetPath, CoreError> {
+    let digest = hash_bytes(bytes);
+    let relative = directory.relative_path(&digest)?;
+    stage_bytes(&archive_root(root).join(relative.as_str()), bytes, &digest)?;
+    Ok(relative)
 }
 
 fn set_read_only(path: &Path) -> Result<(), CoreError> {

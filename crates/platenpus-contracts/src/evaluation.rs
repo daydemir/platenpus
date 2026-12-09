@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use crate::{
-    BaselineId, Contract, ContractError, CorpusId, GitSha, MetricName, NonBlankText,
+    BaselineId, Contract, ContractError, CorpusId, Field, GitSha, MetricName, NonBlankText,
     ProducerVersion, RecordId, Revision, Sha256Digest,
 };
 
@@ -87,7 +87,7 @@ pub struct EvalStratumScore {
 impl EvalStratumScore {
     pub fn validate(&self) -> Result<(), ContractError> {
         if !self.point_estimate.is_finite() {
-            return Err(ContractError::FieldValueMismatch("per_stratum"));
+            return Err(ContractError::FieldValueMismatch(Field::PerStratum));
         }
         Ok(())
     }
@@ -124,7 +124,7 @@ impl CostAndTime {
         if valid(self.wall_seconds) && valid(self.council_tokens_cost_units) {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("cost_and_time"))
+            Err(ContractError::FieldValueMismatch(Field::CostAndTime))
         }
     }
 }
@@ -166,7 +166,7 @@ impl EvaluationRunRecord {
             || scores.ci95_low > scores.point_estimate
             || scores.point_estimate > scores.ci95_high
         {
-            return Err(ContractError::FieldValueMismatch("scores"));
+            return Err(ContractError::FieldValueMismatch(Field::Scores));
         }
         self.cost_and_time.validate()?;
         for score in self

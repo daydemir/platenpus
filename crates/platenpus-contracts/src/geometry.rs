@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use crate::{
-    Contract, ContractError, LogicalItemId, NonBlankText, ProducerVersion, RecordId, Revision,
-    Sha256Digest,
+    Contract, ContractError, Field, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
+    Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ impl TryFrom<[f64; 2]> for PointPx {
 
     fn try_from([x, y]: [f64; 2]) -> Result<Self, Self::Error> {
         if !x.is_finite() || !y.is_finite() {
-            return Err(ContractError::FieldValueMismatch("polygon_px"));
+            return Err(ContractError::FieldValueMismatch(Field::PolygonPx));
         }
         Ok(Self([x, y]))
     }
@@ -96,7 +96,9 @@ pub struct AffineMatrix([f64; 9]);
 impl AffineMatrix {
     pub fn new(values: [f64; 9]) -> Result<Self, ContractError> {
         if !values.iter().all(|value| value.is_finite()) {
-            return Err(ContractError::FieldValueMismatch("source_to_canonical_3x3"));
+            return Err(ContractError::FieldValueMismatch(
+                Field::SourceToCanonical3x3,
+            ));
         }
         Ok(Self(values))
     }
@@ -136,9 +138,9 @@ impl OutputDimensions {
     pub fn new(width: u32, height: u32) -> Result<Self, ContractError> {
         Ok(Self {
             width: NonZeroU32::new(width)
-                .ok_or(ContractError::EmptyField("output_dimensions_px"))?,
+                .ok_or(ContractError::EmptyField(Field::OutputDimensionsPx))?,
             height: NonZeroU32::new(height)
-                .ok_or(ContractError::EmptyField("output_dimensions_px"))?,
+                .ok_or(ContractError::EmptyField(Field::OutputDimensionsPx))?,
         })
     }
 }
@@ -165,10 +167,10 @@ pub struct FrontRegion {
 impl FrontRegion {
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.polygon_px.len() < 4 {
-            return Err(ContractError::FieldValueMismatch("polygon_px"));
+            return Err(ContractError::FieldValueMismatch(Field::PolygonPx));
         }
         if !self.rotation_deg.is_finite() {
-            return Err(ContractError::FieldValueMismatch("rotation_deg"));
+            return Err(ContractError::FieldValueMismatch(Field::RotationDeg));
         }
         Ok(())
     }
@@ -203,7 +205,7 @@ impl BackAssociation {
             _ => self.status.pairs_a_front() == self.capture.is_some(),
         };
         if !coherent {
-            return Err(ContractError::FieldValueMismatch("capture_id"));
+            return Err(ContractError::FieldValueMismatch(Field::CaptureId));
         }
         if self
             .polygon_px
@@ -211,26 +213,26 @@ impl BackAssociation {
             .is_some_and(|polygon| polygon.len() < 4)
         {
             return Err(ContractError::FieldValueMismatch(
-                "back_association.polygon_px",
+                Field::BackAssociationPolygonPx,
             ));
         }
         if self.rotation_deg.is_some_and(|value| !value.is_finite()) {
             return Err(ContractError::FieldValueMismatch(
-                "back_association.rotation_deg",
+                Field::BackAssociationRotationDeg,
             ));
         }
         if self
             .pair_confidence
             .is_some_and(|confidence| !(0.0..=1.0).contains(&confidence))
         {
-            return Err(ContractError::FieldValueMismatch("pair_confidence"));
+            return Err(ContractError::FieldValueMismatch(Field::PairConfidence));
         }
         if self.capture.is_none()
             && (self.polygon_px.is_some()
                 || self.rotation_deg.is_some()
                 || self.pair_confidence.is_some())
         {
-            return Err(ContractError::FieldValueMismatch("capture_id"));
+            return Err(ContractError::FieldValueMismatch(Field::CaptureId));
         }
         Ok(())
     }
@@ -259,9 +261,11 @@ impl ItemGeometryRecord {
         self.back_association.validate_for(self.item_kind)?;
         match (&self.item_kind, &self.front_region) {
             (ItemKind::OrphanBack, None) => Ok(()),
-            (ItemKind::OrphanBack, Some(_)) => Err(ContractError::FieldValueMismatch("item_kind")),
+            (ItemKind::OrphanBack, Some(_)) => {
+                Err(ContractError::FieldValueMismatch(Field::ItemKind))
+            }
             (_, Some(region)) => region.validate(),
-            (_, None) => Err(ContractError::FieldValueMismatch("front_region")),
+            (_, None) => Err(ContractError::FieldValueMismatch(Field::FrontRegion)),
         }
     }
 }
@@ -349,7 +353,7 @@ mod tests {
     fn zero_output_dimensions_are_rejected() {
         assert_eq!(
             OutputDimensions::new(0, 10),
-            Err(ContractError::EmptyField("output_dimensions_px"))
+            Err(ContractError::EmptyField(Field::OutputDimensionsPx))
         );
     }
 
@@ -368,13 +372,13 @@ mod tests {
         ] {
             assert_eq!(
                 item(ItemKind::OrphanBack, back).validate(),
-                Err(ContractError::FieldValueMismatch("capture_id"))
+                Err(ContractError::FieldValueMismatch(Field::CaptureId))
             );
         }
         for status in [BackStatus::PairedAuto, BackStatus::PairedConfirmed] {
             assert_eq!(
                 item(ItemKind::OrphanBack, captured(status)).validate(),
-                Err(ContractError::FieldValueMismatch("capture_id")),
+                Err(ContractError::FieldValueMismatch(Field::CaptureId)),
                 "{status:?}"
             );
         }
@@ -382,7 +386,7 @@ mod tests {
         with_front.front_region = Some(front());
         assert_eq!(
             with_front.validate(),
-            Err(ContractError::FieldValueMismatch("item_kind"))
+            Err(ContractError::FieldValueMismatch(Field::ItemKind))
         );
     }
 }

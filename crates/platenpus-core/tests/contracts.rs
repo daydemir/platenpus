@@ -1,7 +1,7 @@
 use platenpus_contracts::{
     AssertionRecord, AssertionValue, BackStatus, CaptureRecord, ContractError, CostAndTime,
-    EvaluationRunRecord, ExportIntentAndReceipt, IrRegistration, ItemGeometryRecord, PlaneRole,
-    RelativeAssetPath, RenderRepairRecord,
+    EvaluationRunRecord, ExportIntentAndReceipt, Field, IrRegistration, ItemGeometryRecord,
+    PlaneRole, RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{
     CoreError, IssueKind, LedgerRecord, append, entries, ingest_file, records, verify,
@@ -59,7 +59,9 @@ fn capture_rejects_every_out_of_domain_numeric_field() {
         }
         assert_eq!(
             capture.validate(),
-            Err(ContractError::FieldValueMismatch("requested_settings.dpi")),
+            Err(ContractError::FieldValueMismatch(
+                Field::RequestedSettingsDpi
+            )),
             "dpi {dpi}"
         );
     }
@@ -70,7 +72,7 @@ fn capture_rejects_every_out_of_domain_numeric_field() {
     assert_eq!(
         exposure.validate(),
         Err(ContractError::FieldValueMismatch(
-            "requested_settings.exposure_ev"
+            Field::RequestedSettingsExposureEv
         ))
     );
     for (x, y) in [(0.0, 600.0), (600.0, 0.0)] {
@@ -81,7 +83,7 @@ fn capture_rejects_every_out_of_domain_numeric_field() {
         }
         assert_eq!(
             capture.validate(),
-            Err(ContractError::FieldValueMismatch("actual_settings.dpi"))
+            Err(ContractError::FieldValueMismatch(Field::ActualSettingsDpi))
         );
     }
 }
@@ -93,22 +95,22 @@ fn capture_rejects_non_finite_or_empty_level_references() {
         (
             "black_level_ref",
             |record| record.black_level_ref = Some(vec![0.0, f64::NAN]),
-            ContractError::FieldValueMismatch("black_level_ref"),
+            ContractError::FieldValueMismatch(Field::BlackLevelRef),
         ),
         (
             "white_level_ref",
             |record| record.white_level_ref = Some(vec![f64::INFINITY, 65535.0]),
-            ContractError::FieldValueMismatch("white_level_ref"),
+            ContractError::FieldValueMismatch(Field::WhiteLevelRef),
         ),
         (
             "black_level_ref",
             |record| record.black_level_ref = Some(Vec::new()),
-            ContractError::EmptyField("black_level_ref"),
+            ContractError::EmptyField(Field::BlackLevelRef),
         ),
         (
             "white_level_ref",
             |record| record.white_level_ref = Some(Vec::new()),
-            ContractError::EmptyField("white_level_ref"),
+            ContractError::EmptyField(Field::WhiteLevelRef),
         ),
     ];
     for (label, mutate, expected) in cases {
@@ -124,14 +126,14 @@ fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
     measured.acquisition_kind = platenpus_contracts::AcquisitionKind::FileIngest;
     assert_eq!(
         measured.validate(),
-        Err(ContractError::FieldValueMismatch("actual_settings"))
+        Err(ContractError::FieldValueMismatch(Field::ActualSettings))
     );
 
     let mut requested = measured.clone();
     requested.actual_settings = None;
     assert_eq!(
         requested.validate(),
-        Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
     );
 
     let mut hardware_transport = requested.clone();
@@ -144,7 +146,7 @@ fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
     });
     assert_eq!(
         hardware_transport.validate(),
-        Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
     );
 
     let boxed = WorkedBox::seeded("file-claim");
@@ -169,7 +171,7 @@ fn evaluation_rejects_bad_costs_scores_and_host_fields() {
         };
         assert_eq!(
             run.validate(),
-            Err(ContractError::FieldValueMismatch("cost_and_time"))
+            Err(ContractError::FieldValueMismatch(Field::CostAndTime))
         );
     }
     let mut host = value(&boxed, "eval_crop_20261208_01");
@@ -182,7 +184,7 @@ fn evaluation_rejects_bad_costs_scores_and_host_fields() {
     host["scores"]["ci95_high"] = serde_json::json!(1.0);
     assert_eq!(
         typed::<EvaluationRunRecord>(&host).validate(),
-        Err(ContractError::FieldValueMismatch("scores"))
+        Err(ContractError::FieldValueMismatch(Field::Scores))
     );
 }
 
@@ -195,7 +197,7 @@ fn geometry_rejects_a_non_finite_rotation_and_a_back_without_a_capture() {
     assert_eq!(
         geometry.validate(),
         Err(ContractError::FieldValueMismatch(
-            "back_association.rotation_deg"
+            Field::BackAssociationRotationDeg
         ))
     );
 
@@ -205,7 +207,7 @@ fn geometry_rejects_a_non_finite_rotation_and_a_back_without_a_capture() {
     unpaired.back_association.pair_confidence = Some(1.0);
     assert_eq!(
         unpaired.validate(),
-        Err(ContractError::FieldValueMismatch("capture_id"))
+        Err(ContractError::FieldValueMismatch(Field::CaptureId))
     );
 }
 
@@ -240,7 +242,7 @@ fn assertion_rejects_every_degenerate_box_and_evidence_region() {
         }
         assert_eq!(
             record.validate(),
-            Err(ContractError::FieldValueMismatch("box_px")),
+            Err(ContractError::FieldValueMismatch(Field::BoxPx)),
             "{box_px:?}"
         );
     }
@@ -257,7 +259,7 @@ fn assertion_rejects_every_degenerate_box_and_evidence_region() {
         }
         assert_eq!(
             record.validate(),
-            Err(ContractError::FieldValueMismatch("region_px")),
+            Err(ContractError::FieldValueMismatch(Field::RegionPx)),
             "{region:?}"
         );
     }
@@ -271,7 +273,7 @@ fn a_face_subject_must_match_its_field_and_carry_a_key() {
     item_subject.subject = platenpus_contracts::AssertionSubject::Item {};
     assert_eq!(
         item_subject.validate(),
-        Err(ContractError::FieldValueMismatch("subject"))
+        Err(ContractError::FieldValueMismatch(Field::Subject))
     );
 
     for subject in [
@@ -317,13 +319,15 @@ fn a_settled_receipt_needs_a_remote_id_and_a_lost_ack_its_payload() {
     lost["retained_payload_path"] = serde_json::Value::Null;
     assert_eq!(
         typed::<ExportIntentAndReceipt>(&lost).validate(),
-        Err(ContractError::FieldValueMismatch("retained_payload_path"))
+        Err(ContractError::FieldValueMismatch(
+            Field::RetainedPayloadPath
+        ))
     );
     let mut settled = value(&boxed, "exp_gp_p2_attempt2_reconciled");
     settled["remote_id"] = serde_json::Value::Null;
     assert_eq!(
         typed::<ExportIntentAndReceipt>(&settled).validate(),
-        Err(ContractError::FieldValueMismatch("remote_id"))
+        Err(ContractError::FieldValueMismatch(Field::RemoteId))
     );
 }
 
@@ -336,7 +340,7 @@ fn a_render_preview_and_film_physics_are_always_validated() {
         render.output_artifacts.master_rgb_tiff_sha256.clone();
     assert_eq!(
         render.validate(),
-        Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
+        Err(ContractError::FieldValueMismatch(Field::PreviewSrgbSha256))
     );
 
     let mut epsilon: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
@@ -369,7 +373,7 @@ fn ir_registration_can_never_leave_its_correlation_domain() {
     });
     assert_eq!(
         record.validate(),
-        Err(ContractError::FieldValueMismatch("ir_registration"))
+        Err(ContractError::FieldValueMismatch(Field::IrRegistration))
     );
 }
 
@@ -382,7 +386,7 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
     assert_eq!(
         render.validate(),
         Err(ContractError::FieldValueMismatch(
-            "actual_changed_mask_sha256"
+            Field::ActualChangedMaskSha256
         ))
     );
     render.repair_safety.actual_changed_mask_sha256 = Some(digest_of(b"changed-mask"));
@@ -391,7 +395,7 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
     assert_eq!(
         render.validate(),
         Err(ContractError::FieldValueMismatch(
-            "user_protected_regions_px"
+            Field::UserProtectedRegionsPx
         ))
     );
 }
@@ -423,7 +427,7 @@ fn relative_asset_paths_reject_every_non_portable_spelling() {
     for unprintable in ["raw/a\u{0}.tif", "raw/\na.tif", " raw/a.tif", "raw/a.tif "] {
         assert_eq!(
             RelativeAssetPath::new(unprintable),
-            Err(ContractError::InvalidText("path")),
+            Err(ContractError::InvalidText(Field::Path)),
             "{unprintable:?} must be rejected"
         );
     }
@@ -465,12 +469,12 @@ fn append_and_verify_reject_non_finite_levels_before_writing() {
     let record = LedgerRecord::Capture(Box::new(capture));
     assert_eq!(
         record.validate(),
-        Err(ContractError::FieldValueMismatch("black_level_ref"))
+        Err(ContractError::FieldValueMismatch(Field::BlackLevelRef))
     );
     assert!(matches!(
         append(&boxed.root, record),
         Err(CoreError::Contract(ContractError::FieldValueMismatch(
-            "black_level_ref"
+            Field::BlackLevelRef
         )))
     ));
     assert!(verify(&boxed.root, None).expect("verify").ok);

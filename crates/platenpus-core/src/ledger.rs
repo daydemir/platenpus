@@ -1,5 +1,5 @@
 use platenpus_contracts::{
-    AssertionRecord, CaptureRecord, ChannelPlane, Contract, ContractError, EvaluationRunRecord,
+    AssertionRecord, CaptureRecord, Contract, ContractError, EvaluationRunRecord,
     ExportIntentAndReceipt, ItemGeometryRecord, PlaneRole, RecordId, RenderRepairRecord,
     Sha256Digest,
 };
@@ -23,8 +23,16 @@ pub enum LedgerRecord {
 }
 
 #[derive(Debug, Deserialize)]
-struct SchemaProbe {
-    schema_version: String,
+struct SchemaProbe<'a> {
+    #[serde(borrow)]
+    schema_version: &'a RawValue,
+}
+
+fn schema_version_name(raw: &RawValue) -> String {
+    match serde_json::from_str::<String>(raw.get()) {
+        Ok(name) => name,
+        Err(_) => raw.get().to_owned(),
+    }
 }
 
 impl LedgerRecord {
@@ -42,10 +50,8 @@ impl LedgerRecord {
 
     pub fn from_json(text: &str) -> Result<Self, CoreError> {
         let probe: SchemaProbe = serde_json::from_str(text).map_err(CoreError::Json)?;
-        let contract = serde_json::from_value::<Contract>(serde_json::Value::String(
-            probe.schema_version.clone(),
-        ))
-        .map_err(|_| CoreError::UnknownContract(probe.schema_version))?;
+        let contract = serde_json::from_str::<Contract>(probe.schema_version.get())
+            .map_err(|_| CoreError::UnknownContract(schema_version_name(probe.schema_version)))?;
         let record = match contract {
             Contract::CaptureV1 => Self::Capture(Box::new(decode(text)?)),
             Contract::ItemGeometryV1 => Self::Geometry(Box::new(decode(text)?)),
@@ -65,13 +71,6 @@ impl LedgerRecord {
             Self::Assertion(record) => &record.id,
             Self::Export(record) => &record.id,
             Self::Evaluation(record) => &record.id,
-        }
-    }
-
-    pub fn channel_planes(&self) -> &[ChannelPlane] {
-        match self {
-            Self::Capture(record) => &record.channel_planes,
-            _ => &[],
         }
     }
 
@@ -401,6 +400,14 @@ pub struct Chain {
 impl Chain {
     pub fn depth(&self) -> usize {
         self.lines.len()
+    }
+
+    pub(crate) fn is_linked_for_manifest(&self) -> bool {
+        !self
+            .damage()
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
+            && self.lines.iter().all(|line| line.linked)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
@@ -749,6 +756,10 @@ mod tests {
         assert!(matches!(
             LedgerRecord::from_json("{\"id\":\"x\"}"),
             Err(CoreError::Json(_))
+        ));
+        assert!(matches!(
+            LedgerRecord::from_json("{\"schema_version\":7}"),
+            Err(CoreError::UnknownContract(_))
         ));
     }
 }

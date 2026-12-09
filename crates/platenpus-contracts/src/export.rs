@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::{
-    AttemptId, Contract, ContractError, EdtfDate, LogicalItemId, NonBlankText, ProducerVersion,
-    RecordId, RelativeAssetPath, Revision, Sha256Digest,
+    AttemptId, Contract, ContractError, EdtfDate, Field, LogicalItemId, NonBlankText,
+    ProducerVersion, RecordId, RelativeAssetPath, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,11 +135,11 @@ impl ExportIntentAndReceipt {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         match (self.status, &self.retained_payload_path) {
-            (ReceiptStatus::UncertainLostAck, None) => {
-                Err(ContractError::FieldValueMismatch("retained_payload_path"))
-            }
+            (ReceiptStatus::UncertainLostAck, None) => Err(ContractError::FieldValueMismatch(
+                Field::RetainedPayloadPath,
+            )),
             (_, _) if self.status.is_settled() && self.remote_id.is_none() => {
-                Err(ContractError::FieldValueMismatch("remote_id"))
+                Err(ContractError::FieldValueMismatch(Field::RemoteId))
             }
             _ => Ok(()),
         }
@@ -210,7 +210,7 @@ mod tests {
         };
         assert_eq!(
             decode(base.clone()).validate(),
-            Err(ContractError::FieldValueMismatch("remote_id"))
+            Err(ContractError::FieldValueMismatch(Field::RemoteId))
         );
         let mut present = base.clone();
         present["remote_id"] = serde_json::json!("GP_MEDIA_1");
@@ -220,7 +220,9 @@ mod tests {
         lost["status"] = serde_json::json!("uncertain_lost_ack");
         assert_eq!(
             decode(lost.clone()).validate(),
-            Err(ContractError::FieldValueMismatch("retained_payload_path"))
+            Err(ContractError::FieldValueMismatch(
+                Field::RetainedPayloadPath
+            ))
         );
         lost["retained_payload_path"] = serde_json::json!("export_spool/unit.jpg");
         assert_eq!(decode(lost).validate(), Ok(()));

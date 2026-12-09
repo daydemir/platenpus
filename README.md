@@ -12,7 +12,7 @@ Platenpus is built **CLI-first** in Rust (`Apache-2.0 OR MIT`), proving each sta
 
 1. **Stage 1 — CLI Core & Contracts:** Immutable checksummed archival store, six versioned JSON contracts, and deterministic verification harness.
 2. **Stage 2 — Acquisition, Crop & Flip-Batch Pairing:** File ingest + OS scanner bridges + multi-photo flatbed splitting + mirrored front/back pairing.
-3. **Stage 3 — Color, Film Physics & Safe Restoration:** Relative optical density (`-log10(T / T_b)`), dye crosstalk, faded print recovery, and hardware IR dust removal.
+3. **Stage 3 — Color, Film Physics & Safe Restoration:** Relative optical density (`-log10(max(T, eps) / T_b)`), dye crosstalk, faded print recovery, and hardware IR dust removal.
 4. **Stage 4 — Local Enrichment:** EDTF fuzzy dating, bulk location presets, back-of-photo handwriting OCR, and local face clustering.
 5. **Stage 5 — Ecosystem Exporters:** Archival MWG 2.0 folders, Apple Photos, Google Photos, and Immich with crash-safe receipts.
 6. **Stage 6 — Cross-Platform Desktop UI:** Thin macOS / Windows / Linux app over the proven CLI/core.

@@ -1,5 +1,5 @@
 use platenpus_contracts::{
-    AssertionState, ClimbName, ContractError, DestinationKind, LogicalItemId, PlaneRole,
+    AssertionState, ClimbName, ContractError, DestinationKind, Field, LogicalItemId, PlaneRole,
     ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
@@ -454,16 +454,13 @@ fn a_tampered_terminated_entry_beyond_the_head_is_never_truncated() {
 fn every_tampered_sidecar_is_caught_by_its_recorded_digest() {
     let preview = WorkedBox::seeded("preview-tamper");
     tamper(
-        &preview
-            .root
-            .join("archive")
-            .join(platenpus_fixtures::PREVIEW_PATH),
+        &preview.root.join("archive").join(&preview.preview_path),
         b"tampered-preview-bytes",
     );
     assert_eq!(
         kinds(&preview.report()),
         [&IssueKind::AssetHashMismatch {
-            path: path(platenpus_fixtures::PREVIEW_PATH),
+            path: path(&preview.preview_path),
             found: digest_of(b"tampered-preview-bytes"),
         }]
     );
@@ -477,17 +474,14 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .root
             .join("archive")
             .join(platenpus_fixtures::icc_path()),
-        sidecar
-            .root
-            .join("archive")
-            .join(platenpus_fixtures::PREVIEW_PATH),
+        sidecar.root.join("archive").join(&sidecar.preview_path),
     ] {
         std::fs::remove_file(path).expect("remove sidecar");
     }
     let expected = [
         ("cap_front_01", platenpus_fixtures::icc_path()),
         ("cap_back_01", platenpus_fixtures::icc_path()),
-        ("ren_p1_rev1", platenpus_fixtures::PREVIEW_PATH.to_owned()),
+        ("ren_p1_rev1", sidecar.preview_path.clone()),
     ];
     assert_eq!(
         report(&sidecar.root).issues,
@@ -503,10 +497,7 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
     );
 
     let payload = WorkedBox::seeded("payload-missing");
-    let payload_path = payload
-        .root
-        .join("archive")
-        .join(platenpus_fixtures::PAYLOAD_PATH);
+    let payload_path = payload.root.join("archive").join(&payload.payload_path);
     std::fs::remove_file(&payload_path).expect("remove payload");
     assert_eq!(
         report(&payload.root).issues,
@@ -515,7 +506,7 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .map(|record| VerificationIssue::new(
                 id(record),
                 IssueKind::AssetMissing {
-                    path: path(platenpus_fixtures::PAYLOAD_PATH),
+                    path: path(&payload.payload_path),
                 },
             ))
             .collect::<Vec<_>>()
@@ -529,17 +520,14 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
     for kind in mismatched {
         assert!(
             matches!(kind, IssueKind::AssetHashMismatch { path, .. }
-                if path.as_str() == platenpus_fixtures::PAYLOAD_PATH),
+                if path.as_str() == hash.payload_path),
             "{kind:?}"
         );
     }
 }
 
 fn payload_path_in(boxed: &WorkedBox) -> std::path::PathBuf {
-    boxed
-        .root
-        .join("archive")
-        .join(platenpus_fixtures::PAYLOAD_PATH)
+    boxed.root.join("archive").join(&boxed.payload_path)
 }
 
 fn path_of(value: &str) -> RelativeAssetPath {
@@ -1039,7 +1027,7 @@ fn repair_validates_every_record_before_blessing_the_manifest() {
     assert!(matches!(
         repair_manifest(&boxed.root, None),
         Err(CoreError::Contract(ContractError::FieldValueMismatch(
-            "polygon_px"
+            Field::PolygonPx
         )))
     ));
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
@@ -1187,7 +1175,7 @@ fn a_referenced_non_content_addressed_plane_is_reported_and_never_quarantined() 
     let found = boxed.report();
     assert!(found.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::NonContentAddressedPlane { ref path }
+        IssueKind::NonContentAddressedAsset { ref path }
             if path.as_str() == "raw/hand_placed.tif"
     )));
     assert!(!found.ok);
@@ -1201,7 +1189,7 @@ fn a_referenced_non_content_addressed_plane_is_reported_and_never_quarantined() 
     assert!(matches!(
         boxed.repair(),
         Err(CoreError::Invariant(
-            IssueKind::NonContentAddressedPlane { .. }
+            IssueKind::NonContentAddressedAsset { .. }
         ))
     ));
     assert!(boxed.root.join("archive/raw/hand_placed.tif").is_file());
@@ -1219,9 +1207,60 @@ fn a_sealed_plane_pointing_at_another_entries_bytes_is_reported() {
     boxed.seal(LedgerRecord::from_json(&capture.to_string()).expect("capture"));
     assert!(boxed.report().issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::NonContentAddressedPlane { ref path }
+        IssueKind::NonContentAddressedAsset { ref path }
             if path.as_str() == asset_path(&boxed.back_sha)
     )));
+}
+
+#[test]
+fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
+    for (label, record_id, mutate) in [
+        (
+            "preview-addressing",
+            "ren_p1_rev1",
+            (|value: &mut serde_json::Value| {
+                value["preview_path"] = serde_json::json!("preview/ren_p1_rev1.jpg");
+            }) as fn(&mut serde_json::Value),
+        ),
+        ("profile-addressing", "cap_front_01", |value| {
+            value["icc_profile_ref"]["path"] = serde_json::json!("profiles/v850_reflective.icc");
+        }),
+        ("payload-addressing", "exp_gp_p2_attempt1", |value| {
+            value["retained_payload_path"] =
+                serde_json::json!("export_spool/exp_gp_p2_attempt1.jpg");
+        }),
+    ] {
+        let boxed = WorkedBox::seeded(label);
+        let mut value = record_value(
+            &boxed
+                .records()
+                .into_iter()
+                .find(|record| record.id().as_str() == record_id)
+                .expect("record"),
+        );
+        mutate(&mut value);
+        value["id"] = serde_json::json!(format!("{record_id}_non_addressed"));
+        value["revision"] = serde_json::json!(9);
+        boxed.seal(LedgerRecord::from_json(&value.to_string()).expect("record"));
+        let found = boxed.report();
+        assert!(
+            found.issues.iter().any(|issue| matches!(
+                &issue.kind,
+                IssueKind::NonContentAddressedAsset { .. }
+            ) && issue.record_id.as_str().starts_with(record_id)),
+            "{label}: {found:?}"
+        );
+        let repaired = boxed.repair();
+        assert!(
+            matches!(
+                repaired,
+                Err(CoreError::Invariant(
+                    IssueKind::NonContentAddressedAsset { .. }
+                ))
+            ),
+            "{label}: {repaired:?}"
+        );
+    }
 }
 
 #[test]
@@ -2264,4 +2303,108 @@ fn a_symlinked_raw_asset_is_rejected_as_not_a_regular_file() {
         }]
     );
     assert_eq!(std::fs::read(&external).expect("external copy"), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreferenced_symlink_is_refused_without_following_or_mutating() {
+    use std::os::unix::fs::symlink;
+
+    let boxed = WorkedBox::seeded("raw-symlink");
+    let outside = boxed.root.join("outside-secret.bin");
+    let secret = b"bytes outside the archive that must never be copied";
+    std::fs::write(&outside, secret).expect("external target");
+    let dangling_target = boxed.root.join("no-such-target.bin");
+    let external_link = boxed.root.join("archive/raw/external_link");
+    let dangling_link = boxed.root.join("archive/raw/dangling_link");
+    symlink(&outside, &external_link).expect("external symlink");
+    symlink(&dangling_target, &dangling_link).expect("dangling symlink");
+
+    let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    let found = boxed.report();
+    assert_eq!(
+        found.archive_issues,
+        [
+            ArchiveIssue::UnexpectedEntry {
+                path: path("raw/dangling_link"),
+            },
+            ArchiveIssue::UnexpectedEntry {
+                path: path("raw/external_link"),
+            },
+        ]
+    );
+    assert!(found.issues.is_empty(), "{found:?}");
+    assert!(
+        !found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::OrphanAsset { .. })),
+        "a symlink must never be classified as an orphan: {found:?}"
+    );
+
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Archive(ArchiveIssue::UnexpectedEntry { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+    assert_eq!(std::fs::read(&outside).expect("external target"), secret);
+    assert!(
+        std::fs::symlink_metadata(&external_link)
+            .expect("external symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling_link)
+            .expect("dangling symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!boxed.root.join("archive/quarantine").exists());
+}
+
+#[test]
+fn an_unterminated_tail_with_a_one_behind_manifest_is_reported_and_repaired() {
+    let boxed = WorkedBox::seeded("unterminated-behind");
+    let hashes: Vec<Sha256Digest> = boxed
+        .entries()
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .collect();
+    assert_eq!(hashes.len(), SEEDED);
+    let before = std::fs::read(boxed.ledger()).expect("ledger");
+    let stripped = before
+        .strip_suffix(b"\n")
+        .expect("seeded ledger is terminated");
+    std::fs::write(boxed.ledger(), stripped).expect("strip final newline");
+    write_manifest(&boxed.root, 1, hashes.get(SEEDED - 2), SEEDED - 1);
+
+    let found = boxed.report();
+    assert_eq!(
+        found.archive_issues,
+        [
+            ArchiveIssue::UnterminatedLedgerTail { line: SEEDED },
+            ArchiveIssue::ManifestBehindLedger {
+                manifest_seq: SEEDED - 1,
+                ledger_seq: SEEDED,
+            },
+        ],
+        "a crash before the final newline is a behind manifest, not a mismatch"
+    );
+    assert!(
+        !found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
+        "{found:?}"
+    );
+    assert_eq!(found.records_checked, SEEDED);
+
+    let repaired = boxed.repair().expect("repair");
+    assert_eq!(repaired.ledger_action, LedgerRepair::Terminated);
+    assert_eq!(stored_manifest(&boxed.root).record_count, SEEDED);
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), before);
+    assert!(boxed.report().ok);
 }

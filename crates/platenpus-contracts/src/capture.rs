@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use crate::{
-    BatchId, Contract, ContractError, NonBlankText, ProducerVersion, RecordId, RelativeAssetPath,
-    Revision, Sha256Digest, UtcTimestamp,
+    BatchId, Contract, ContractError, Field, NonBlankText, ProducerVersion, RecordId,
+    RelativeAssetPath, Revision, Sha256Digest, UtcTimestamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -196,11 +196,13 @@ pub struct RequestedSettings {
 impl RequestedSettings {
     pub fn validate(&self) -> Result<(), ContractError> {
         if !(self.dpi.is_finite() && self.dpi > 0.0) {
-            return Err(ContractError::FieldValueMismatch("requested_settings.dpi"));
+            return Err(ContractError::FieldValueMismatch(
+                Field::RequestedSettingsDpi,
+            ));
         }
         if self.exposure_ev.is_some_and(|value| !value.is_finite()) {
             return Err(ContractError::FieldValueMismatch(
-                "requested_settings.exposure_ev",
+                Field::RequestedSettingsExposureEv,
             ));
         }
         Ok(())
@@ -221,7 +223,7 @@ impl ActualSettings {
     pub fn validate(&self) -> Result<(), ContractError> {
         let positive = |value: f64| value.is_finite() && value > 0.0;
         if !positive(self.dpi_x) || !positive(self.dpi_y) {
-            return Err(ContractError::FieldValueMismatch("actual_settings.dpi"));
+            return Err(ContractError::FieldValueMismatch(Field::ActualSettingsDpi));
         }
         Ok(())
     }
@@ -266,7 +268,7 @@ impl ChannelPlane {
         if channel_order_matches {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("channel_order"))
+            Err(ContractError::FieldValueMismatch(Field::ChannelOrder))
         }
     }
 }
@@ -304,7 +306,7 @@ impl CaptureRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         if self.channel_planes.is_empty() {
-            return Err(ContractError::EmptyField("channel_planes"));
+            return Err(ContractError::EmptyField(Field::ChannelPlanes));
         }
         let file_ingest = self.acquisition_kind == AcquisitionKind::FileIngest;
         if self.acquisition_kind.measures_hardware()
@@ -317,10 +319,10 @@ impl CaptureRecord {
                 || self.container_bit_depth.is_none()
                 || self.transfer_function.is_none())
         {
-            return Err(ContractError::FieldValueMismatch("acquisition_kind"));
+            return Err(ContractError::FieldValueMismatch(Field::AcquisitionKind));
         }
         if file_ingest && self.actual_settings.is_some() {
-            return Err(ContractError::FieldValueMismatch("actual_settings"));
+            return Err(ContractError::FieldValueMismatch(Field::ActualSettings));
         }
         let transport_coherent = match file_ingest {
             true => {
@@ -341,7 +343,7 @@ impl CaptureRecord {
             }
         };
         if !transport_coherent {
-            return Err(ContractError::FieldValueMismatch("acquisition_kind"));
+            return Err(ContractError::FieldValueMismatch(Field::AcquisitionKind));
         }
         if let Some(actual) = &self.actual_settings {
             actual.validate()?;
@@ -362,30 +364,30 @@ impl CaptureRecord {
             .is_some_and(|actual| actual.ir_verified_non_synthetic && !declares_ir_plane)
         {
             return Err(ContractError::FieldValueMismatch(
-                "actual_settings.ir_verified_non_synthetic",
+                Field::ActualSettingsIrVerifiedNonSynthetic,
             ));
         }
         if let (Some(effective), Some(container)) =
             (self.effective_bit_depth, self.container_bit_depth)
             && effective.bits() > container.bits()
         {
-            return Err(ContractError::FieldValueMismatch("effective_bit_depth"));
+            return Err(ContractError::FieldValueMismatch(Field::EffectiveBitDepth));
         }
         if let (Some(actual), Some(container)) = (&self.actual_settings, self.container_bit_depth)
             && actual.bit_depth_per_channel.bits() > container.bits()
         {
             return Err(ContractError::FieldValueMismatch(
-                "actual_settings.bit_depth_per_channel",
+                Field::ActualSettingsBitDepthPerChannel,
             ));
         }
         if let (Some(effective), Some(actual)) = (self.effective_bit_depth, &self.actual_settings)
             && effective.bits() > actual.bit_depth_per_channel.bits()
         {
-            return Err(ContractError::FieldValueMismatch("effective_bit_depth"));
+            return Err(ContractError::FieldValueMismatch(Field::EffectiveBitDepth));
         }
         for (field, levels) in [
-            ("black_level_ref", &self.black_level_ref),
-            ("white_level_ref", &self.white_level_ref),
+            (Field::BlackLevelRef, &self.black_level_ref),
+            (Field::WhiteLevelRef, &self.white_level_ref),
         ] {
             if let Some(values) = levels {
                 if values.is_empty() {
@@ -497,7 +499,7 @@ mod tests {
         ] {
             assert_eq!(
                 plane(role, channel_order, 1).validate(),
-                Err(ContractError::FieldValueMismatch("channel_order")),
+                Err(ContractError::FieldValueMismatch(Field::ChannelOrder)),
                 "{role:?}/{channel_order:?}"
             );
         }
@@ -519,7 +521,7 @@ mod tests {
         assert_eq!(
             record.validate(),
             Err(ContractError::FieldValueMismatch(
-                "actual_settings.ir_verified_non_synthetic"
+                Field::ActualSettingsIrVerifiedNonSynthetic
             ))
         );
         record
@@ -534,13 +536,13 @@ mod tests {
         record.container_bit_depth = Some(ContainerBitDepth::Bit8);
         assert_eq!(
             record.validate(),
-            Err(ContractError::FieldValueMismatch("effective_bit_depth"))
+            Err(ContractError::FieldValueMismatch(Field::EffectiveBitDepth))
         );
         record.effective_bit_depth = Some(BitDepth::Bit8);
         assert_eq!(
             record.validate(),
             Err(ContractError::FieldValueMismatch(
-                "actual_settings.bit_depth_per_channel"
+                Field::ActualSettingsBitDepthPerChannel
             ))
         );
         if let Some(actual) = record.actual_settings.as_mut() {
@@ -550,7 +552,7 @@ mod tests {
         record.effective_bit_depth = Some(BitDepth::Bit16);
         assert_eq!(
             record.validate(),
-            Err(ContractError::FieldValueMismatch("effective_bit_depth"))
+            Err(ContractError::FieldValueMismatch(Field::EffectiveBitDepth))
         );
     }
 
@@ -572,7 +574,7 @@ mod tests {
             mutate(&mut record);
             assert_eq!(
                 record.validate(),
-                Err(ContractError::FieldValueMismatch("acquisition_kind"))
+                Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
             );
         }
     }
@@ -589,7 +591,7 @@ mod tests {
         });
         assert_eq!(
             measured.validate(),
-            Err(ContractError::FieldValueMismatch("actual_settings"))
+            Err(ContractError::FieldValueMismatch(Field::ActualSettings))
         );
 
         let mut requested = ingest();
@@ -602,7 +604,7 @@ mod tests {
         });
         assert_eq!(
             requested.validate(),
-            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
         );
 
         let mut camera = ingest();
@@ -614,7 +616,7 @@ mod tests {
         });
         assert_eq!(
             camera.validate(),
-            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
         );
 
         assert_eq!(ingest().validate(), Ok(()));

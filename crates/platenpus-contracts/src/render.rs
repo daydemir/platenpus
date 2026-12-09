@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
+    Contract, ContractError, Field, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
     RelativeAssetPath, Revision, Sha256Digest, validate_base_transmittance, validate_epsilon,
 };
 
@@ -35,7 +35,7 @@ pub enum StockMedium {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DensityFormula {
-    #[serde(rename = "-log10(T / T_b)")]
+    #[serde(rename = "-log10(max(T, eps) / T_b)")]
     RelativeToBase,
 }
 
@@ -101,7 +101,7 @@ impl Operation {
         if params_valid {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("params"))
+            Err(ContractError::FieldValueMismatch(Field::Params))
         }
     }
 }
@@ -144,7 +144,7 @@ impl IrRegistration {
                 .ghost_correlation
                 .is_some_and(|value| !value.is_finite() || !(-1.0..=1.0).contains(&value))
         {
-            return Err(ContractError::FieldValueMismatch("ir_registration"));
+            return Err(ContractError::FieldValueMismatch(Field::IrRegistration));
         }
         let coherent = match self.applied {
             true => self.bailout_reason.is_none() && self.ghost_correlation.is_some(),
@@ -153,7 +153,7 @@ impl IrRegistration {
         if coherent {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("bailout_reason"))
+            Err(ContractError::FieldValueMismatch(Field::BailoutReason))
         }
     }
 }
@@ -171,11 +171,11 @@ pub struct RepairSafety {
 impl RepairSafety {
     pub fn validate(&self) -> Result<(), ContractError> {
         if !(0.0..=1.0).contains(&self.changed_fraction) {
-            return Err(ContractError::FieldValueMismatch("changed_fraction"));
+            return Err(ContractError::FieldValueMismatch(Field::ChangedFraction));
         }
         if self.changed_fraction > 0.0 && self.actual_changed_mask_sha256.is_none() {
             return Err(ContractError::FieldValueMismatch(
-                "actual_changed_mask_sha256",
+                Field::ActualChangedMaskSha256,
             ));
         }
         if self
@@ -184,7 +184,7 @@ impl RepairSafety {
             .any(|region| !region_is_positive(*region))
         {
             return Err(ContractError::FieldValueMismatch(
-                "user_protected_regions_px",
+                Field::UserProtectedRegionsPx,
             ));
         }
         Ok(())
@@ -211,7 +211,7 @@ impl OutputArtifacts {
         if distinct {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
+            Err(ContractError::FieldValueMismatch(Field::PreviewSrgbSha256))
         }
     }
 }
@@ -244,12 +244,14 @@ impl RenderRepairRecord {
         if self.output_artifacts.master_ir_tiff_sha256.is_some()
             && self.immutable_original_ref.ir_sha256.is_none()
         {
-            return Err(ContractError::FieldValueMismatch("master_ir_tiff_sha256"));
+            return Err(ContractError::FieldValueMismatch(Field::MasterIrTiffSha256));
         }
         if let Some(registration) = &self.ir_registration {
             registration.validate()?;
             if registration.applied && self.immutable_original_ref.ir_sha256.is_none() {
-                return Err(ContractError::FieldValueMismatch("ir_registration.applied"));
+                return Err(ContractError::FieldValueMismatch(
+                    Field::IrRegistrationApplied,
+                ));
             }
         }
         for operation in &self.operations {
@@ -271,7 +273,7 @@ fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
     if crosstalk_valid {
         Ok(())
     } else {
-        Err(ContractError::FieldValueMismatch("crosstalk_3x3"))
+        Err(ContractError::FieldValueMismatch(Field::Crosstalk3x3))
     }
 }
 
@@ -370,7 +372,21 @@ mod tests {
         bad_crosstalk.film_physics = Some(film);
         assert_eq!(
             bad_crosstalk.validate(),
-            Err(ContractError::FieldValueMismatch("crosstalk_3x3"))
+            Err(ContractError::FieldValueMismatch(Field::Crosstalk3x3))
+        );
+    }
+
+    #[test]
+    fn the_density_formula_tag_names_the_exact_computed_formula() {
+        assert_eq!(
+            serde_json::to_value(DensityFormula::RelativeToBase).ok(),
+            Some(serde_json::Value::String(
+                "-log10(max(T, eps) / T_b)".to_owned()
+            ))
+        );
+        assert_eq!(
+            serde_json::from_str::<DensityFormula>("\"-log10(max(T, eps) / T_b)\"").ok(),
+            Some(DensityFormula::RelativeToBase)
         );
     }
 
@@ -384,7 +400,7 @@ mod tests {
         }];
         assert_eq!(
             bad.validate(),
-            Err(ContractError::FieldValueMismatch("params"))
+            Err(ContractError::FieldValueMismatch(Field::Params))
         );
         let mut blank = serde_json::to_value(record()).expect("json");
         blank["operations"] = serde_json::json!([{

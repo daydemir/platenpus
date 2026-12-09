@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, CoordinateSpace, EdtfDate, LogicalItemId, NonBlankText, PersonId,
-    ProducerVersion, RecordId, Revision,
+    Contract, ContractError, CoordinateSpace, EdtfDate, Field, LogicalItemId, NonBlankText,
+    PersonId, ProducerVersion, RecordId, Revision,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -158,26 +158,26 @@ impl AssertionRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         if !(0.0..=1.0).contains(&self.provenance.confidence) {
-            return Err(ContractError::FieldValueMismatch("confidence"));
+            return Err(ContractError::FieldValueMismatch(Field::Confidence));
         }
         self.field_name.accepts(&self.value)?;
         if !valid_box_px(&self.value) {
-            return Err(ContractError::FieldValueMismatch("box_px"));
+            return Err(ContractError::FieldValueMismatch(Field::BoxPx));
         }
         if self
             .evidence
             .as_ref()
             .is_some_and(|evidence| !valid_rect(evidence.region_px))
         {
-            return Err(ContractError::FieldValueMismatch("region_px"));
+            return Err(ContractError::FieldValueMismatch(Field::RegionPx));
         }
         if self.subject.kind() != self.field_name.subject_kind() {
-            return Err(ContractError::FieldValueMismatch("subject"));
+            return Err(ContractError::FieldValueMismatch(Field::Subject));
         }
         match (self.state, self.superseded_revision) {
             (AssertionState::Confirmed | AssertionState::Suggested, None) => Ok(()),
             (_, Some(previous)) if previous.get() < self.revision.get() => Ok(()),
-            _ => Err(ContractError::FieldValueMismatch("superseded_revision")),
+            _ => Err(ContractError::FieldValueMismatch(Field::SupersededRevision)),
         }
     }
 }
@@ -224,7 +224,7 @@ impl FieldName {
         if ok {
             Ok(())
         } else {
-            Err(ContractError::FieldValueMismatch("value"))
+            Err(ContractError::FieldValueMismatch(Field::Value))
         }
     }
 }
@@ -321,14 +321,14 @@ mod tests {
                 }
                 assert_eq!(
                     record(field, other).validate(),
-                    Err(ContractError::FieldValueMismatch("value")),
+                    Err(ContractError::FieldValueMismatch(Field::Value)),
                     "{field:?} must reject a different value variant"
                 );
             }
         }
         assert_eq!(
             record(FieldName::DepictedPlace, caption()).validate(),
-            Err(ContractError::FieldValueMismatch("value"))
+            Err(ContractError::FieldValueMismatch(Field::Value))
         );
     }
 

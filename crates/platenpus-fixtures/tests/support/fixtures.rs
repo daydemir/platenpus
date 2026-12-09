@@ -2,8 +2,8 @@ use platenpus_contracts::{
     BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };
 use platenpus_core::{
-    ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, append, ingest_file,
-    init,
+    ArchiveManifest, AssetDir, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, append,
+    ingest_file, init, stage_sidecar,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub struct WorkedBox {
     pub root: PathBuf,
     pub front_sha: Sha256Digest,
     pub back_sha: Sha256Digest,
+    pub preview_path: String,
+    pub payload_path: String,
 }
 
 pub const ICC_BYTES: &[u8] = b"icc-profile";
@@ -34,9 +36,15 @@ pub fn icc_path() -> String {
     format!("profiles/{}.icc", digest_of(ICC_BYTES).hex())
 }
 pub const PREVIEW_BYTES: &[u8] = b"preview-bytes";
-pub const PREVIEW_PATH: &str = "preview/ren_p1_rev1.jpg";
 pub const PAYLOAD_BYTES: &[u8] = b"retained-export-payload";
-pub const PAYLOAD_PATH: &str = "export_spool/exp_gp_p2_attempt1.jpg";
+
+pub fn preview_path() -> String {
+    format!("preview/{}.jpg", digest_of(PREVIEW_BYTES).hex())
+}
+
+pub fn payload_path() -> String {
+    format!("export_spool/{}.jpg", digest_of(PAYLOAD_BYTES).hex())
+}
 
 impl WorkedBox {
     pub fn seeded(name: &str) -> Self {
@@ -46,7 +54,10 @@ impl WorkedBox {
         let back = tiff_rgb(0x22, 0x40);
         let front_sha = digest_of(&front);
         let back_sha = digest_of(&back);
-        write_file(&root, PREVIEW_PATH, PREVIEW_BYTES);
+        let staged_preview =
+            stage_sidecar(&root, AssetDir::Preview, PREVIEW_BYTES).expect("preview sidecar");
+        let staged_payload = stage_sidecar(&root, AssetDir::ExportSpool, PAYLOAD_BYTES)
+            .expect("retained payload sidecar");
         let profile = root.join("incoming-profile.icc");
         std::fs::write(&profile, ICC_BYTES).expect("profile");
         for request in [
@@ -63,7 +74,6 @@ impl WorkedBox {
             .expect("ingest capture");
         }
         let _ = std::fs::remove_file(&profile);
-        write_file(&root, PAYLOAD_PATH, PAYLOAD_BYTES);
         for record in records(&front_sha, &back_sha, &digest_of(PAYLOAD_BYTES)) {
             append(&root, record).expect("append");
         }
@@ -71,6 +81,8 @@ impl WorkedBox {
             root,
             front_sha,
             back_sha,
+            preview_path: staged_preview.as_str().to_owned(),
+            payload_path: staged_payload.as_str().to_owned(),
         }
     }
 
@@ -217,12 +229,6 @@ pub fn asset_path(digest: &Sha256Digest) -> String {
     format!("raw/{}", digest.hex())
 }
 
-fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
-    let path = root.join("archive").join(relative);
-    std::fs::create_dir_all(path.parent().expect("dir")).expect("asset dir");
-    std::fs::write(path, bytes).expect("asset file");
-}
-
 fn tiff_rgb(seed: u8, band: u8) -> Vec<u8> {
     let mut bytes = b"II\x2a\x00\x08\x00\x00\x00front_rgb_plane".to_vec();
     bytes.extend([seed, band]);
@@ -239,6 +245,8 @@ pub fn records(
         back_sha: back.as_str().to_owned(),
         payload_sha: payload.as_str().to_owned(),
         preview_sha: digest_of(PREVIEW_BYTES).as_str().to_owned(),
+        preview_path: preview_path(),
+        payload_path: payload_path(),
     };
     TEMPLATE
         .trim()
@@ -253,6 +261,8 @@ struct Template {
     back_sha: String,
     payload_sha: String,
     preview_sha: String,
+    preview_path: String,
+    payload_path: String,
 }
 
 impl Template {
@@ -260,7 +270,9 @@ impl Template {
         line.replace("{front_sha}", &self.front_sha)
             .replace("{back_sha}", &self.back_sha)
             .replace("{payload_sha}", &self.payload_sha)
+            .replace("{payload_path}", &self.payload_path)
             .replace("{preview_sha}", &self.preview_sha)
+            .replace("{preview_path}", &self.preview_path)
     }
 }
 

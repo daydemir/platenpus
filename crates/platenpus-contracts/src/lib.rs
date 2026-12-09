@@ -46,7 +46,7 @@ pub use render::{
     StockMedium, UserOverrideKind, WorkingSpace,
 };
 pub use scalar::{
-    AttemptId, BaselineId, BatchId, Contract, ContractError, CorpusId, GitSha, LogicalItemId,
-    MetricName, NonBlankText, PersonId, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    UtcTimestamp,
+    AttemptId, BaselineId, BatchId, Contract, ContractError, CorpusId, Field, GitSha,
+    LogicalItemId, MetricName, NonBlankText, PersonId, ProducerVersion, RecordId,
+    RelativeAssetPath, Revision, UtcTimestamp,
 };

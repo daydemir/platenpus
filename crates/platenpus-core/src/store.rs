@@ -288,11 +288,22 @@ fn preflight_repair(
     let references = crate::verify::referenced_paths(surviving.iter().copied());
     let scan = crate::verify::stray_assets(root, &references)?;
     match scan.unexpected.first() {
-        None => Ok(scan),
-        Some(path) => Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory {
-            path: path.clone(),
-        })),
+        None => {}
+        Some(path) => {
+            return Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory {
+                path: path.clone(),
+            }));
+        }
     }
+    match scan.unexpected_entries.first() {
+        None => {}
+        Some(path) => {
+            return Err(CoreError::Archive(ArchiveIssue::UnexpectedEntry {
+                path: path.clone(),
+            }));
+        }
+    }
+    Ok(scan)
 }
 
 fn verify_anchor(chain: &Chain, anchor: Option<&Sha256Digest>) -> Result<(), CoreError> {
@@ -320,16 +331,8 @@ enum LedgerAction {
 }
 
 fn repairable_action(chain: &Chain) -> Result<LedgerAction, CoreError> {
-    let action = match chain.damage().as_slice() {
-        [] => LedgerAction::None,
-        [ArchiveIssue::UnterminatedLedgerTail { .. }] => LedgerAction::Terminate,
-        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => LedgerAction::Truncate {
-            byte_offset: *byte_offset,
-        },
-        [issue, ..] => return Err(CoreError::Archive(issue.clone())),
-    };
-    let chain_valid = !matches!(action, LedgerAction::Truncate { .. });
-    match chain.manifest_issue(chain_valid) {
+    let action = repair_action(chain)?;
+    match chain.manifest_issue(chain.is_linked_for_manifest()) {
         Some(
             ArchiveIssue::ManifestBehindLedger { .. }
             | ArchiveIssue::ManifestMissing
@@ -337,6 +340,17 @@ fn repairable_action(chain: &Chain) -> Result<LedgerAction, CoreError> {
         )
         | None => Ok(action),
         Some(issue) => Err(CoreError::Archive(issue)),
+    }
+}
+
+fn repair_action(chain: &Chain) -> Result<LedgerAction, CoreError> {
+    match chain.damage().as_slice() {
+        [] => Ok(LedgerAction::None),
+        [ArchiveIssue::UnterminatedLedgerTail { .. }] => Ok(LedgerAction::Terminate),
+        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => Ok(LedgerAction::Truncate {
+            byte_offset: *byte_offset,
+        }),
+        [issue, ..] => Err(CoreError::Archive(issue.clone())),
     }
 }
 
@@ -395,19 +409,17 @@ fn quarantine_orphans(
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {
     fsx::require(root)?;
-    let digest = fsx::hash_file(&request.source_path)?;
-    let rgb = MeasuredAsset {
-        path: fsx::raw_asset_path(&digest)?,
-        sha256: digest,
-        source: request.source_path.clone(),
-        original_filename: NonBlankText::new(fsx::file_name_str(&request.source_path)?)?,
-    };
+    let rgb = measure(&request.source_path, fsx::AssetDir::Raw)?;
     let profile = request
         .icc_profile
         .as_deref()
-        .map(measure_profile)
+        .map(|path| measure(path, fsx::AssetDir::Profiles))
         .transpose()?;
-    let ir = request.ir_plane.as_deref().map(measure_ir).transpose()?;
+    let ir = request
+        .ir_plane
+        .as_deref()
+        .map(|path| measure(path, fsx::AssetDir::Raw))
+        .transpose()?;
     let record = capture_record(&request, &rgb, profile.as_ref(), ir.as_ref())?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
@@ -462,14 +474,6 @@ fn measure(source: &Path, directory: fsx::AssetDir) -> Result<MeasuredAsset, Cor
         source: source.to_path_buf(),
         original_filename: NonBlankText::new(fsx::file_name_str(source)?)?,
     })
-}
-
-fn measure_profile(source: &Path) -> Result<MeasuredAsset, CoreError> {
-    measure(source, fsx::AssetDir::Profiles)
-}
-
-fn measure_ir(source: &Path) -> Result<MeasuredAsset, CoreError> {
-    measure(source, fsx::AssetDir::Raw)
 }
 
 fn capture_record(
