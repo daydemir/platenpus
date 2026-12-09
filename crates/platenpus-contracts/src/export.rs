@@ -79,6 +79,7 @@ pub enum FieldOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Destination {
     pub kind: DestinationKind,
     pub target_id: String,
@@ -86,6 +87,7 @@ pub struct Destination {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemRevisionRefs {
     pub geometry_rev: Revision,
     pub render_rev: Revision,
@@ -93,6 +95,7 @@ pub struct ItemRevisionRefs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldProjectionPolicy {
     pub edtf_display_anchor_used: Option<EdtfDate>,
     pub person_tags_to_keywords: bool,
@@ -101,6 +104,7 @@ pub struct FieldProjectionPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportIntentAndReceipt {
     pub schema_version: Contract,
     pub id: RecordId,

@@ -1,4 +1,4 @@
-use platenpus_contracts::{AssertionState, BackStatus, LogicalItemId};
+use platenpus_contracts::{AssertionState, BackStatus, LogicalItemId, ReceiptStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -6,13 +6,17 @@ use crate::{ArchiveSummary, LedgerEntry, LedgerRecord, fsx};
 
 pub fn summarize(root: &Path, entries: &[LedgerEntry]) -> ArchiveSummary {
     let mut captures = 0usize;
+    let mut evaluation_runs = 0usize;
     let mut logical_items: BTreeSet<LogicalItemId> = BTreeSet::new();
     let mut assertions: BTreeMap<AssertionState, usize> = BTreeMap::new();
-    let mut receipts: BTreeMap<platenpus_contracts::ReceiptStatus, usize> = BTreeMap::new();
+    let mut receipts: BTreeMap<ReceiptStatus, usize> = BTreeMap::new();
     let mut revisions: BTreeMap<LogicalItemId, Vec<u32>> = BTreeMap::new();
     let mut preserved_blank_backs: BTreeSet<LogicalItemId> = BTreeSet::new();
     for entry in entries {
-        match &entry.record {
+        let Ok(record) = entry.parse() else {
+            continue;
+        };
+        match &record {
             LedgerRecord::Capture(_) => captures += 1,
             LedgerRecord::Geometry(geometry) => {
                 let item = geometry.logical_item_id.clone();
@@ -38,7 +42,7 @@ pub fn summarize(root: &Path, entries: &[LedgerEntry]) -> ArchiveSummary {
                 *receipts.entry(receipt.status).or_insert(0) += 1;
                 logical_items.insert(receipt.logical_item_id.clone());
             }
-            LedgerRecord::Evaluation(_) => {}
+            LedgerRecord::Evaluation(_) => evaluation_runs += 1,
         }
     }
     for values in revisions.values_mut() {
@@ -53,5 +57,6 @@ pub fn summarize(root: &Path, entries: &[LedgerEntry]) -> ArchiveSummary {
         export_receipts_by_status: receipts,
         geometry_revisions_by_item: revisions,
         preserved_blank_backs: preserved_blank_backs.len(),
+        evaluation_runs,
     }
 }

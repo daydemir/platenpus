@@ -1,16 +1,19 @@
-mod support;
-
 use platenpus_core::{ingest_file, verify};
+use platenpus_fixtures::{WorkedBox, ingest};
 use serde_json::Value;
-use support::{WorkedBox, ingest};
 
 fn record(boxed: &WorkedBox, id: &str) -> Value {
-    platenpus_core::entries(&boxed.root)
+    let entry = platenpus_core::entries(&boxed.root)
         .expect("entries")
-        .iter()
-        .find(|entry| entry.record.token().as_str() == id)
-        .map(|entry| entry.record.to_value().expect("value"))
-        .expect("record present")
+        .into_iter()
+        .find(|entry| {
+            entry
+                .parse()
+                .map(|record| record.id().as_str() == id)
+                .unwrap_or(false)
+        })
+        .expect("record present");
+    serde_json::from_str(entry.record.get()).expect("record json")
 }
 
 #[test]
@@ -104,7 +107,7 @@ fn worked_box_verifies_end_to_end() {
     let boxed = WorkedBox::seeded("verify");
     let report = verify(&boxed.root).expect("verify");
     assert!(report.ok, "{report:?}");
-    assert_eq!(report.records_checked, 15);
+    assert_eq!(report.records_checked, 16);
     assert_eq!(report.assets_checked, 2);
     assert_eq!(report.logical_items_checked, 3);
     assert!(report.issues.is_empty() && report.archive_issues.is_empty());

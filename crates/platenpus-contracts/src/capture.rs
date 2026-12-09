@@ -1,10 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
-use time::OffsetDateTime;
 
 use crate::{
     BatchId, Contract, ContractError, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest,
+    Sha256Digest, UtcTimestamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -16,15 +15,6 @@ pub enum PhysicalSide {
     DuplexBack,
     FilmStrip,
     Unknown,
-}
-
-impl std::str::FromStr for PhysicalSide {
-    type Err = ContractError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        serde_json::from_value(serde_json::Value::String(value.to_owned()))
-            .map_err(|_| ContractError::FieldValueMismatch("physical_side"))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -164,6 +154,7 @@ pub enum PlaneRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Device {
     pub manufacturer: String,
     pub model: String,
@@ -172,12 +163,14 @@ pub struct Device {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Backend {
     pub name: String,
     pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestedSettings {
     pub dpi: f64,
     pub bit_depth_per_channel: BitDepth,
@@ -187,6 +180,7 @@ pub struct RequestedSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActualSettings {
     pub dpi_x: f64,
     pub dpi_y: f64,
@@ -207,27 +201,15 @@ impl ActualSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DimensionsPx {
     pub width: NonZeroU32,
     pub height: NonZeroU32,
     pub exif_orientation: ExifOrientation,
 }
 
-impl DimensionsPx {
-    pub fn new(
-        width: u32,
-        height: u32,
-        exif_orientation: ExifOrientation,
-    ) -> Result<Self, ContractError> {
-        Ok(Self {
-            width: NonZeroU32::new(width).ok_or(ContractError::EmptyField("dimensions_px"))?,
-            height: NonZeroU32::new(height).ok_or(ContractError::EmptyField("dimensions_px"))?,
-            exif_orientation,
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelPlane {
     pub role: PlaneRole,
     pub channel_order: ChannelOrder,
@@ -238,6 +220,7 @@ pub struct ChannelPlane {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRecord {
     pub schema_version: Contract,
     pub id: RecordId,
@@ -260,8 +243,7 @@ pub struct CaptureRecord {
     pub white_level_ref: Option<Vec<f64>>,
     pub channel_planes: Vec<ChannelPlane>,
     pub completion_state: CompletionState,
-    #[serde(with = "time::serde::rfc3339")]
-    pub captured_at_utc: OffsetDateTime,
+    pub captured_at_utc: UtcTimestamp,
 }
 
 impl CaptureRecord {

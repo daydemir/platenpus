@@ -1,3 +1,4 @@
+use platenpus_fixtures::sandbox;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,15 +9,9 @@ struct Workspace {
 
 impl Workspace {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "platenpus-it-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |value| value.as_nanos())
-        ));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        Self { root }
+        Self {
+            root: sandbox(&format!("it-{name}")),
+        }
     }
 
     fn run(&self, args: &[&str]) -> (bool, Value, Value) {
@@ -26,9 +21,25 @@ impl Workspace {
             .args(args)
             .output()
             .expect("run platenpus");
-        let stdout = stdout_value(&output.stdout);
-        let stderr = stdout_value(&output.stderr);
-        (output.status.success(), stdout, stderr)
+        (
+            output.status.success(),
+            stdout_value(&output.stdout),
+            stdout_value(&output.stderr),
+        )
+    }
+
+    fn raw(&self, args: &[&str]) -> (bool, String, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
+            .arg("--root")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .expect("run platenpus");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -72,6 +83,14 @@ impl Workspace {
             "2026-12-09T07:00:00Z",
         ]
     }
+
+    fn scan(&self, directory: &str, bytes: &[u8]) -> String {
+        let dir = self.root.join(directory);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("scan.tif");
+        std::fs::write(&path, bytes).expect("source");
+        path.to_string_lossy().into_owned()
+    }
 }
 
 impl Drop for Workspace {
@@ -99,17 +118,75 @@ fn assert_clean_workspace(root: &Path) {
     }
 }
 
+fn tool(args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
+        .args(args)
+        .output()
+        .expect("run platenpus");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[test]
 fn init_status_and_verify_round_trip() {
     let workspace = Workspace::new("roundtrip");
     let summary = workspace.ok(&["init"]);
     assert_eq!(count(&summary, "capture_count"), 0);
+    assert_eq!(count(&summary, "evaluation_runs"), 0);
     let report = workspace.ok(&["verify"]);
     assert_eq!(report["ok"], Value::Bool(true));
     assert_eq!(report["issues"], Value::Array(vec![]));
     assert_clean_workspace(&workspace.root);
     assert!(workspace.archive().join("manifest.json").is_file());
     workspace.fails(&["init"]);
+}
+
+#[test]
+fn help_and_version_exit_zero_with_human_text() {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["--version"],
+        vec!["-V"],
+        vec!["ingest", "--help"],
+        vec!["init", "--help"],
+        vec!["repair-manifest", "--help"],
+    ] {
+        let (success, stdout, stderr) = tool(&args);
+        assert!(success, "help must exit 0: {args:?} -> {stderr}");
+        assert!(!stdout.trim().is_empty(), "help must print: {args:?}");
+        assert!(
+            !stdout.trim_start().starts_with('{'),
+            "help must be human text, not JSON: {args:?} -> {stdout}"
+        );
+        assert!(
+            stderr.trim().is_empty(),
+            "help must not use stderr: {args:?}"
+        );
+    }
+    let (success, stdout, _) = tool(&["ingest", "--help"]);
+    assert!(success);
+    for side in [
+        "front",
+        "back",
+        "duplex-front",
+        "duplex-back",
+        "film-strip",
+        "unknown",
+    ] {
+        assert!(stdout.contains(side), "--side must list {side}: {stdout}");
+    }
+}
+
+#[test]
+fn unknown_subcommand_fails_with_structured_json() {
+    let (success, _, stderr) = tool(&["definitely-not-a-command"]);
+    assert!(!success);
+    let value = stdout_value(stderr.as_bytes());
+    assert!(value.get("error").and_then(Value::as_str).is_some());
 }
 
 #[test]
@@ -142,19 +219,11 @@ fn density_matches_film_physics() {
     ]);
 }
 
-fn scan(workspace: &Workspace, directory: &str, bytes: &[u8]) -> String {
-    let dir = workspace.root.join(directory);
-    std::fs::create_dir_all(&dir).expect("dir");
-    let path = dir.join("scan.tif");
-    std::fs::write(&path, bytes).expect("source");
-    path.to_string_lossy().into_owned()
-}
-
 #[test]
 fn ingest_is_content_addressed_and_rejects_duplicates() {
     let workspace = Workspace::new("ingest");
     workspace.ok(&["init"]);
-    let first_source = scan(&workspace, "dir_a", b"deterministic-source-bytes-a");
+    let first_source = workspace.scan("dir_a", b"deterministic-source-bytes-a");
     let receipt = workspace.ok(&workspace.ingest_args(&first_source, "cap_ingest_01"));
     assert!(
         receipt["sha256"]
@@ -169,7 +238,7 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
     assert!(receipt["record"]["actual_settings"].is_null());
 
     let twin = workspace
-        .ok(&workspace.ingest_args(&scan(&workspace, "dir_b", b"other-bytes"), "cap_ingest_02"));
+        .ok(&workspace.ingest_args(&workspace.scan("dir_b", b"other-bytes"), "cap_ingest_02"));
     assert_ne!(twin["path"], receipt["path"]);
     assert_eq!(twin["original_filename"], receipt["original_filename"]);
     assert_eq!(workspace.raw_file_count(), 2);
@@ -180,31 +249,89 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
 }
 
 #[test]
-fn bad_timestamp_and_missing_provenance_write_nothing() {
-    let workspace = Workspace::new("reject");
+fn identical_bytes_under_a_new_capture_id_are_accepted() {
+    let workspace = Workspace::new("dedup");
     workspace.ok(&["init"]);
-    let source = scan(&workspace, "incoming", b"payload");
+    let payload = b"byte-identical-payload";
+    let first =
+        workspace.ok(&workspace.ingest_args(&workspace.scan("dir_a", payload), "cap_same_01"));
+    let second =
+        workspace.ok(&workspace.ingest_args(&workspace.scan("dir_b", payload), "cap_same_02"));
+    assert_eq!(first["path"], second["path"]);
+    assert_eq!(workspace.raw_file_count(), 1);
+    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn non_utc_timestamp_is_rejected_with_no_files_written() {
+    let workspace = Workspace::new("utc");
+    workspace.ok(&["init"]);
+    let source = workspace.scan("incoming", b"payload");
     workspace.fails(&[
         "ingest",
         "--source",
         &source,
         "--capture-id",
-        "cap_ingest_01",
+        "cap_utc_01",
         "--batch-id",
         "batch_it",
         "--side",
         "front",
         "--captured-at",
-        "yesterday",
+        "2025-01-01T12:00:00+02:00",
+    ]);
+    assert_eq!(workspace.raw_file_count(), 0);
+    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 0);
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+
+    let zero = workspace.ok(&[
+        "ingest",
+        "--source",
+        &workspace.scan("zero", b"payload-zero"),
+        "--capture-id",
+        "cap_utc_02",
+        "--batch-id",
+        "batch_it",
+        "--side",
+        "unknown",
+        "--captured-at",
+        "2025-01-01T12:00:00+00:00",
+    ]);
+    assert_eq!(zero["record"]["captured_at_utc"], "2025-01-01T12:00:00Z");
+}
+
+#[test]
+fn bad_side_and_missing_provenance_write_nothing() {
+    let workspace = Workspace::new("reject");
+    workspace.ok(&["init"]);
+    let source = workspace.scan("incoming", b"payload");
+    workspace.fails(&[
+        "ingest",
+        "--source",
+        &source,
+        "--capture-id",
+        "cap_bad_01",
+        "--batch-id",
+        "batch_it",
+        "--side",
+        "emulsion-side",
+        "--captured-at",
+        "2026-12-09T07:00:00Z",
     ]);
     workspace.fails(&[
         "ingest",
         "--source",
         &source,
         "--capture-id",
-        "cap_ingest_01",
+        "cap_bad_02",
+        "--batch-id",
+        "batch_it",
+        "--captured-at",
+        "not-a-timestamp",
     ]);
-    assert!(workspace.raw_file_count() == 0);
+    workspace.fails(&["ingest", "--source", &source, "--capture-id", "cap_bad_03"]);
+    assert_eq!(workspace.raw_file_count(), 0);
     assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
 }
 
@@ -212,7 +339,7 @@ fn bad_timestamp_and_missing_provenance_write_nothing() {
 fn tampered_asset_and_ledger_both_fail_verification() {
     let workspace = Workspace::new("tamper");
     workspace.ok(&["init"]);
-    let source = scan(&workspace, "incoming", b"asset-bytes");
+    let source = workspace.scan("incoming", b"asset-bytes");
     let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
     let asset = workspace
         .archive()
@@ -230,4 +357,108 @@ fn tampered_asset_and_ledger_both_fail_verification() {
     let (success, report, _) = workspace.run(&["verify"]);
     assert!(!success);
     assert_eq!(report["issues"][0]["kind"]["kind"], "chain_mismatch");
+}
+
+#[test]
+fn orphan_asset_is_reported_through_the_cli() {
+    let workspace = Workspace::new("orphan");
+    workspace.ok(&["init"]);
+    std::fs::write(workspace.archive().join("raw/stray.tif"), b"stranger").expect("stray");
+    let (success, report, _) = workspace.raw(&["verify"]);
+    assert!(!success);
+    let value = serde_json::from_str::<Value>(&report).expect("json");
+    assert_eq!(value["issues"][0]["kind"]["kind"], "orphan_asset");
+    assert_eq!(value["issues"][0]["kind"]["path"], "raw/stray.tif");
+}
+
+#[test]
+fn repair_manifest_recovers_a_behind_manifest() {
+    let workspace = Workspace::new("repair");
+    workspace.ok(&["init"]);
+    let source = workspace.scan("incoming", b"asset-bytes");
+    let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
+    let manifest_path = workspace.archive().join("manifest.json");
+    let manifest =
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&manifest_path).expect("manifest"))
+            .expect("json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "format_version": 1,
+            "head_entry_sha256": null,
+            "record_count": 0,
+        })
+        .to_string(),
+    )
+    .expect("write");
+    let (success, report, _) = workspace.raw(&["verify"]);
+    assert!(!success);
+    let value = serde_json::from_str::<Value>(&report).expect("json");
+    assert_eq!(value["archive_issues"][0]["kind"], "manifest_behind_ledger");
+    let repaired = workspace.ok(&["repair-manifest"]);
+    assert_eq!(repaired["record_count"], manifest["record_count"]);
+    assert_eq!(repaired["head_entry_sha256"], manifest["head_entry_sha256"]);
+    let value = workspace.ok(&["verify"]);
+    assert_eq!(value["ok"], Value::Bool(true));
+    assert!(receipt["path"].as_str().is_some());
+}
+
+#[test]
+fn concurrent_ingest_processes_keep_the_archive_sound() {
+    let workspace = Workspace::new("race");
+    workspace.ok(&["init"]);
+    let handles: Vec<_> = (0..4)
+        .map(|index| {
+            let source = workspace.scan(
+                &format!("dir_{index}"),
+                format!("payload-{index}").as_bytes(),
+            );
+            let root = workspace.root.clone();
+            std::thread::spawn(move || {
+                let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
+                    .arg("--root")
+                    .arg(&root)
+                    .args([
+                        "ingest",
+                        "--source",
+                        &source,
+                        "--capture-id",
+                        &format!("cap_race_{index}"),
+                        "--batch-id",
+                        "batch_it",
+                        "--side",
+                        "back",
+                        "--captured-at",
+                        "2026-12-09T07:00:00Z",
+                    ])
+                    .output()
+                    .expect("spawn");
+                assert!(
+                    output.status.success(),
+                    "ingest {index} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("join");
+    }
+    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 4);
+    assert_eq!(workspace.raw_file_count(), 4);
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn stale_manifest_temp_does_not_brick_the_cli() {
+    let workspace = Workspace::new("stale");
+    workspace.ok(&["init"]);
+    std::fs::write(
+        workspace.archive().join(".manifest.json.4242.0.tmp"),
+        b"{partial",
+    )
+    .expect("stale");
+    let source = workspace.scan("incoming", b"after-crash");
+    workspace.ok(&workspace.ingest_args(&source, "cap_after"));
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
 }

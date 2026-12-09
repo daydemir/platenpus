@@ -74,6 +74,7 @@ pub enum EvalGateResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvalStratumScore {
     pub point_estimate: f64,
     pub sample_count: u32,
@@ -89,6 +90,7 @@ impl EvalStratumScore {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostEnvironment {
     pub os: String,
     pub os_version: String,
@@ -106,6 +108,7 @@ impl HostEnvironment {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scores {
     pub point_estimate: f64,
     pub ci95_low: f64,
@@ -114,12 +117,14 @@ pub struct Scores {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CostAndTime {
     pub wall_seconds: f64,
     pub council_tokens_cost_units: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvaluationRunRecord {
     pub schema_version: Contract,
     pub id: RecordId,

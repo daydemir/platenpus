@@ -10,17 +10,6 @@ pub enum Season {
     Winter,
 }
 
-impl Season {
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Spring => 21,
-            Self::Summer => 22,
-            Self::Autumn => 23,
-            Self::Winter => 24,
-        }
-    }
-}
-
 impl TryFrom<u8> for Season {
     type Error = ContractError;
 
@@ -83,7 +72,7 @@ fn month_no(text: &str) -> Result<u8, ContractError> {
 }
 
 fn is_leap(year: u16) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn day_valid(year: u16, month: u8, day: u8) -> bool {

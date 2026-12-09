@@ -20,12 +20,6 @@ pub enum PreservedInArchive {
     True,
 }
 
-impl PreservedInArchive {
-    pub const fn is_preserved(self) -> bool {
-        true
-    }
-}
-
 impl Serialize for PreservedInArchive {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bool(true)
@@ -88,10 +82,6 @@ pub enum FlipModel {
 pub struct PointPx([f64; 2]);
 
 impl PointPx {
-    pub fn new(x: f64, y: f64) -> Result<Self, ContractError> {
-        Self::from_pair([x, y])
-    }
-
     pub fn from_pair([x, y]: [f64; 2]) -> Result<Self, ContractError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(ContractError::FieldValueMismatch("polygon_px"));
@@ -167,6 +157,7 @@ pub enum CoordinateSpace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputDimensions {
     pub width: NonZeroU32,
     pub height: NonZeroU32,
@@ -184,6 +175,7 @@ impl OutputDimensions {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrontRegion {
     pub capture_id: RecordId,
     pub capture_sha256: Sha256Digest,
@@ -208,12 +200,14 @@ impl FrontRegion {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CandidateAlternative {
     pub capture_id: RecordId,
     pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackAssociation {
     pub status: BackStatus,
     pub capture_id: Option<RecordId>,
@@ -245,6 +239,7 @@ impl BackAssociation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemGeometryRecord {
     pub schema_version: Contract,
     pub id: RecordId,

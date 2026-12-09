@@ -64,33 +64,69 @@ pub enum ColorimetricIntent {
     AbsoluteColorimetric,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum RenderOp {
-    IccTransform { intent: ColorimetricIntent },
-    BeerLambertFade { survival_rgb: [f64; 3] },
-    HdPrintCurve { toe: f64, shoulder: f64 },
-    CrosstalkUnmix,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Operation {
+    IccTransform {
+        enabled: bool,
+        intent: ColorimetricIntent,
+        model_or_algo_hash: String,
+    },
+    BeerLambertFade {
+        enabled: bool,
+        survival_rgb: [f64; 3],
+        model_or_algo_hash: String,
+    },
+    HdPrintCurve {
+        enabled: bool,
+        toe: f64,
+        shoulder: f64,
+        model_or_algo_hash: String,
+    },
+    CrosstalkUnmix {
+        enabled: bool,
+        model_or_algo_hash: String,
+    },
 }
 
-impl RenderOp {
+impl Operation {
+    pub fn model_or_algo_hash(&self) -> &str {
+        match self {
+            Self::IccTransform {
+                model_or_algo_hash, ..
+            }
+            | Self::BeerLambertFade {
+                model_or_algo_hash, ..
+            }
+            | Self::HdPrintCurve {
+                model_or_algo_hash, ..
+            }
+            | Self::CrosstalkUnmix {
+                model_or_algo_hash, ..
+            } => model_or_algo_hash,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ContractError> {
-        let ok = match self {
-            Self::IccTransform { .. } | Self::CrosstalkUnmix => true,
-            Self::BeerLambertFade { survival_rgb } => {
+        let params_valid = match self {
+            Self::IccTransform { .. } | Self::CrosstalkUnmix { .. } => true,
+            Self::BeerLambertFade { survival_rgb, .. } => {
                 survival_rgb.iter().all(|value| (0.0..=1.0).contains(value))
             }
-            Self::HdPrintCurve { toe, shoulder } => toe.is_finite() && shoulder.is_finite(),
+            Self::HdPrintCurve { toe, shoulder, .. } => toe.is_finite() && shoulder.is_finite(),
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(ContractError::FieldValueMismatch("params"))
+        if !params_valid {
+            return Err(ContractError::FieldValueMismatch("params"));
         }
+        if self.model_or_algo_hash().trim().is_empty() {
+            return Err(ContractError::EmptyField("model_or_algo_hash"));
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImmutableOriginalRef {
     pub capture_id: RecordId,
     pub item_geometry_revision: Revision,
@@ -99,6 +135,7 @@ pub struct ImmutableOriginalRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilmPhysics {
     pub polarity: Polarity,
     pub stock_medium: StockMedium,
@@ -109,6 +146,7 @@ pub struct FilmPhysics {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IrRegistration {
     pub applied: bool,
     pub bailout_reason: Option<IrBailoutReason>,
@@ -135,24 +173,7 @@ impl IrRegistration {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Operation {
-    pub enabled: bool,
-    #[serde(flatten)]
-    pub op: RenderOp,
-    pub model_or_algo_hash: String,
-}
-
-impl Operation {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        self.op.validate()?;
-        if self.model_or_algo_hash.trim().is_empty() {
-            return Err(ContractError::EmptyField("model_or_algo_hash"));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepairSafety {
     pub candidate_mask_sha256: Option<Sha256Digest>,
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
@@ -177,6 +198,7 @@ impl RepairSafety {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputArtifacts {
     pub master_rgb_tiff_sha256: Sha256Digest,
     pub master_ir_tiff_sha256: Option<Sha256Digest>,
@@ -185,6 +207,7 @@ pub struct OutputArtifacts {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderRepairRecord {
     pub schema_version: Contract,
     pub id: RecordId,

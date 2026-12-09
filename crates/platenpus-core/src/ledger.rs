@@ -2,8 +2,9 @@ use platenpus_contracts::{
     AssertionRecord, CaptureRecord, Contract, ContractError, EvaluationRunRecord,
     ExportIntentAndReceipt, ItemGeometryRecord, RecordId, RenderRepairRecord, Sha256Digest,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 
 use crate::{CoreError, fsx};
 
@@ -22,51 +23,33 @@ struct SchemaProbe {
     schema_version: Contract,
 }
 
-impl Serialize for LedgerRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_value()
-            .map_err(|error| serde::ser::Error::custom(error.to_string()))
-            .and_then(|value| value.serialize(serializer))
-    }
-}
-
-impl<'de> Deserialize<'de> for LedgerRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::from_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
 impl LedgerRecord {
-    pub fn to_value(&self) -> Result<Value, CoreError> {
+    pub fn to_raw(&self) -> Result<Box<RawValue>, CoreError> {
         Ok(match self {
-            Self::Capture(record) => serde_json::to_value(record.as_ref())?,
-            Self::Geometry(record) => serde_json::to_value(record.as_ref())?,
-            Self::Render(record) => serde_json::to_value(record.as_ref())?,
-            Self::Assertion(record) => serde_json::to_value(record.as_ref())?,
-            Self::Export(record) => serde_json::to_value(record.as_ref())?,
-            Self::Evaluation(record) => serde_json::to_value(record.as_ref())?,
+            Self::Capture(record) => serde_json::value::to_raw_value(record.as_ref())?,
+            Self::Geometry(record) => serde_json::value::to_raw_value(record.as_ref())?,
+            Self::Render(record) => serde_json::value::to_raw_value(record.as_ref())?,
+            Self::Assertion(record) => serde_json::value::to_raw_value(record.as_ref())?,
+            Self::Export(record) => serde_json::value::to_raw_value(record.as_ref())?,
+            Self::Evaluation(record) => serde_json::value::to_raw_value(record.as_ref())?,
         })
     }
 
-    pub fn to_json(&self) -> Result<String, CoreError> {
-        Ok(serde_json::to_string(&self.to_value()?)?)
+    pub fn from_json(text: &str) -> Result<Self, CoreError> {
+        let probe: SchemaProbe =
+            serde_json::from_str(text).map_err(|_| CoreError::UnknownContract(text.to_owned()))?;
+        let record = match probe.schema_version {
+            Contract::CaptureV1 => Self::Capture(Box::new(decode(text)?)),
+            Contract::ItemGeometryV1 => Self::Geometry(Box::new(decode(text)?)),
+            Contract::RenderRepairV1 => Self::Render(Box::new(decode(text)?)),
+            Contract::AssertionV1 => Self::Assertion(Box::new(decode(text)?)),
+            Contract::ExportReceiptV1 => Self::Export(Box::new(decode(text)?)),
+            Contract::EvaluationRunV1 => Self::Evaluation(Box::new(decode(text)?)),
+        };
+        Ok(record)
     }
 
-    pub fn from_value(value: Value) -> Result<Self, CoreError> {
-        let schema = serde_json::from_value::<SchemaProbe>(value.clone())
-            .map(|probe| probe.schema_version)
-            .map_err(|_| CoreError::UnknownContract(value.to_string()))?;
-        Ok(match schema {
-            Contract::CaptureV1 => Self::Capture(Box::new(serde_json::from_value(value)?)),
-            Contract::ItemGeometryV1 => Self::Geometry(Box::new(serde_json::from_value(value)?)),
-            Contract::RenderRepairV1 => Self::Render(Box::new(serde_json::from_value(value)?)),
-            Contract::AssertionV1 => Self::Assertion(Box::new(serde_json::from_value(value)?)),
-            Contract::ExportReceiptV1 => Self::Export(Box::new(serde_json::from_value(value)?)),
-            Contract::EvaluationRunV1 => Self::Evaluation(Box::new(serde_json::from_value(value)?)),
-        })
-    }
-
-    pub fn token(&self) -> &RecordId {
+    pub fn id(&self) -> &RecordId {
         match self {
             Self::Capture(record) => &record.id,
             Self::Geometry(record) => &record.id,
@@ -89,28 +72,30 @@ impl LedgerRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn decode<T: DeserializeOwned>(text: &str) -> Result<T, CoreError> {
+    serde_json::from_str(text).map_err(CoreError::Json)
+}
+
+fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -> Vec<u8> {
+    let previous = prev_entry_sha256
+        .as_ref()
+        .map(Sha256Digest::as_str)
+        .unwrap_or("");
+    let body = record.get();
+    let mut buffer = Vec::with_capacity(previous.len() + body.len() + 16);
+    buffer.extend_from_slice(&(previous.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(previous.as_bytes());
+    buffer.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(body.as_bytes());
+    buffer
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LedgerEntry {
     pub prev_entry_sha256: Option<Sha256Digest>,
     pub entry_sha256: Sha256Digest,
-    pub record: LedgerRecord,
-}
-
-#[derive(Serialize)]
-struct EntryBody<'a> {
-    prev_entry_sha256: &'a Option<Sha256Digest>,
-    record: Value,
-}
-
-fn compute_sha256(
-    prev_entry_sha256: &Option<Sha256Digest>,
-    record: &LedgerRecord,
-) -> Result<Sha256Digest, CoreError> {
-    let body = EntryBody {
-        prev_entry_sha256,
-        record: record.to_value()?,
-    };
-    fsx::hash_str(&serde_json::to_string(&body)?)
+    pub record: Box<RawValue>,
 }
 
 impl LedgerEntry {
@@ -118,31 +103,46 @@ impl LedgerEntry {
         prev_entry_sha256: Option<Sha256Digest>,
         record: LedgerRecord,
     ) -> Result<Self, CoreError> {
-        let entry_sha256 = compute_sha256(&prev_entry_sha256, &record)?;
+        let raw = record.to_raw()?;
+        let entry_sha256 = fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &raw))?;
         Ok(Self {
             prev_entry_sha256,
             entry_sha256,
-            record,
+            record: raw,
         })
     }
 
+    pub fn parse(&self) -> Result<LedgerRecord, CoreError> {
+        LedgerRecord::from_json(self.record.get())
+    }
+
     pub fn verify_chain_link(&self, expected_prev: Option<&Sha256Digest>) -> Result<(), CoreError> {
-        let valid = self.prev_entry_sha256.as_ref() == expected_prev
-            && compute_sha256(&self.prev_entry_sha256, &self.record)? == self.entry_sha256;
-        if valid {
+        let local = self
+            .parse()
+            .map_err(|_| CoreError::ChainMismatch(self.entry_sha256.as_str().to_owned()))?;
+        local
+            .validate()
+            .map_err(|_| CoreError::ChainMismatch(local.id().as_str().to_owned()))?;
+        let linked = self.prev_entry_sha256.as_ref() == expected_prev
+            && fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record))?
+                == self.entry_sha256;
+        if linked {
             Ok(())
         } else {
-            Err(CoreError::ChainMismatch(self.record.token().to_string()))
+            Err(CoreError::ChainMismatch(local.id().as_str().to_owned()))
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiveManifest {
     pub format_version: u32,
     pub head_entry_sha256: Option<Sha256Digest>,
     pub record_count: usize,
 }
+
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 impl Default for ArchiveManifest {
     fn default() -> Self {
@@ -153,9 +153,14 @@ impl Default for ArchiveManifest {
 impl ArchiveManifest {
     pub fn of(entries: &[LedgerEntry]) -> Self {
         Self {
-            format_version: 1,
+            format_version: MANIFEST_FORMAT_VERSION,
             head_entry_sha256: entries.last().map(|entry| entry.entry_sha256.clone()),
             record_count: entries.len(),
         }
+    }
+
+    pub fn matches(&self, entries: &[LedgerEntry]) -> bool {
+        self.head_entry_sha256 == entries.last().map(|entry| entry.entry_sha256.clone())
+            && self.record_count == entries.len()
     }
 }

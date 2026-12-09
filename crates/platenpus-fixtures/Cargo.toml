@@ -1,0 +1,20 @@
+[package]
+name = "platenpus-fixtures"
+description = "Shared archival fixtures for Platenpus test suites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "platenpus_fixtures"
+path = "tests/support/fixtures.rs"
+
+[dependencies]
+platenpus-contracts.workspace = true
+platenpus-core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true

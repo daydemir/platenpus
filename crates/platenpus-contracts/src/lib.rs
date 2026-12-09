@@ -40,10 +40,10 @@ pub use geometry::{
 };
 pub use render::{
     ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
-    IrRegistration, Operation, OutputArtifacts, Polarity, RenderOp, RenderRepairRecord,
-    RepairSafety, StockMedium, UserOverrideKind, WorkingSpace,
+    IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,
+    StockMedium, UserOverrideKind, WorkingSpace,
 };
 pub use scalar::{
     BatchId, Contract, ContractError, GitSha, LogicalItemId, PersonId, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision,
+    RelativeAssetPath, Revision, UtcTimestamp, parse_utc_timestamp,
 };

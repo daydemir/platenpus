@@ -85,6 +85,7 @@ fn finite_lon(lon: f64) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub side: EvidenceSide,
     pub capture_id: RecordId,
@@ -94,6 +95,7 @@ pub struct Evidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub asserted_by: AssertedBy,
     pub model_id: Option<String>,
@@ -101,6 +103,7 @@ pub struct Provenance {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssertionRecord {
     pub schema_version: Contract,
     pub id: RecordId,
@@ -135,18 +138,6 @@ impl AssertionRecord {
 }
 
 impl FieldName {
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::ExposureDateEdtf => "exposure_date_edtf",
-            Self::LabProcessingDateEdtf => "lab_processing_date_edtf",
-            Self::DepictedPlace => "depicted_place",
-            Self::BackAddressText => "back_address_text",
-            Self::CaptionText => "caption_text",
-            Self::PersonIdentity => "person_identity",
-            Self::FilmStockNote => "film_stock_note",
-        }
-    }
-
     fn accepts(self, value: &AssertionValue) -> Result<(), ContractError> {
         let ok = match (self, value) {
             (

@@ -1,17 +1,39 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::{Parser, Subcommand, value_parser};
+use clap::{Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_contracts::{
-    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, relative_optical_density,
+    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp,
+    relative_optical_density,
 };
-use platenpus_core::{IngestRequest, ingest_file, init, status, verify};
+use platenpus_core::{IngestRequest, ingest_file, init, repair_manifest, status, verify};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SideArg {
+    Front,
+    Back,
+    DuplexFront,
+    DuplexBack,
+    FilmStrip,
+    Unknown,
+}
+
+impl From<SideArg> for PhysicalSide {
+    fn from(value: SideArg) -> Self {
+        match value {
+            SideArg::Front => Self::Front,
+            SideArg::Back => Self::Back,
+            SideArg::DuplexFront => Self::DuplexFront,
+            SideArg::DuplexBack => Self::DuplexBack,
+            SideArg::FilmStrip => Self::FilmStrip,
+            SideArg::Unknown => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -38,15 +60,17 @@ enum Command {
         capture_id: RecordId,
         #[arg(long, value_parser = value_parser!(BatchId))]
         batch_id: BatchId,
-        #[arg(long, value_parser = value_parser!(PhysicalSide), value_name = "SIDE")]
-        side: PhysicalSide,
+        #[arg(long, value_enum, value_name = "SIDE")]
+        side: SideArg,
         #[arg(long, value_parser = parse_timestamp, value_name = "RFC3339")]
-        captured_at: OffsetDateTime,
+        captured_at: UtcTimestamp,
     },
     #[command(about = "Verify ledger hash chain, manifest and every asset")]
     Verify,
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
+    #[command(about = "Rewrite manifest.json from a verified ledger hash chain")]
+    RepairManifest,
     #[command(about = "Compute relative optical density -log10(max(T, eps) / T_b)")]
     Density {
         #[arg(long)]
@@ -58,9 +82,8 @@ enum Command {
     },
 }
 
-fn parse_timestamp(text: &str) -> Result<OffsetDateTime, ContractError> {
-    OffsetDateTime::parse(text, &Rfc3339)
-        .map_err(|_| ContractError::InvalidTimestamp(text.to_owned()))
+fn parse_timestamp(text: &str) -> Result<UtcTimestamp, ContractError> {
+    UtcTimestamp::parse(text)
 }
 
 #[derive(Serialize)]
@@ -93,6 +116,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init => emit(&init(root)?),
         Command::Status => emit(&status(root)?),
+        Command::RepairManifest => emit(&repair_manifest(root)?),
         Command::Verify => {
             let report = verify(root)?;
             emit(&report)?;
@@ -116,7 +140,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 source_path: source,
                 capture_id,
                 batch_id,
-                side,
+                side: side.into(),
                 captured_at_utc: captured_at,
                 producer_version: ProducerVersion::new(PRODUCER_VERSION)?,
             },
@@ -144,6 +168,10 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(error.to_string()),
         },
+        Err(error) if !error.use_stderr() => {
+            let _ = error.print();
+            ExitCode::SUCCESS
+        }
         Err(error) => fail(error.to_string()),
     }
 }

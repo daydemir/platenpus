@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "error", rename_all = "snake_case")]
@@ -94,6 +96,56 @@ string_newtype!(BatchId, "batch_id", |_| Ok(()));
 string_newtype!(ProducerVersion, "producer_version", |_| Ok(()));
 string_newtype!(PersonId, "local_person_id", |_| Ok(()));
 
+pub fn parse_utc_timestamp(text: &str) -> Result<OffsetDateTime, ContractError> {
+    let timestamp = OffsetDateTime::parse(text, &Rfc3339)
+        .map_err(|_| ContractError::InvalidTimestamp(text.to_owned()))?;
+    if timestamp.offset() != UtcOffset::UTC {
+        return Err(ContractError::InvalidTimestamp(text.to_owned()));
+    }
+    Ok(timestamp)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UtcTimestamp(OffsetDateTime);
+
+impl UtcTimestamp {
+    pub fn parse(text: &str) -> Result<Self, ContractError> {
+        parse_utc_timestamp(text).map(Self)
+    }
+
+    pub const fn as_datetime(self) -> OffsetDateTime {
+        self.0
+    }
+}
+
+impl std::fmt::Display for UtcTimestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.0.format(&Rfc3339).map_err(|_| std::fmt::Error)?;
+        f.write_str(&text)
+    }
+}
+
+impl std::str::FromStr for UtcTimestamp {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for UtcTimestamp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for UtcTimestamp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct Revision(u32);
@@ -178,8 +230,50 @@ string_newtype!(GitSha, "git_sha", |value| {
     }
 });
 
-impl RelativeAssetPath {
-    pub fn to_path_buf(&self) -> PathBuf {
-        PathBuf::from(self.as_str())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_parser_accepts_zulu_and_zero_offset() {
+        for text in ["2026-12-09T07:00:00Z", "2026-12-09T07:00:00+00:00"] {
+            assert_eq!(
+                parse_utc_timestamp(text).map(|value| value.offset()),
+                Ok(UtcOffset::UTC)
+            );
+        }
+    }
+
+    #[test]
+    fn utc_parser_rejects_shifted_offsets() {
+        for text in [
+            "2025-01-01T12:00:00+02:00",
+            "2025-01-01T12:00:00-05:00",
+            "2025-01-01T12:00:00",
+            "yesterday",
+            "",
+        ] {
+            assert_eq!(
+                parse_utc_timestamp(text),
+                Err(ContractError::InvalidTimestamp(text.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn utc_timestamp_round_trips_only_utc() {
+        let stamp = UtcTimestamp::parse("2026-12-09T07:00:00Z").expect("stamp");
+        assert_eq!(stamp.to_string(), "2026-12-09T07:00:00Z");
+        assert_eq!(
+            serde_json::to_string(&stamp).ok(),
+            Some("\"2026-12-09T07:00:00Z\"".to_owned())
+        );
+        assert_eq!(
+            serde_json::from_str::<UtcTimestamp>("\"2026-12-09T07:00:00Z\"")
+                .ok()
+                .map(|value| value.as_datetime().offset()),
+            Some(UtcOffset::UTC)
+        );
+        assert!(serde_json::from_str::<UtcTimestamp>("\"2025-01-01T12:00:00+02:00\"").is_err());
     }
 }
