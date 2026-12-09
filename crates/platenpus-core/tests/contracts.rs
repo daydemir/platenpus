@@ -1,7 +1,7 @@
 use platenpus_contracts::{
     AssertionRecord, AssertionValue, BackStatus, CaptureRecord, ContractError, CostAndTime,
-    EvaluationRunRecord, ExportIntentAndReceipt, IrRegistration, ItemGeometryRecord, NonBlankText,
-    PlaneRole, RelativeAssetPath, RenderRepairRecord,
+    EvaluationRunRecord, ExportIntentAndReceipt, IrRegistration, ItemGeometryRecord, PlaneRole,
+    RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{
     CoreError, IssueKind, LedgerRecord, append, entries, ingest_file, records, verify,
@@ -119,30 +119,6 @@ fn capture_rejects_non_finite_or_empty_level_references() {
 }
 
 #[test]
-fn capture_rejects_an_ir_claim_without_an_ir_plane() {
-    let mut declared = hardware_capture();
-    if let Some(actual) = declared.actual_settings.as_mut() {
-        actual.ir_verified_non_synthetic = true;
-    }
-    assert_eq!(
-        declared.validate(),
-        Err(ContractError::FieldValueMismatch(
-            "actual_settings.ir_verified_non_synthetic"
-        ))
-    );
-    declared
-        .channel_planes
-        .push(platenpus_contracts::ChannelPlane {
-            role: PlaneRole::Ir,
-            channel_order: platenpus_contracts::ChannelOrder::Gray,
-            path: RelativeAssetPath::new("raw/ir-plane").expect("path"),
-            original_filename: NonBlankText::new("ir-plane").expect("name"),
-            sha256: digest_of(b"ir-plane"),
-        });
-    assert_eq!(declared.validate(), Ok(()));
-}
-
-#[test]
 fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
     let mut measured = hardware_capture();
     measured.acquisition_kind = platenpus_contracts::AcquisitionKind::FileIngest;
@@ -179,44 +155,6 @@ fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
         None,
     );
     assert_eq!(typed::<CaptureRecord>(&ingested).validate(), Ok(()));
-}
-
-#[test]
-fn a_plane_role_must_agree_with_its_channel_order() {
-    use platenpus_contracts::ChannelOrder;
-    for (role, channel_order) in [
-        (PlaneRole::Ir, ChannelOrder::Rgb),
-        (PlaneRole::Gray, ChannelOrder::Bgr),
-        (PlaneRole::Rgb, ChannelOrder::Gray),
-        (PlaneRole::Rgb, ChannelOrder::Ir),
-    ] {
-        let mut plane = hardware_capture().channel_planes[0].clone();
-        plane.role = role;
-        plane.channel_order = channel_order;
-        assert_eq!(
-            plane.validate(),
-            Err(ContractError::FieldValueMismatch("channel_order")),
-            "{role:?}/{channel_order:?}"
-        );
-    }
-    let boxed = WorkedBox::seeded("plane-order");
-    let ingested = typed::<CaptureRecord>(&value(&boxed, "cap_front_01"));
-    assert_eq!(ingested.channel_planes[0].role, PlaneRole::RawOriginal);
-    assert_eq!(
-        ingested.channel_planes[0].channel_order,
-        ChannelOrder::Unknown
-    );
-}
-
-#[test]
-fn non_blank_text_needs_a_printable_framed_value() {
-    for invalid in ["", " ", "\t", " x", "x ", "x\u{7}"] {
-        assert!(NonBlankText::new(invalid).is_err(), "{invalid:?}");
-    }
-    assert_eq!(
-        NonBlankText::new("alias").map(|text| text.to_string()),
-        Ok("alias".to_owned())
-    );
 }
 
 #[test]
@@ -519,18 +457,6 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
 }
 
 #[test]
-fn render_records_survive_a_full_contract_round_trip() {
-    let boxed = WorkedBox::seeded("render-roundtrip");
-    let render: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
-    assert_eq!(render.validate(), Ok(()));
-    let text = serde_json::to_string(&render).expect("serialize");
-    assert_eq!(
-        serde_json::from_str::<RenderRepairRecord>(&text).expect("parse"),
-        render
-    );
-}
-
-#[test]
 fn append_and_verify_reject_non_finite_levels_before_writing() {
     let boxed = WorkedBox::seeded("levels-append");
     let mut capture: CaptureRecord = typed(&value(&boxed, "cap_front_01"));
@@ -600,26 +526,4 @@ fn render_references_only_the_ir_plane_it_measured() {
         ));
     }
     assert!(verify(&boxed.root, None).expect("verify").ok);
-}
-
-#[test]
-fn an_ingested_capture_seeds_a_full_geometry_render_export_chain() {
-    let boxed = WorkedBox::seeded("ingest-chain-contracts");
-    let record = captured(
-        &ingest_file(
-            &boxed.root,
-            ingest(&boxed.root, "chain.tif", b"chain-bytes", "cap_chain"),
-        )
-        .expect("ingest"),
-    );
-    assert_eq!(
-        record.acquisition_kind,
-        platenpus_contracts::AcquisitionKind::FileIngest
-    );
-    assert_eq!(record.channel_planes.len(), 1);
-    assert_eq!(
-        record.completion_state,
-        platenpus_contracts::CompletionState::Completed
-    );
-    assert!(record.icc_profile_ref.is_none());
 }

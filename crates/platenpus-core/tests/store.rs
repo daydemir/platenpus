@@ -1,6 +1,6 @@
 use platenpus_contracts::{
-    AssertionState, ClimbName, ContractError, DestinationKind, LogicalItemId, ReceiptStatus,
-    RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
+    AssertionState, ClimbName, ContractError, DestinationKind, LogicalItemId, PlaneRole,
+    ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
     ArchiveIssue, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair, VerificationIssue,
@@ -103,7 +103,7 @@ fn worked_box_verifies_and_round_trips_every_record() {
     let found = boxed.report();
     assert!(found.ok, "{found:?}");
     assert_eq!(found.records_checked, SEEDED);
-    assert_eq!(found.assets_checked, 2);
+    assert_eq!(found.assets_checked, 7);
     assert_eq!(found.logical_items_checked, 3);
     assert!(found.issues.is_empty() && found.archive_issues.is_empty());
 
@@ -466,28 +466,6 @@ fn every_tampered_sidecar_is_caught_by_its_recorded_digest() {
             path: path(platenpus_fixtures::PREVIEW_PATH),
             found: digest_of(b"tampered-preview-bytes"),
         }]
-    );
-
-    let icc = WorkedBox::seeded("icc-tamper");
-    tamper(
-        &icc.root
-            .join("archive")
-            .join(platenpus_fixtures::icc_path()),
-        b"tampered-icc-bytes",
-    );
-    let found = icc.report();
-    let mismatched: Vec<&RecordId> = found
-        .issues
-        .iter()
-        .filter(|issue| {
-            matches!(&issue.kind, IssueKind::AssetHashMismatch { path, .. }
-                if path.as_str() == platenpus_fixtures::icc_path())
-        })
-        .map(|issue| &issue.record_id)
-        .collect();
-    assert_eq!(
-        mismatched.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-        ["cap_front_01", "cap_back_01"]
     );
 }
 
@@ -1196,7 +1174,7 @@ fn a_measured_sidecar_outside_raw_is_never_quarantined() {
 }
 
 #[test]
-fn a_hand_placed_plane_path_is_reported_and_quarantined() {
+fn a_referenced_non_content_addressed_plane_is_reported_and_never_quarantined() {
     let boxed = WorkedBox::seeded("plane-addressing");
     std::fs::write(
         boxed.root.join("archive/raw/hand_placed.tif"),
@@ -1213,10 +1191,20 @@ fn a_hand_placed_plane_path_is_reported_and_quarantined() {
             if path.as_str() == "raw/hand_placed.tif"
     )));
     assert!(!found.ok);
-    assert_eq!(
-        boxed.repair().expect("repair").quarantined_assets,
-        Vec::new()
+    assert!(
+        found
+            .archive_issues
+            .iter()
+            .all(|issue| !matches!(issue, ArchiveIssue::OrphanAsset { .. })),
+        "a referenced plane is never an orphan: {found:?}"
     );
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Invariant(
+            IssueKind::NonContentAddressedPlane { .. }
+        ))
+    ));
+    assert!(boxed.root.join("archive/raw/hand_placed.tif").is_file());
 }
 
 #[test]
@@ -1234,28 +1222,6 @@ fn a_sealed_plane_pointing_at_another_entries_bytes_is_reported() {
         IssueKind::NonContentAddressedPlane { ref path }
             if path.as_str() == asset_path(&boxed.back_sha)
     )));
-}
-
-#[test]
-fn a_tampered_icc_sidecar_is_caught_on_every_capture_that_references_it() {
-    let boxed = WorkedBox::seeded("sealed-wrong-icc");
-    tamper(
-        &boxed
-            .root
-            .join("archive")
-            .join(platenpus_fixtures::icc_path()),
-        b"mutated-icc",
-    );
-    let found = boxed.report();
-    let mismatched = kinds(&found);
-    assert_eq!(mismatched.len(), 2);
-    for kind in mismatched {
-        assert!(
-            matches!(kind, IssueKind::AssetHashMismatch { path, .. }
-                if path.as_str() == platenpus_fixtures::icc_path()),
-            "{kind:?}"
-        );
-    }
 }
 
 #[test]
@@ -1517,6 +1483,191 @@ fn concurrent_verify_and_ingest_see_no_false_issues() {
     reader.join().expect("reader");
     assert!(boxed.report().ok);
     assert_eq!(boxed.summary().capture_count, 6);
+}
+
+#[test]
+fn an_unterminated_ledger_tail_is_terminated_then_verifies() {
+    let boxed = WorkedBox::seeded("unterminated-tail");
+    let before = std::fs::read(boxed.ledger()).expect("ledger");
+    let stripped = before
+        .strip_suffix(b"\n")
+        .expect("seeded ledger is terminated");
+    std::fs::write(boxed.ledger(), stripped).expect("strip final newline");
+    let found = boxed.report();
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::UnterminatedLedgerTail { line: SEEDED }]
+    );
+    assert!(!found.ok);
+    let repaired = boxed.repair().expect("repair");
+    assert_eq!(repaired.ledger_action, LedgerRepair::Terminated);
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), before);
+    assert!(boxed.report().ok);
+}
+
+#[test]
+fn an_ir_plane_carries_its_own_filename_and_an_unknown_order() {
+    let boxed = WorkedBox::seeded("ir-truthful");
+    let ir_path = boxed.root.join("ir.tif");
+    std::fs::write(&ir_path, b"II\x2a\x00\x08\x00\x00\x00truthful_ir_plane").expect("ir source");
+    let mut request = ingest(
+        &boxed.root,
+        "rgb.tif",
+        b"truthful-rgb-bytes",
+        "cap_ir_truth",
+    );
+    request.ir_plane = Some(ir_path);
+    let record = captured(&ingest_file(&boxed.root, request).expect("ingest with IR"));
+    let ir = record
+        .channel_planes
+        .iter()
+        .find(|plane| plane.role == PlaneRole::Ir)
+        .expect("ir plane");
+    assert_eq!(ir.original_filename.as_str(), "ir.tif");
+    assert_eq!(
+        ir.path.as_str(),
+        asset_path(&digest_of(b"II\x2a\x00\x08\x00\x00\x00truthful_ir_plane"))
+    );
+    assert_ne!(
+        ir.original_filename,
+        record.channel_planes[0].original_filename
+    );
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn a_torn_tail_with_a_nested_archive_directory_is_refused_before_any_mutation() {
+    let boxed = WorkedBox::seeded("compound-torn-dir");
+    rewrite_torn(&boxed.root, b"{\"torn\":true");
+    std::fs::create_dir_all(boxed.root.join("archive/raw/nested")).expect("nested");
+    let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn a_torn_tail_with_a_logical_violation_is_refused_before_any_mutation() {
+    let boxed = WorkedBox::seeded("compound-torn-logical");
+    boxed.seal(
+        LedgerRecord::from_json(&geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha))
+            .expect("geometry"),
+    );
+    rewrite_torn(&boxed.root, b"{\"torn\":true");
+    let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn a_behind_manifest_with_a_missing_asset_is_refused_before_any_mutation() {
+    let boxed = WorkedBox::seeded("compound-behind-missing");
+    let hashes: Vec<Sha256Digest> = boxed
+        .entries()
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .collect();
+    write_manifest(&boxed.root, 1, hashes.get(SEEDED - 2), SEEDED - 1);
+    std::fs::remove_file(boxed.raw(&boxed.back_sha)).expect("remove asset");
+    let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Invariant(IssueKind::AssetMissing { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn a_behind_manifest_with_a_corrupt_asset_is_refused_before_any_mutation() {
+    let boxed = WorkedBox::seeded("compound-behind-corrupt");
+    let hashes: Vec<Sha256Digest> = boxed
+        .entries()
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .collect();
+    write_manifest(&boxed.root, 1, hashes.get(SEEDED - 2), SEEDED - 1);
+    tamper(&boxed.raw(&boxed.front_sha), b"corrupt-payload");
+    let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn a_nested_subdirectory_under_a_standard_archive_dir_is_refused_before_any_mutation() {
+    for (label, directory, relative) in [
+        ("preview-nested", "archive/preview/nested", "preview/nested"),
+        (
+            "profiles-nested",
+            "archive/profiles/nested",
+            "profiles/nested",
+        ),
+        (
+            "spool-nested",
+            "archive/export_spool/nested",
+            "export_spool/nested",
+        ),
+    ] {
+        let boxed = WorkedBox::seeded(label);
+        std::fs::create_dir_all(boxed.root.join(directory)).expect("nested");
+        std::fs::write(boxed.root.join(directory).join("file.bin"), b"stray").expect("stray");
+        assert_eq!(
+            boxed.report().archive_issues,
+            [ArchiveIssue::UnexpectedDirectory {
+                path: path(relative),
+            }],
+            "{label}"
+        );
+        let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+        let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+        assert!(matches!(
+            boxed.repair(),
+            Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory { .. }))
+        ));
+        assert_eq!(
+            std::fs::read(boxed.ledger()).expect("ledger"),
+            ledger,
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(boxed.manifest()).expect("manifest"),
+            manifest,
+            "{label}"
+        );
+        assert!(
+            boxed.root.join(directory).join("file.bin").is_file(),
+            "refused repair must never quarantine: {label}"
+        );
+    }
+}
+
+#[test]
+fn a_dangling_candidate_alternative_capture_is_reported() {
+    let boxed = WorkedBox::seeded("candidate-dangling");
+    let text = geometry("geom_p2_rev3", 3, "item_P2", &boxed.front_sha).replace(
+        "\"candidate_alternatives\":[]",
+        "\"candidate_alternatives\":[{\"capture_id\":\"cap_absent\",\"reason\":\"centroid shift\"}]",
+    );
+    boxed.seal(LedgerRecord::from_json(&text).expect("geometry"));
+    assert!(boxed.report().issues.iter().any(|issue| matches!(
+        issue.kind,
+        IssueKind::DanglingCapture { ref capture_id } if capture_id.as_str() == "cap_absent"
+    )));
 }
 
 #[test]

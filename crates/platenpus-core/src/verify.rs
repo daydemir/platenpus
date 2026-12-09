@@ -1,13 +1,13 @@
 use platenpus_contracts::{
-    AssertionRecord, AssertionState, AssertionSubject, AttemptId, BackStatus, DestinationKind,
-    FieldName, ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
+    AssertionRecord, AssertionState, AssertionSubject, AttemptId, DestinationKind, FieldName,
+    ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
     RelativeAssetPath, Revision, Sha256Digest, SideSelection,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::ledger::{CaptureReference, Chain};
+use crate::ledger::{CaptureReference, Chain, ReferenceCheck};
 use crate::{CoreError, LedgerRecord, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -220,7 +220,6 @@ pub(crate) struct LogicalAudit {
     geometry_refs: Vec<(RecordId, LogicalItemId, Revision)>,
     item_refs: Vec<(RecordId, LogicalItemId, ItemRevisionRefs)>,
     conflicts: Vec<(RecordId, RecordId)>,
-    assets: usize,
     heads: HeadState,
 }
 
@@ -252,7 +251,6 @@ impl LogicalAudit {
                 }
                 self.capture_planes.insert(capture.id.clone(), planes);
                 self.capture_count += 1;
-                self.assets += capture.channel_planes.len();
             }
             LedgerRecord::Geometry(geometry) => {
                 let item = geometry.logical_item_id.clone();
@@ -267,7 +265,7 @@ impl LogicalAudit {
                     &mut self.heads.geometry,
                     item,
                     geometry.revision,
-                    geometry.back_association.status == BackStatus::PairedBlank,
+                    geometry.back_association.status.is_blank(),
                 );
             }
             LedgerRecord::Assertion(assertion) => {
@@ -387,18 +385,18 @@ impl LogicalAudit {
             ));
             return;
         };
-        let Some(digest) = reference.sha256 else {
+        let ReferenceCheck::Digest { matcher, sha256 } = reference.check else {
             return;
         };
         let matched = planes
             .iter()
-            .any(|(role, digests)| reference.matcher.matches(*role) && digests.contains(digest));
+            .any(|(role, digests)| matcher.matches(*role) && digests.contains(sha256));
         if !matched {
             issues.push(VerificationIssue::new(
                 id.clone(),
                 IssueKind::CaptureHashMismatch {
                     capture_id: reference.capture_id.clone(),
-                    found: digest.clone(),
+                    found: sha256.clone(),
                 },
             ));
         }
@@ -510,10 +508,6 @@ impl LogicalAudit {
             .collect()
     }
 
-    pub(crate) fn assets(&self) -> usize {
-        self.assets
-    }
-
     pub(crate) fn item_count(&self) -> usize {
         self.items.len()
     }
@@ -602,6 +596,7 @@ pub(crate) fn verify(
         archive_issues.push(ArchiveIssue::AnchorMissing { anchor });
     }
     let records = chain.records();
+    let mut assets_checked = 0;
     for record in &records {
         if let Err(error) = record.validate() {
             issues.push(VerificationIssue::new(
@@ -610,7 +605,9 @@ pub(crate) fn verify(
             ));
         }
         issues.extend(audit.observe(record));
-        issues.extend(asset_issues(root, record));
+        let checked = checked_assets(root, record);
+        assets_checked += checked.checked;
+        issues.extend(checked.issues);
     }
     issues.extend(audit.final_issues());
     match stray_assets(root, &referenced_paths(records.iter().copied())) {
@@ -634,7 +631,7 @@ pub(crate) fn verify(
     VerificationReport {
         ok,
         records_checked: records.len(),
-        assets_checked: audit.assets(),
+        assets_checked,
         logical_items_checked: audit.item_count(),
         archive_issues,
         issues,
@@ -644,67 +641,64 @@ pub(crate) fn verify(
 pub(crate) fn referenced_paths<'a>(
     records: impl IntoIterator<Item = &'a LedgerRecord>,
 ) -> BTreeSet<RelativeAssetPath> {
-    records.into_iter().flat_map(record_paths).collect()
-}
-
-fn record_paths(record: &LedgerRecord) -> Vec<RelativeAssetPath> {
-    let mut paths: Vec<RelativeAssetPath> = record
-        .channel_planes()
-        .iter()
-        .map(|plane| plane.path.clone())
-        .collect();
-    match record {
-        LedgerRecord::Capture(capture) => paths.extend(
-            capture
-                .icc_profile_ref
-                .as_ref()
-                .map(|profile| profile.path.clone()),
-        ),
-        LedgerRecord::Render(render) => paths.extend(render.preview_path.clone()),
-        LedgerRecord::Export(receipt) => paths.extend(receipt.retained_payload_path.clone()),
-        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
-    }
-    paths
-}
-
-pub(crate) fn asset_issues(root: &Path, record: &LedgerRecord) -> Vec<VerificationIssue> {
-    let record_id = record.id();
-    let mut kinds: Vec<IssueKind> = record
-        .channel_planes()
-        .iter()
-        .filter_map(|plane| digest_issue(root, &plane.path, &plane.sha256))
-        .collect();
-    match record {
-        LedgerRecord::Capture(capture) => kinds.extend(
-            capture
-                .icc_profile_ref
-                .as_ref()
-                .and_then(|profile| digest_issue(root, &profile.path, &profile.sha256)),
-        ),
-        LedgerRecord::Render(render) => {
-            kinds.extend(render.preview_path.as_ref().and_then(|path| {
-                digest_issue(root, path, &render.output_artifacts.preview_srgb_sha256)
-            }))
-        }
-        LedgerRecord::Export(receipt) => kinds.extend(
-            receipt
-                .retained_payload_path
-                .as_ref()
-                .and_then(|path| digest_issue(root, path, &receipt.payload_sha256)),
-        ),
-        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
-    }
-    kinds
+    records
         .into_iter()
-        .map(|kind| VerificationIssue::new(record_id.clone(), kind))
+        .flat_map(|record| asset_refs(record).into_iter().map(|(path, _)| path))
         .collect()
 }
 
+fn asset_refs(record: &LedgerRecord) -> Vec<(RelativeAssetPath, Sha256Digest)> {
+    let mut assets: Vec<(RelativeAssetPath, Sha256Digest)> = record
+        .channel_planes()
+        .iter()
+        .map(|plane| (plane.path.clone(), plane.sha256.clone()))
+        .collect();
+    match record {
+        LedgerRecord::Capture(capture) => assets.extend(
+            capture
+                .icc_profile_ref
+                .as_ref()
+                .map(|profile| (profile.path.clone(), profile.sha256.clone())),
+        ),
+        LedgerRecord::Render(render) => assets.extend(render.preview_path.as_ref().map(|path| {
+            (
+                path.clone(),
+                render.output_artifacts.preview_srgb_sha256.clone(),
+            )
+        })),
+        LedgerRecord::Export(receipt) => assets.extend(
+            receipt
+                .retained_payload_path
+                .as_ref()
+                .map(|path| (path.clone(), receipt.payload_sha256.clone())),
+        ),
+        LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
+    }
+    assets
+}
+
 pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
-    asset_issues(root, record)
+    asset_refs(record)
         .into_iter()
-        .next()
-        .map(|issue| issue.kind)
+        .find_map(|(path, sha256)| digest_issue(root, &path, &sha256))
+}
+
+struct CheckedAssets {
+    checked: usize,
+    issues: Vec<VerificationIssue>,
+}
+
+fn checked_assets(root: &Path, record: &LedgerRecord) -> CheckedAssets {
+    let record_id = record.id();
+    let findings = asset_refs(record);
+    CheckedAssets {
+        checked: findings.len(),
+        issues: findings
+            .into_iter()
+            .filter_map(|(path, sha256)| digest_issue(root, &path, &sha256))
+            .map(|kind| VerificationIssue::new(record_id.clone(), kind))
+            .collect(),
+    }
 }
 
 fn digest_issue(
@@ -798,31 +792,25 @@ fn walk_archive(
 
 fn classify_directory(relative: &RelativeAssetPath, path: &Path) -> Result<bool, CoreError> {
     let text = relative.as_str();
-    let Some((parent, _)) = text.rsplit_once('/') else {
-        return Ok(!STANDARD_DIRS.contains(&text));
-    };
-    if parent == fsx::RAW_DIR {
-        return Ok(true);
+    match text.split_once('/') {
+        None => Ok(!fsx::is_archive_dir(text)),
+        Some((parent, _)) => match fsx::is_archive_dir(parent) {
+            true => Ok(true),
+            false => Ok(!has_entries(path)?),
+        },
     }
-    let empty = std::fs::read_dir(path)
-        .map_err(|source| CoreError::io(path, source))?
-        .next()
-        .is_none();
-    Ok(empty)
 }
 
-const STANDARD_DIRS: [&str; 5] = [
-    fsx::RAW_DIR,
-    fsx::QUARANTINE_DIR,
-    "profiles",
-    "preview",
-    "export_spool",
-];
+fn has_entries(path: &Path) -> Result<bool, CoreError> {
+    Ok(std::fs::read_dir(path)
+        .map_err(|source| CoreError::io(path, source))?
+        .next()
+        .is_some())
+}
 
 fn relative_path(archive: &Path, path: &Path) -> Result<RelativeAssetPath, CoreError> {
-    let relative = path
-        .strip_prefix(archive)
-        .map_err(|_| CoreError::NonUtf8Path(path.to_path_buf()))?;
+    let outside = || CoreError::OutsideArchive(path.to_path_buf());
+    let relative = path.strip_prefix(archive).map_err(|_| outside())?;
     let segments = relative
         .iter()
         .map(|segment| {

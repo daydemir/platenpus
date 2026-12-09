@@ -126,7 +126,7 @@ pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
 }
 
 fn summarise(root: &Path, chain: &Chain) -> Result<ArchiveSummary, CoreError> {
-    let audit = audited(chain)?;
+    let audit = audited(chain.records())?;
     Ok(ArchiveSummary {
         archive_root: fsx::archive_root(root),
         capture_count: audit.capture_count(),
@@ -139,9 +139,11 @@ fn summarise(root: &Path, chain: &Chain) -> Result<ArchiveSummary, CoreError> {
     })
 }
 
-fn audited(chain: &Chain) -> Result<LogicalAudit, CoreError> {
+fn audited<'a>(
+    records: impl IntoIterator<Item = &'a LedgerRecord>,
+) -> Result<LogicalAudit, CoreError> {
     let mut audit = LogicalAudit::default();
-    for record in chain.records() {
+    for record in records {
         record.validate().map_err(CoreError::Contract)?;
         fail_fast(audit.observe(record))?;
     }
@@ -239,7 +241,7 @@ fn settled(
 }
 
 fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
-    let mut audit = audited(chain)?;
+    let mut audit = audited(chain.records())?;
     fail_fast(audit.observe(record))?;
     fail_fast(audit.final_issues())
 }
@@ -260,30 +262,37 @@ pub fn repair_manifest(
     let chain = read_chain(root)?;
     let action = repairable_action(&chain)?;
     verify_anchor(&chain, anchor.as_ref())?;
+    let surviving = chain.records();
+    let scan = preflight_repair(root, &surviving)?;
+    let hashes = chain.hashes();
     let ledger_action = apply_repair(root, action)?;
-    let chain = read_chain(root)?;
-    assert_repaired(&chain)?;
-    let records = chain.records();
-    for record in &records {
-        record.validate().map_err(CoreError::Contract)?;
-    }
-    let references = crate::verify::referenced_paths(records.iter().copied());
-    let scan = crate::verify::stray_assets(root, &references)?;
-    if let Some(issue) = scan
-        .unexpected
-        .first()
-        .map(|path| ArchiveIssue::UnexpectedDirectory { path: path.clone() })
-    {
-        return Err(CoreError::Archive(issue));
-    }
+    assert_repaired(&read_chain(root)?)?;
     let quarantined_assets = quarantine_orphans(root, &scan.orphans)?;
-    let manifest = ArchiveManifest::from_hashes(&chain.hashes());
+    let manifest = ArchiveManifest::from_hashes(&hashes);
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
     Ok(RepairReceipt {
         manifest,
         ledger_action,
         quarantined_assets,
     })
+}
+
+fn preflight_repair(
+    root: &Path,
+    surviving: &[&LedgerRecord],
+) -> Result<crate::verify::StrayScan, CoreError> {
+    audited(surviving.iter().copied())?;
+    for record in surviving {
+        check_assets(root, record)?;
+    }
+    let references = crate::verify::referenced_paths(surviving.iter().copied());
+    let scan = crate::verify::stray_assets(root, &references)?;
+    match scan.unexpected.first() {
+        None => Ok(scan),
+        Some(path) => Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory {
+            path: path.clone(),
+        })),
+    }
 }
 
 fn verify_anchor(chain: &Chain, anchor: Option<&Sha256Digest>) -> Result<(), CoreError> {
@@ -386,19 +395,20 @@ fn quarantine_orphans(
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {
     fsx::require(root)?;
-    let original_filename = fsx::file_name_str(&request.source_path)?.to_owned();
     let digest = fsx::hash_file(&request.source_path)?;
-    let relative = fsx::raw_asset_path(&digest)?;
-    let profile = measure_profile(&request.icc_profile)?;
-    let ir = measure_plane(&request.ir_plane)?;
-    let record = capture_record(
-        &request,
-        &relative,
-        &digest,
-        &original_filename,
-        profile.as_ref().map(|(path, sha256, _)| (path, sha256)),
-        ir.as_ref().map(|(path, sha256, _)| (path, sha256)),
-    )?;
+    let rgb = MeasuredAsset {
+        path: fsx::raw_asset_path(&digest)?,
+        sha256: digest,
+        source: request.source_path.clone(),
+        original_filename: NonBlankText::new(fsx::file_name_str(&request.source_path)?)?,
+    };
+    let profile = request
+        .icc_profile
+        .as_deref()
+        .map(measure_profile)
+        .transpose()?;
+    let ir = request.ir_plane.as_deref().map(measure_ir).transpose()?;
+    let record = capture_record(&request, &rgb, profile.as_ref(), ir.as_ref())?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
     let pending = LedgerRecord::Capture(Box::new(record));
@@ -407,62 +417,66 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
     }
     admit(&chain, &pending)?;
     let archive = fsx::archive_root(root);
-    if let Some((profile_path, profile_digest, profile_source)) = &profile {
+    for asset in profile.iter().chain(ir.iter()).chain([&rgb]) {
         fsx::staged_asset(
-            &archive.join(profile_path.as_str()),
-            profile_source,
-            profile_digest,
+            &archive.join(asset.path.as_str()),
+            &asset.source,
+            &asset.sha256,
         )?;
     }
-    if let Some((ir_path, ir_digest, ir_source)) = &ir {
-        fsx::staged_asset(&archive.join(ir_path.as_str()), ir_source, ir_digest)?;
-    }
-    fsx::staged_asset(
-        &archive.join(relative.as_str()),
-        &request.source_path,
-        &digest,
-    )?;
     commit_locked(root, &chain, pending)
 }
 
-type MeasuredPlane<'a> = Option<(&'a RelativeAssetPath, &'a Sha256Digest)>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MeasuredAsset {
+    pub path: RelativeAssetPath,
+    pub sha256: Sha256Digest,
+    pub source: PathBuf,
+    pub original_filename: NonBlankText,
+}
 
-type MeasuredSource = Option<(RelativeAssetPath, Sha256Digest, PathBuf)>;
+impl MeasuredAsset {
+    fn digest_ref(&self) -> AssetDigestRef {
+        AssetDigestRef {
+            path: self.path.clone(),
+            sha256: self.sha256.clone(),
+        }
+    }
 
-fn measure_profile(source: &Option<PathBuf>) -> Result<MeasuredSource, CoreError> {
-    match source {
-        None => Ok(None),
-        Some(source) => measure(source, "profiles", "icc"),
+    fn plane(&self, role: PlaneRole) -> ChannelPlane {
+        ChannelPlane {
+            role,
+            channel_order: ChannelOrder::Unknown,
+            path: self.path.clone(),
+            original_filename: self.original_filename.clone(),
+            sha256: self.sha256.clone(),
+        }
     }
 }
 
-fn measure_plane(source: &Option<PathBuf>) -> Result<MeasuredSource, CoreError> {
-    match source {
-        None => Ok(None),
-        Some(source) => measure(source, fsx::RAW_DIR, ""),
-    }
+fn measure(source: &Path, directory: fsx::AssetDir) -> Result<MeasuredAsset, CoreError> {
+    let sha256 = fsx::hash_file(source)?;
+    Ok(MeasuredAsset {
+        path: directory.relative_path(&sha256)?,
+        sha256,
+        source: source.to_path_buf(),
+        original_filename: NonBlankText::new(fsx::file_name_str(source)?)?,
+    })
 }
 
-fn measure(source: &Path, directory: &str, extension: &str) -> Result<MeasuredSource, CoreError> {
-    let digest = fsx::hash_file(source)?;
-    let name = match extension.is_empty() {
-        true => digest.hex().to_owned(),
-        false => format!("{}.{extension}", digest.hex()),
-    };
-    Ok(Some((
-        RelativeAssetPath::new(format!("{directory}/{name}")).map_err(CoreError::Contract)?,
-        digest,
-        source.to_path_buf(),
-    )))
+fn measure_profile(source: &Path) -> Result<MeasuredAsset, CoreError> {
+    measure(source, fsx::AssetDir::Profiles)
+}
+
+fn measure_ir(source: &Path) -> Result<MeasuredAsset, CoreError> {
+    measure(source, fsx::AssetDir::Raw)
 }
 
 fn capture_record(
     request: &IngestRequest,
-    relative: &RelativeAssetPath,
-    digest: &Sha256Digest,
-    original_filename: &str,
-    profile: MeasuredPlane<'_>,
-    ir: MeasuredPlane<'_>,
+    rgb: &MeasuredAsset,
+    profile: Option<&MeasuredAsset>,
+    ir: Option<&MeasuredAsset>,
 ) -> Result<CaptureRecord, CoreError> {
     let record = CaptureRecord {
         schema_version: Contract::CaptureV1,
@@ -481,13 +495,10 @@ fn capture_record(
         effective_bit_depth: None,
         container_bit_depth: None,
         transfer_function: None,
-        icc_profile_ref: profile.map(|(path, sha256)| AssetDigestRef {
-            path: path.clone(),
-            sha256: sha256.clone(),
-        }),
+        icc_profile_ref: profile.map(MeasuredAsset::digest_ref),
         black_level_ref: None,
         white_level_ref: None,
-        channel_planes: planes(relative, digest, original_filename, ir)?,
+        channel_planes: planes(rgb, ir),
         completion_state: CompletionState::Completed,
         captured_at_utc: request.captured_at_utc,
     };
@@ -495,30 +506,12 @@ fn capture_record(
     Ok(record)
 }
 
-fn planes(
-    relative: &RelativeAssetPath,
-    digest: &Sha256Digest,
-    original_filename: &str,
-    ir: MeasuredPlane<'_>,
-) -> Result<Vec<ChannelPlane>, CoreError> {
-    let original_filename = NonBlankText::new(original_filename)?;
-    let mut planes = vec![ChannelPlane {
-        role: PlaneRole::RawOriginal,
-        channel_order: ChannelOrder::Unknown,
-        path: relative.clone(),
-        original_filename: original_filename.clone(),
-        sha256: digest.clone(),
-    }];
-    if let Some((path, sha256)) = ir {
-        planes.push(ChannelPlane {
-            role: PlaneRole::Ir,
-            channel_order: ChannelOrder::Gray,
-            path: path.clone(),
-            original_filename,
-            sha256: sha256.clone(),
-        });
+fn planes(rgb: &MeasuredAsset, ir: Option<&MeasuredAsset>) -> Vec<ChannelPlane> {
+    let mut planes = vec![rgb.plane(PlaneRole::RawOriginal)];
+    if let Some(ir) = ir {
+        planes.push(ir.plane(PlaneRole::Ir));
     }
-    Ok(planes)
+    planes
 }
 
 pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationReport, CoreError> {

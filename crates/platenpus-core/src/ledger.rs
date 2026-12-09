@@ -98,16 +98,23 @@ impl LedgerRecord {
                     references.push(CaptureReference::hashed(
                         &region.capture.capture_id,
                         PlaneMatcher::Primary,
-                        Some(&region.capture.sha256),
+                        &region.capture.sha256,
                     ));
                 }
                 if let Some(capture) = &geometry.back_association.capture {
                     references.push(CaptureReference::hashed(
                         &capture.capture_id,
                         PlaneMatcher::Primary,
-                        Some(&capture.sha256),
+                        &capture.sha256,
                     ));
                 }
+                references.extend(
+                    geometry
+                        .back_association
+                        .candidate_alternatives
+                        .iter()
+                        .map(|candidate| CaptureReference::exists(&candidate.capture_id)),
+                );
                 references
             }
             Self::Render(render) => {
@@ -115,13 +122,13 @@ impl LedgerRecord {
                 let mut references = vec![CaptureReference::hashed(
                     &reference.capture_id,
                     PlaneMatcher::Primary,
-                    Some(&reference.rgb_sha256),
+                    &reference.rgb_sha256,
                 )];
                 if let Some(ir) = &reference.ir_sha256 {
                     references.push(CaptureReference::hashed(
                         &reference.capture_id,
                         PlaneMatcher::Ir,
-                        Some(ir),
+                        ir,
                     ));
                 }
                 references
@@ -129,7 +136,7 @@ impl LedgerRecord {
             Self::Assertion(assertion) => assertion
                 .evidence
                 .as_ref()
-                .map(|evidence| vec![CaptureReference::any(&evidence.capture_id)])
+                .map(|evidence| vec![CaptureReference::exists(&evidence.capture_id)])
                 .unwrap_or_default(),
             Self::Capture(_) | Self::Export(_) | Self::Evaluation(_) => Vec::new(),
         }
@@ -138,7 +145,6 @@ impl LedgerRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlaneMatcher {
-    Any,
     Primary,
     Ir,
 }
@@ -146,7 +152,6 @@ pub(crate) enum PlaneMatcher {
 impl PlaneMatcher {
     pub(crate) const fn matches(self, role: PlaneRole) -> bool {
         match self {
-            Self::Any => true,
             Self::Primary => matches!(
                 role,
                 PlaneRole::Rgb | PlaneRole::Gray | PlaneRole::RawOriginal
@@ -157,30 +162,32 @@ impl PlaneMatcher {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) enum ReferenceCheck<'a> {
+    ExistsOnly,
+    Digest {
+        matcher: PlaneMatcher,
+        sha256: &'a Sha256Digest,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct CaptureReference<'a> {
     pub capture_id: &'a RecordId,
-    pub matcher: PlaneMatcher,
-    pub sha256: Option<&'a Sha256Digest>,
+    pub check: ReferenceCheck<'a>,
 }
 
 impl<'a> CaptureReference<'a> {
-    fn hashed(
-        capture_id: &'a RecordId,
-        matcher: PlaneMatcher,
-        sha256: Option<&'a Sha256Digest>,
-    ) -> Self {
+    fn hashed(capture_id: &'a RecordId, matcher: PlaneMatcher, sha256: &'a Sha256Digest) -> Self {
         Self {
             capture_id,
-            matcher,
-            sha256,
+            check: ReferenceCheck::Digest { matcher, sha256 },
         }
     }
 
-    fn any(capture_id: &'a RecordId) -> Self {
+    fn exists(capture_id: &'a RecordId) -> Self {
         Self {
             capture_id,
-            matcher: PlaneMatcher::Any,
-            sha256: None,
+            check: ReferenceCheck::ExistsOnly,
         }
     }
 }

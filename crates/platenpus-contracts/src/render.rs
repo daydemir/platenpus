@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Contract, ContractError, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, validate_epsilon,
+    RelativeAssetPath, Revision, Sha256Digest, validate_base_transmittance, validate_epsilon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -90,23 +90,6 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub fn model_or_algo_hash(&self) -> &NonBlankText {
-        match self {
-            Self::IccTransform {
-                model_or_algo_hash, ..
-            }
-            | Self::BeerLambertFade {
-                model_or_algo_hash, ..
-            }
-            | Self::HdPrintCurve {
-                model_or_algo_hash, ..
-            }
-            | Self::CrosstalkUnmix {
-                model_or_algo_hash, ..
-            } => model_or_algo_hash,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), ContractError> {
         let params_valid = match self {
             Self::IccTransform { .. } | Self::CrosstalkUnmix { .. } => true,
@@ -281,12 +264,8 @@ impl RenderRepairRecord {
 
 fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
     validate_epsilon(physics.noise_floor_epsilon)?;
-    let base_valid = physics
-        .film_base_tb
-        .iter()
-        .all(|value| value.is_finite() && *value > 0.0 && *value <= 1.0);
-    if !base_valid {
-        return Err(ContractError::InvalidBaseTransmittance);
+    for base_transmittance in physics.film_base_tb {
+        validate_base_transmittance(base_transmittance)?;
     }
     let crosstalk_valid = physics.crosstalk_3x3.iter().all(|value| value.is_finite());
     if crosstalk_valid {

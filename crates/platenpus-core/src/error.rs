@@ -15,6 +15,7 @@ pub enum ErrorKind {
     Invariant,
     UnknownContract,
     NonUtf8Path,
+    OutsideArchive,
     OffsetOutOfRange,
     Contract,
     Json,
@@ -39,6 +40,8 @@ pub enum CoreError {
     UnknownContract(String),
     #[error("path is not valid UTF-8: {0}")]
     NonUtf8Path(PathBuf),
+    #[error("path lies outside the archive root: {0}")]
+    OutsideArchive(PathBuf),
     #[error("byte offset {offset} is beyond the {length} bytes of {path}")]
     OffsetOutOfRange {
         path: PathBuf,
@@ -74,6 +77,7 @@ impl CoreError {
             Self::Invariant(_) => ErrorKind::Invariant,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,
             Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
+            Self::OutsideArchive(_) => ErrorKind::OutsideArchive,
             Self::OffsetOutOfRange { .. } => ErrorKind::OffsetOutOfRange,
             Self::Contract(_) => ErrorKind::Contract,
             Self::Json(_) => ErrorKind::Json,

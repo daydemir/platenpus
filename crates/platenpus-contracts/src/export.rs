@@ -55,10 +55,6 @@ impl ReceiptStatus {
     pub const fn is_settled(self) -> bool {
         matches!(self, Self::Succeeded | Self::Reconciled)
     }
-
-    pub const fn requires_remote_id(self) -> bool {
-        self.is_settled()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -142,7 +138,7 @@ impl ExportIntentAndReceipt {
             (ReceiptStatus::UncertainLostAck, None) => {
                 Err(ContractError::FieldValueMismatch("retained_payload_path"))
             }
-            (_, _) if self.status.requires_remote_id() && self.remote_id.is_none() => {
+            (_, _) if self.status.is_settled() && self.remote_id.is_none() => {
                 Err(ContractError::FieldValueMismatch("remote_id"))
             }
             _ => Ok(()),

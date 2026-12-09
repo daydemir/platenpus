@@ -4,7 +4,7 @@ use platenpus_contracts::{
 use platenpus_core::{LedgerEntry, LedgerRecord};
 use platenpus_fixtures::{
     Fact, WorkedBox, assertion_record, digest_of, evaluation_record, export_record,
-    geometry_record, icc_path, record_value, render_record, sandbox,
+    geometry_record, icc_path, record_value, render_record, sandbox, seal_into_root, tamper,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -114,10 +114,6 @@ impl Workspace {
 
     fn ingest(&self, name: &str, bytes: &[u8], capture_id: &str) -> Value {
         self.value(&self.ingest_args(&self.scan("incoming", name, bytes), capture_id))
-    }
-
-    fn ingest_ok(&self, args: &[&str]) -> Value {
-        self.value(args)
     }
 
     fn entries(&self) -> Vec<LedgerEntry> {
@@ -447,7 +443,13 @@ fn a_measured_icc_profile_and_ir_plane_are_content_addressed() {
         .find(|plane| plane["role"] == "ir")
         .expect("ir plane");
     assert_eq!(ir_plane["sha256"], json!(digest_of(b"ir-bytes")));
-    assert_eq!(ir_plane["channel_order"], "gray");
+    assert_eq!(ir_plane["channel_order"], "unknown");
+    assert_eq!(ir_plane["original_filename"], "ir.tif");
+    assert_ne!(
+        ir_plane["original_filename"],
+        record["channel_planes"][0]["original_filename"]
+    );
+    assert_eq!(record["channel_planes"][0]["original_filename"], "scan.tif");
     workspace.assert_ok();
     assert_eq!(workspace.raw_count(), 2);
 }
@@ -548,20 +550,6 @@ fn invalid_arguments_write_nothing() {
     }
     assert_eq!(workspace.raw_count(), 0);
     workspace.assert_ok();
-}
-
-#[cfg(unix)]
-fn tamper(path: &std::path::Path, bytes: &[u8]) {
-    use std::os::unix::fs::PermissionsExt;
-    let original = std::fs::metadata(path).expect("metadata").permissions();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("writable");
-    std::fs::write(path, bytes).expect("tamper");
-    std::fs::set_permissions(path, original).expect("restore mode");
-}
-
-#[cfg(not(unix))]
-fn tamper(path: &std::path::Path, bytes: &[u8]) {
-    std::fs::write(path, bytes).expect("tamper");
 }
 
 #[test]
@@ -710,7 +698,7 @@ fn an_invalid_contract_entry_serializes_a_clean_verifier_report() {
     };
     let entry = LedgerEntry::seal(Some(workspace.head()), LedgerRecord::Capture(Box::new(bad)))
         .expect("seal");
-    workspace.seal_entry(&entry);
+    seal_into_root(&workspace.root, &entry);
 
     let value = workspace.verify_fail();
     assert_eq!(value["issues"][0]["kind"]["kind"], "invalid_contract");
@@ -719,32 +707,12 @@ fn an_invalid_contract_entry_serializes_a_clean_verifier_report() {
     assert_eq!(value["archive_issues"], json!([]));
 }
 
-impl Workspace {
-    fn seal_entry(&self, entry: &LedgerEntry) {
-        let mut text = std::fs::read(self.ledger()).expect("ledger");
-        text.extend_from_slice(serde_json::to_string(entry).expect("entry").as_bytes());
-        text.push(b'\n');
-        std::fs::write(self.ledger(), &text).expect("append");
-        let count = text.iter().filter(|byte| **byte == b'\n').count();
-        std::fs::write(
-            self.manifest(),
-            json!({
-                "format_version": 1,
-                "head_entry_sha256": entry.entry_sha256(),
-                "record_count": count,
-            })
-            .to_string(),
-        )
-        .expect("manifest");
-    }
-}
-
 #[test]
 fn a_torn_multibyte_tail_repairs_without_utf8_errors() {
     let workspace = Workspace::new("torn-utf8");
     workspace.init();
     let source = workspace.scan("incoming", "Şükrü.tif", b"non-ascii-name-payload");
-    workspace.ingest_ok(&workspace.ingest_args(&source, "cap_sukru"));
+    workspace.value(&workspace.ingest_args(&source, "cap_sukru"));
     let mut text = std::fs::read(workspace.ledger()).expect("ledger");
     let head = serde_json::from_slice::<Value>(&text).expect("entry json");
     let mut torn = json!({
@@ -1249,6 +1217,77 @@ fn an_unreferenced_preview_sidecar_is_reported_and_quarantined() {
             .exists()
     );
     workspace.assert_ok();
+}
+
+#[test]
+fn an_unterminated_ledger_tail_is_terminated_then_verifies() {
+    let workspace = Workspace::new("unterminated-tail");
+    workspace.init();
+    workspace.ingest("scan.tif", b"unterminated-payload", "cap_unterminated");
+    workspace.assert_ok();
+    let before = std::fs::read(workspace.ledger()).expect("ledger");
+    let stripped = before.strip_suffix(b"\n").expect("terminated ledger");
+    std::fs::write(workspace.ledger(), stripped).expect("strip newline");
+
+    let report = workspace.verify_fail();
+    assert_eq!(
+        report["archive_issues"],
+        json!([{ "kind": "unterminated_ledger_tail", "line": 1 }])
+    );
+    assert_eq!(report["records_checked"], json!(1));
+    assert_eq!(workspace.repair()["ledger_action"]["kind"], "terminated");
+    assert_eq!(std::fs::read(workspace.ledger()).expect("ledger"), before);
+    workspace.assert_ok();
+}
+
+#[test]
+fn a_nested_subdirectory_under_a_standard_archive_dir_is_refused_before_mutating() {
+    for (label, directory, relative) in [
+        ("preview-nested", "preview/nested", "preview/nested"),
+        ("profiles-nested", "profiles/nested", "profiles/nested"),
+    ] {
+        let workspace = Workspace::new(label);
+        workspace.init();
+        workspace.ingest("scan.tif", b"nested-payload", "cap_nested");
+        workspace.assert_ok();
+        std::fs::create_dir_all(workspace.archive().join(directory)).expect("nested");
+        std::fs::write(
+            workspace.archive().join(directory).join("file.bin"),
+            b"stray",
+        )
+        .expect("stray");
+
+        assert_eq!(
+            workspace.verify_fail()["archive_issues"],
+            json!([{ "kind": "unexpected_directory", "path": relative }]),
+            "{label}"
+        );
+        let ledger = std::fs::read(workspace.ledger()).expect("ledger");
+        let manifest = std::fs::read(workspace.manifest()).expect("manifest");
+        assert_eq!(
+            workspace.fails_with(&["repair-manifest"], "archive")["archive_issue"]["kind"],
+            "unexpected_directory",
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(workspace.ledger()).expect("ledger"),
+            ledger,
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(workspace.manifest()).expect("manifest"),
+            manifest,
+            "{label}"
+        );
+        assert!(
+            workspace
+                .archive()
+                .join(directory)
+                .join("file.bin")
+                .is_file(),
+            "refused repair must never quarantine: {label}"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -9,11 +9,55 @@ use crate::CoreError;
 use crate::verify::ArchiveIssue;
 
 pub const ARCHIVE_DIR: &str = "archive";
-pub const RAW_DIR: &str = "raw";
 pub const QUARANTINE_DIR: &str = "quarantine";
 pub const LEDGER_FILE: &str = "ledger.jsonl";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const LOCK_FILE: &str = ".lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AssetDir {
+    Raw,
+    Profiles,
+    Preview,
+    ExportSpool,
+}
+
+impl AssetDir {
+    pub const ALL: [Self; 4] = [Self::Raw, Self::Profiles, Self::Preview, Self::ExportSpool];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Profiles => "profiles",
+            Self::Preview => "preview",
+            Self::ExportSpool => "export_spool",
+        }
+    }
+
+    pub const fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::Raw => None,
+            Self::Profiles => Some("icc"),
+            Self::Preview | Self::ExportSpool => Some("jpg"),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|dir| dir.name() == name)
+    }
+
+    pub fn relative_path(self, digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
+        let name = match self.extension() {
+            Some(extension) => format!("{}/{}.{extension}", self.name(), digest.hex()),
+            None => format!("{}/{}", self.name(), digest.hex()),
+        };
+        RelativeAssetPath::new(name).map_err(CoreError::Contract)
+    }
+}
+
+pub fn is_archive_dir(name: &str) -> bool {
+    name == QUARANTINE_DIR || AssetDir::from_name(name).is_some()
+}
 
 const CHUNK: usize = 65536;
 
@@ -24,7 +68,7 @@ pub fn archive_root(root: &Path) -> PathBuf {
 }
 
 pub fn raw_dir(root: &Path) -> PathBuf {
-    archive_root(root).join(RAW_DIR)
+    archive_root(root).join(AssetDir::Raw.name())
 }
 
 pub fn quarantine_dir(root: &Path) -> PathBuf {
@@ -84,7 +128,7 @@ pub fn ensure_root(root: &Path) -> Result<(), CoreError> {
 }
 
 pub fn raw_asset_path(digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
-    RelativeAssetPath::new(format!("{RAW_DIR}/{}", digest.hex())).map_err(CoreError::Contract)
+    AssetDir::Raw.relative_path(digest)
 }
 
 pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {

@@ -257,7 +257,10 @@ impl ChannelPlane {
         let channel_order_matches = match self.role {
             PlaneRole::Rgb => matches!(self.channel_order, ChannelOrder::Rgb | ChannelOrder::Bgr),
             PlaneRole::Gray => self.channel_order == ChannelOrder::Gray,
-            PlaneRole::Ir => matches!(self.channel_order, ChannelOrder::Gray | ChannelOrder::Ir),
+            PlaneRole::Ir => matches!(
+                self.channel_order,
+                ChannelOrder::Gray | ChannelOrder::Ir | ChannelOrder::Unknown
+            ),
             PlaneRole::RawOriginal => true,
         };
         if channel_order_matches {

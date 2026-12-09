@@ -2,8 +2,8 @@ use platenpus_contracts::{
     BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };
 use platenpus_core::{
-    ArchiveIssue, ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, append,
-    ingest_file, init,
+    ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, append, ingest_file,
+    init,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,6 @@ pub struct WorkedBox {
     pub root: PathBuf,
     pub front_sha: Sha256Digest,
     pub back_sha: Sha256Digest,
-    pub payload_sha: Sha256Digest,
 }
 
 pub const ICC_BYTES: &[u8] = b"icc-profile";
@@ -47,7 +46,6 @@ impl WorkedBox {
         let back = tiff_rgb(0x22, 0x40);
         let front_sha = digest_of(&front);
         let back_sha = digest_of(&back);
-        let payload_sha = digest_of(PAYLOAD_BYTES);
         write_file(&root, PREVIEW_PATH, PREVIEW_BYTES);
         let profile = root.join("incoming-profile.icc");
         std::fs::write(&profile, ICC_BYTES).expect("profile");
@@ -66,14 +64,13 @@ impl WorkedBox {
         }
         let _ = std::fs::remove_file(&profile);
         write_file(&root, PAYLOAD_PATH, PAYLOAD_BYTES);
-        for record in records(&front_sha, &back_sha, &payload_sha) {
+        for record in records(&front_sha, &back_sha, &digest_of(PAYLOAD_BYTES)) {
             append(&root, record).expect("append");
         }
         Self {
             root,
             front_sha,
             back_sha,
-            payload_sha,
         }
     }
 
@@ -83,18 +80,6 @@ impl WorkedBox {
 
     pub fn ok(&self) -> bool {
         self.report().ok
-    }
-
-    pub fn issues(&self) -> Vec<platenpus_core::IssueKind> {
-        self.report()
-            .issues
-            .into_iter()
-            .map(|issue| issue.kind)
-            .collect()
-    }
-
-    pub fn archive_issues(&self) -> Vec<ArchiveIssue> {
-        self.report().archive_issues
     }
 
     pub fn summary(&self) -> platenpus_core::ArchiveSummary {
@@ -119,26 +104,8 @@ impl WorkedBox {
         platenpus_core::entries(&self.root)
     }
 
-    pub fn anchor(&self) -> Sha256Digest {
-        self.entries()
-            .last()
-            .expect("anchor")
-            .entry_sha256()
-            .clone()
-    }
-
-    pub fn append(&self, record: LedgerRecord) -> Result<SealedReceipt, platenpus_core::CoreError> {
-        append(&self.root, record)
-    }
-
     pub fn repair(&self) -> Result<platenpus_core::RepairReceipt, platenpus_core::CoreError> {
         platenpus_core::repair_manifest(&self.root, None)
-    }
-
-    pub fn ingest(&self, name: &str, bytes: &[u8], capture_id: &str) -> Sha256Digest {
-        let receipt =
-            ingest_file(&self.root, ingest(&self.root, name, bytes, capture_id)).expect("ingest");
-        crate::captured(&receipt).channel_planes[0].sha256.clone()
     }
 
     pub fn raw(&self, digest: &Sha256Digest) -> PathBuf {
@@ -154,22 +121,7 @@ impl WorkedBox {
     }
 
     pub fn sealed(&self, entry: &LedgerEntry) {
-        let mut text = std::fs::read(self.ledger()).expect("ledger");
-        text.extend_from_slice(serde_json::to_string(entry).expect("entry").as_bytes());
-        text.push(b'\n');
-        std::fs::write(self.ledger(), &text).expect("sealed ledger");
-        let head = entry.entry_sha256().clone();
-        let count = text.iter().filter(|byte| **byte == b'\n').count();
-        std::fs::write(
-            self.manifest(),
-            serde_json::json!({
-                "format_version": 1,
-                "head_entry_sha256": head,
-                "record_count": count,
-            })
-            .to_string(),
-        )
-        .expect("manifest");
+        seal_into_root(&self.root, entry);
     }
 
     pub fn seal(&self, record: LedgerRecord) {
@@ -185,6 +137,25 @@ impl Drop for WorkedBox {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+pub fn seal_into_root(root: &Path, entry: &LedgerEntry) {
+    let ledger = root.join("archive/ledger.jsonl");
+    let mut text = std::fs::read(&ledger).expect("ledger");
+    text.extend_from_slice(serde_json::to_string(entry).expect("entry").as_bytes());
+    text.push(b'\n');
+    std::fs::write(&ledger, &text).expect("sealed ledger");
+    let count = text.iter().filter(|byte| **byte == b'\n').count();
+    std::fs::write(
+        root.join("archive/manifest.json"),
+        serde_json::json!({
+            "format_version": 1,
+            "head_entry_sha256": entry.entry_sha256(),
+            "record_count": count,
+        })
+        .to_string(),
+    )
+    .expect("manifest");
 }
 
 pub fn digest_of(bytes: &[u8]) -> Sha256Digest {
@@ -499,7 +470,9 @@ pub fn kinds(report: &platenpus_core::VerificationReport) -> Vec<&platenpus_core
     report.issues.iter().map(|issue| &issue.kind).collect()
 }
 
-pub fn archive_kinds(report: &platenpus_core::VerificationReport) -> Vec<&ArchiveIssue> {
+pub fn archive_kinds(
+    report: &platenpus_core::VerificationReport,
+) -> Vec<&platenpus_core::ArchiveIssue> {
     report.archive_issues.iter().collect()
 }
 
@@ -545,22 +518,17 @@ pub fn tamper(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("tamper");
 }
 
-pub fn read_only(path: &Path) {
-    set_mode(path, 0o444);
-}
-
-pub fn read_write(path: &Path) {
-    set_mode(path, 0o644);
-}
-
-#[cfg(unix)]
 pub fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
 }
-
-#[cfg(not(unix))]
-pub fn set_mode(_path: &Path, _mode: u32) {}
 
 pub fn ingest(root: &Path, name: &str, bytes: &[u8], capture_id: &str) -> IngestRequest {
     let source = root.join(name);

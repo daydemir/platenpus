@@ -23,7 +23,7 @@ pub use capture::{
     Transport,
 };
 pub use density::relative_optical_density;
-pub(crate) use density::validate_epsilon;
+pub(crate) use density::{validate_base_transmittance, validate_epsilon};
 pub use digest::Sha256Digest;
 pub use edtf::{EdtfDate, EdtfPrecision};
 pub use evaluation::{
