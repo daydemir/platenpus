@@ -312,20 +312,32 @@ pub enum ManifestState {
     Parsed(ArchiveManifest),
 }
 
+#[derive(Debug, Deserialize)]
+struct ManifestVersionProbe {
+    format_version: u32,
+}
+
 pub fn read_manifest_state(root: &Path) -> ManifestState {
-    let manifest: ArchiveManifest = match fsx::read_json(&fsx::manifest_path(root)) {
-        Ok(manifest) => manifest,
+    let bytes = match fsx::read_bytes(&fsx::manifest_path(root)) {
+        Ok(bytes) => bytes,
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             return ManifestState::Missing;
         }
         Err(error) => return ManifestState::Unreadable(error.to_string()),
     };
-    match manifest.format_version {
-        MANIFEST_FORMAT_VERSION => ManifestState::Parsed(manifest),
-        found => ManifestState::UnsupportedVersion {
-            found,
+    let probe: ManifestVersionProbe = match serde_json::from_slice(&bytes) {
+        Ok(probe) => probe,
+        Err(error) => return ManifestState::Unreadable(error.to_string()),
+    };
+    if probe.format_version != MANIFEST_FORMAT_VERSION {
+        return ManifestState::UnsupportedVersion {
+            found: probe.format_version,
             expected: MANIFEST_FORMAT_VERSION,
-        },
+        };
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(manifest) => ManifestState::Parsed(manifest),
+        Err(error) => ManifestState::Unreadable(error.to_string()),
     }
 }
 
@@ -580,6 +592,9 @@ fn chain_line(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CHAIN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn geometry(id: &str, revision: u32) -> LedgerRecord {
         let text = json!({
@@ -618,27 +633,23 @@ mod tests {
     }
 
     fn chain(lines: &[String]) -> Chain {
-        let mut encoded = Vec::new();
-        let mut previous: Option<Sha256Digest> = None;
-        let mut anchored = true;
-        for (index, line) in lines.iter().enumerate() {
-            let parsed = serde_json::from_str::<LedgerEntry>(line).map_err(|_| ());
-            let chained = chain_line(
-                index + 1,
-                index as u64 * 16,
-                true,
-                parsed,
-                anchored,
-                &mut previous,
-            );
-            anchored = matches!(chained.outcome, LineOutcome::Parsed { .. });
-            encoded.push(chained);
-        }
-        Chain {
-            lines: encoded,
-            manifest: ManifestState::Parsed(ArchiveManifest::from_hashes(&[])),
-            fragment: None,
-        }
+        let dir = std::env::temp_dir().join(format!(
+            "platenpus-ledger-chain-{}-{}",
+            std::process::id(),
+            CHAIN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("archive")).expect("scratch");
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(dir.join("archive/ledger.jsonl"), text).expect("ledger");
+        fsx::write_json_atomic(
+            &dir.join("archive/manifest.json"),
+            &ArchiveManifest::default(),
+        )
+        .expect("manifest");
+        let rebuilt = read_chain(&dir).expect("chain");
+        let _ = std::fs::remove_dir_all(&dir);
+        rebuilt
     }
 
     fn sealed(previous: Option<Sha256Digest>, record: LedgerRecord) -> (String, Sha256Digest) {

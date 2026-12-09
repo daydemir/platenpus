@@ -6,8 +6,8 @@ use platenpus_contracts::{
     relative_optical_density,
 };
 use platenpus_core::{
-    AppendReceipt, ArchiveIssue, CoreError, ErrorKind, IngestRequest, LedgerRecord, append,
-    ingest_file, init, repair_manifest, status, verify,
+    ArchiveIssue, CoreError, ErrorKind, IngestRequest, LedgerRecord, append, ingest_file, init,
+    repair_manifest, status, verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -90,13 +90,6 @@ struct DensityOutput {
     relative_optical_density: f64,
 }
 
-#[derive(Serialize)]
-struct SealedReceipt<'a> {
-    entry_sha256: &'a Sha256Digest,
-    sequence: usize,
-    record: Box<serde_json::value::RawValue>,
-}
-
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error(transparent)]
@@ -135,10 +128,7 @@ impl ErrorOutput<'_> {
     }
 
     fn report(&self) -> ExitCode {
-        match serde_json::to_string(self) {
-            Ok(text) => eprintln!("{text}"),
-            Err(error) => eprintln!("{}: {error}", self.message),
-        }
+        let _ = serde_json::to_writer(std::io::stderr(), self);
         ExitCode::FAILURE
     }
 }
@@ -168,14 +158,6 @@ fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
     let text = serde_json::to_string_pretty(value).map_err(CoreError::Json)?;
     println!("{text}");
     Ok(())
-}
-
-fn sealed_receipt(receipt: &AppendReceipt) -> SealedReceipt<'_> {
-    SealedReceipt {
-        entry_sha256: receipt.entry_sha256(),
-        sequence: receipt.sequence,
-        record: receipt.record_raw().to_owned(),
-    }
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
@@ -215,10 +197,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Append { record } => {
             let text =
                 std::fs::read_to_string(&record).map_err(|error| CoreError::io(&record, error))?;
-            emit(&sealed_receipt(&append(
-                root,
-                LedgerRecord::from_json(&text)?,
-            )?))
+            emit(&append(root, LedgerRecord::from_json(&text)?)?)
         }
         Command::Density {
             transmittance,

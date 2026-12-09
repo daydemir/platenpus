@@ -264,8 +264,9 @@ impl ChannelPlane {
     pub fn validate(&self) -> Result<(), ContractError> {
         require_text(&self.original_filename, "channel_planes.original_filename")?;
         let channel_order_matches = match self.role {
-            PlaneRole::Rgb => self.channel_order == ChannelOrder::Rgb,
-            PlaneRole::Gray | PlaneRole::Ir => self.channel_order == ChannelOrder::Gray,
+            PlaneRole::Rgb => matches!(self.channel_order, ChannelOrder::Rgb | ChannelOrder::Bgr),
+            PlaneRole::Gray => self.channel_order == ChannelOrder::Gray,
+            PlaneRole::Ir => matches!(self.channel_order, ChannelOrder::Gray | ChannelOrder::Ir),
             PlaneRole::RawOriginal => true,
         };
         if channel_order_matches {
@@ -432,12 +433,52 @@ mod tests {
             channel_planes: vec![ChannelPlane {
                 role: PlaneRole::Rgb,
                 channel_order: ChannelOrder::Rgb,
-                path: RelativeAssetPath::new("raw/a.tif").unwrap(),
+                path: RelativeAssetPath::new(format!("raw/{}", "1".repeat(64))).unwrap(),
                 original_filename: "a.tif".to_owned(),
                 sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
             }],
             completion_state: CompletionState::Completed,
             captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").unwrap(),
+        }
+    }
+
+    #[test]
+    fn every_channel_order_a_plane_role_can_carry_is_accepted() {
+        let base = capture().channel_planes[0].clone();
+        for (role, channel_order) in [
+            (PlaneRole::Rgb, ChannelOrder::Rgb),
+            (PlaneRole::Rgb, ChannelOrder::Bgr),
+            (PlaneRole::Gray, ChannelOrder::Gray),
+            (PlaneRole::Ir, ChannelOrder::Gray),
+            (PlaneRole::Ir, ChannelOrder::Ir),
+            (PlaneRole::RawOriginal, ChannelOrder::Unknown),
+        ] {
+            let mut plane = base.clone();
+            plane.role = role;
+            plane.channel_order = channel_order;
+            assert_eq!(plane.validate(), Ok(()), "{role:?}/{channel_order:?}");
+        }
+    }
+
+    #[test]
+    fn a_plane_role_never_carries_a_channel_order_from_another_role() {
+        let base = capture().channel_planes[0].clone();
+        for (role, channel_order) in [
+            (PlaneRole::Rgb, ChannelOrder::Gray),
+            (PlaneRole::Rgb, ChannelOrder::Ir),
+            (PlaneRole::Gray, ChannelOrder::Rgb),
+            (PlaneRole::Gray, ChannelOrder::Bgr),
+            (PlaneRole::Ir, ChannelOrder::Rgb),
+            (PlaneRole::Ir, ChannelOrder::Bgr),
+        ] {
+            let mut plane = base.clone();
+            plane.role = role;
+            plane.channel_order = channel_order;
+            assert_eq!(
+                plane.validate(),
+                Err(ContractError::FieldValueMismatch("channel_order")),
+                "{role:?}/{channel_order:?}"
+            );
         }
     }
 
@@ -494,7 +535,7 @@ mod tests {
         record.channel_planes.push(ChannelPlane {
             role: PlaneRole::Ir,
             channel_order: ChannelOrder::Gray,
-            path: RelativeAssetPath::new("raw/ir.tif").unwrap(),
+            path: RelativeAssetPath::new(format!("raw/{}", "2".repeat(64))).unwrap(),
             original_filename: "ir.tif".to_owned(),
             sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
         });

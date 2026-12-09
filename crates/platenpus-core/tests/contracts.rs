@@ -3,7 +3,7 @@ use platenpus_contracts::{
     ItemGeometryRecord, RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{LedgerRecord, append, entries, ingest_file, verify};
-use platenpus_fixtures::{WorkedBox, digest_of, ingest};
+use platenpus_fixtures::{WorkedBox, captured, digest_of, ingest};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -276,22 +276,15 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
     let boxed = WorkedBox::seeded("ingest-none");
     let request = ingest(&boxed.root, "incoming.tif", b"abc", "cap_ingest_01");
     let receipt = ingest_file(&boxed.root, request).expect("ingest");
-    assert!(receipt.record.device.is_none());
-    assert!(receipt.record.dimensions_px.is_none());
-    assert!(receipt.record.actual_settings.is_none());
-    assert!(receipt.record.effective_bit_depth.is_none());
-    assert!(receipt.record.transfer_function.is_none());
-    assert!(
-        receipt.record.channel_planes[0]
-            .path
-            .as_str()
-            .starts_with("raw/")
-    );
-    assert_eq!(
-        receipt.record.channel_planes[0].original_filename,
-        "incoming.tif"
-    );
-    assert_eq!(receipt.record.channel_planes[0].sha256, digest_of(b"abc"));
+    let record = captured(&receipt);
+    assert!(record.device.is_none());
+    assert!(record.dimensions_px.is_none());
+    assert!(record.actual_settings.is_none());
+    assert!(record.effective_bit_depth.is_none());
+    assert!(record.transfer_function.is_none());
+    assert!(record.channel_planes[0].path.as_str().starts_with("raw/"));
+    assert_eq!(record.channel_planes[0].original_filename, "incoming.tif");
+    assert_eq!(record.channel_planes[0].sha256, digest_of(b"abc"));
     assert_eq!(receipt.sequence, 18);
     assert!(receipt.entry_sha256.as_str().starts_with("sha256:"));
     let report = verify(&boxed.root, None).expect("verify");

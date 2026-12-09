@@ -3,7 +3,7 @@ use platenpus_core::{
     ArchiveIssue, ArchiveManifest, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair,
     append, entries, ingest_file, init, repair_manifest, status, verify,
 };
-use platenpus_fixtures::{WorkedBox, digest_of, ingest, sandbox};
+use platenpus_fixtures::{WorkedBox, captured, digest_of, ingest, sandbox};
 use std::path::Path;
 
 fn rewrite_ledger(root: &Path, transform: impl FnOnce(Vec<String>) -> Vec<String>) {
@@ -257,13 +257,23 @@ fn stale_manifest_temp_does_not_brick_later_writes() {
     )
     .expect("ingest after stale temp");
     assert!(
-        receipt.record.channel_planes[0]
+        captured(&receipt).channel_planes[0]
             .path
             .as_str()
             .starts_with("raw/")
     );
-    assert!(verify(&boxed.root, None).expect("verify").ok);
     assert_eq!(status(&boxed.root).expect("status").capture_count, 3);
+    let report = verify(&boxed.root, None).expect("verify");
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::OrphanAsset {
+            path: platenpus_contracts::RelativeAssetPath::new(".manifest.json.9999.0.tmp")
+                .expect("path"),
+        }]
+    );
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
+    assert_eq!(repaired.quarantined_assets.len(), 1);
+    assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
 #[test]
@@ -1399,27 +1409,29 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
         ingest(&boxed.root, "scan.tif", b"abc", "cap_ingest_01"),
     )
     .expect("ingest");
+    let first_record = captured(&first);
     assert_eq!(
-        first.record.channel_planes[0].sha256.as_str(),
+        first_record.channel_planes[0].sha256.as_str(),
         "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(
-        first.record.channel_planes[0].path.as_str(),
+        first_record.channel_planes[0].path.as_str(),
         "raw/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    assert_eq!(first.record.channel_planes[0].original_filename, "scan.tif");
+    assert_eq!(first_record.channel_planes[0].original_filename, "scan.tif");
     let twin = ingest_file(
         &boxed.root,
         ingest(&boxed.root, "scan.tif", b"different bytes", "cap_ingest_02"),
     )
     .expect("second ingest");
+    let twin_record = captured(&twin);
     assert_ne!(
-        twin.record.channel_planes[0].path,
-        first.record.channel_planes[0].path
+        twin_record.channel_planes[0].path,
+        first_record.channel_planes[0].path
     );
     assert_eq!(
-        twin.record.channel_planes[0].original_filename,
-        first.record.channel_planes[0].original_filename
+        twin_record.channel_planes[0].original_filename,
+        first_record.channel_planes[0].original_filename
     );
     let retried = ingest_file(
         &boxed.root,
@@ -1428,7 +1440,7 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
     .expect("idempotent retry after a lost ack");
     assert_eq!(retried.entry_sha256, first.entry_sha256);
     assert_eq!(retried.sequence, first.sequence);
-    assert_eq!(retried.record, first.record);
+    assert_eq!(retried.record.get(), first.record.get());
     assert!(matches!(
         ingest_file(
             &boxed.root,
@@ -1463,8 +1475,8 @@ fn identical_bytes_under_a_new_capture_id_are_deduplicated() {
     )
     .expect("second");
     assert_eq!(
-        first.record.channel_planes[0].path,
-        second.record.channel_planes[0].path
+        captured(&first).channel_planes[0].path,
+        captured(&second).channel_planes[0].path
     );
     assert_eq!(
         std::fs::read_dir(boxed.root.join("archive/raw"))
@@ -1581,7 +1593,7 @@ fn unreadable_raw_directory_is_reported_separately() {
         report
             .archive_issues
             .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::RawDirUnreadable { .. }))
+            .any(|issue| matches!(issue, ArchiveIssue::ArchiveUnreadable { .. }))
     );
     assert!(!report.archive_issues.iter().any(|issue| matches!(
         issue,
@@ -1680,8 +1692,9 @@ fn concurrent_init_yields_exactly_one_archive() {
 fn append_rejects_a_capture_whose_asset_is_missing_on_disk() {
     let boxed = WorkedBox::seeded("append-missing-asset");
     let mut capture = capture_json(&boxed, "cap_absent_01");
-    capture["channel_planes"][0]["path"] = serde_json::json!("raw/never-written.tif");
     let digest = Sha256Digest::from_hex(&"b".repeat(64)).expect("digest");
+    capture["channel_planes"][0]["path"] =
+        serde_json::json!(platenpus_fixtures::asset_path(&digest));
     capture["channel_planes"][0]["sha256"] = serde_json::json!(digest);
     assert!(matches!(
         append(
@@ -1699,7 +1712,14 @@ fn append_rejects_a_capture_whose_asset_hash_is_wrong_on_disk() {
     let boxed = WorkedBox::seeded("append-wrong-asset");
     let mut capture = capture_json(&boxed, "cap_wrong_01");
     let digest = Sha256Digest::from_hex(&"c".repeat(64)).expect("digest");
+    capture["channel_planes"][0]["path"] =
+        serde_json::json!(platenpus_fixtures::asset_path(&digest));
     capture["channel_planes"][0]["sha256"] = serde_json::json!(digest);
+    let mismatched = boxed
+        .root
+        .join("archive")
+        .join(platenpus_fixtures::asset_path(&digest));
+    std::fs::write(&mismatched, b"bytes that never hash to their address").expect("stale asset");
     assert!(matches!(
         append(
             &boxed.root,
@@ -1707,6 +1727,7 @@ fn append_rejects_a_capture_whose_asset_hash_is_wrong_on_disk() {
         ),
         Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
     ));
+    std::fs::remove_file(&mismatched).expect("remove stale asset");
     assert_eq!(entries(&boxed.root).expect("entries").len(), 17);
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
@@ -1778,7 +1799,7 @@ fn same_pid_stale_temp_files_never_brick_writes() {
         ingest(&boxed.root, "stale.tif", b"same-pid-payload", "cap_stale"),
     )
     .expect("ingest after stale temps");
-    assert_eq!(receipt.record.channel_planes[0].sha256, digest);
+    assert_eq!(captured(&receipt).channel_planes[0].sha256, digest);
     assert_eq!(
         std::fs::read(boxed.raw(&digest)).expect("asset"),
         b"same-pid-payload"
@@ -1791,10 +1812,10 @@ fn same_pid_stale_temp_files_never_brick_writes() {
             .iter()
             .filter(|issue| matches!(issue, ArchiveIssue::OrphanAsset { .. }))
             .count(),
-        8
+        16
     );
     let repaired = repair_manifest(&boxed.root, None).expect("repair");
-    assert_eq!(repaired.quarantined_assets.len(), 8);
+    assert_eq!(repaired.quarantined_assets.len(), 16);
     assert!(verify(&boxed.root, None).expect("verify").ok);
     assert_eq!(status(&boxed.root).expect("status").capture_count, 3);
 }
@@ -1905,15 +1926,25 @@ fn ingest_capture(
     name: &str,
     bytes: &[u8],
     id: &str,
-) -> platenpus_core::IngestReceipt {
+) -> platenpus_core::SealedReceipt {
     ingest_file(boxed.root.as_path(), ingest(&boxed.root, name, bytes, id)).expect("ingest")
 }
 
 #[test]
 fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
     let boxed = WorkedBox::seeded("ingest-chain");
-    let front = ingest_capture(&boxed, "front.tif", b"pair-front-bytes", "cap_paired_front");
-    let back = ingest_capture(&boxed, "back.tif", b"pair-back-bytes", "cap_paired_back");
+    let front = captured(&ingest_capture(
+        &boxed,
+        "front.tif",
+        b"pair-front-bytes",
+        "cap_paired_front",
+    ));
+    let back = captured(&ingest_capture(
+        &boxed,
+        "back.tif",
+        b"pair-back-bytes",
+        "cap_paired_back",
+    ));
     let geometry = serde_json::json!({
         "schema_version": "item_geometry.v1",
         "id": "geom_ingest_rev1",
@@ -1924,7 +1955,7 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
         "sequence_index": 1,
         "front_region": {
             "capture_id": "cap_paired_front",
-            "capture_sha256": front.record.channel_planes[0].sha256,
+            "capture_sha256": front.channel_planes[0].sha256,
             "coordinate_space": "source_raw",
             "polygon_px": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
             "rotation_deg": 0.0,
@@ -1935,7 +1966,7 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
         "back_association": {
             "status": "paired_confirmed",
             "capture_id": "cap_paired_back",
-            "capture_sha256": back.record.channel_planes[0].sha256,
+            "capture_sha256": back.channel_planes[0].sha256,
             "polygon_px": null,
             "rotation_deg": null,
             "pair_confidence": 1.0,
@@ -1959,7 +1990,7 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
         "immutable_original_ref": {
             "capture_id": "cap_paired_front",
             "item_geometry_revision": 1,
-            "rgb_sha256": front.record.channel_planes[0].sha256,
+            "rgb_sha256": front.channel_planes[0].sha256,
             "ir_sha256": null,
         },
         "working_space": "linear_display_p3",
@@ -2345,7 +2376,7 @@ fn repair_manifest_never_quarantines_a_non_plane_reference_under_raw() {
 fn ingest_retry_rejects_a_settled_capture_whose_raw_file_was_deleted() {
     let boxed = WorkedBox::seeded("settled-deleted");
     let receipt = ingest_capture(&boxed, "settled.tif", b"settled-payload", "cap_settled");
-    std::fs::remove_file(boxed.raw(&receipt.record.channel_planes[0].sha256)).expect("remove");
+    std::fs::remove_file(boxed.raw(&captured(&receipt).channel_planes[0].sha256)).expect("remove");
     let retried = ingest_file(
         &boxed.root,
         ingest(
@@ -2550,7 +2581,7 @@ fn conflicting_same_capture_retry_is_rejected() {
         ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict"),
     )
     .expect("identical retry");
-    assert_eq!(replay.record.id.as_str(), "cap_settled_conflict");
+    assert_eq!(captured(&replay).id.as_str(), "cap_settled_conflict");
 }
 
 #[test]
@@ -2606,12 +2637,12 @@ fn identical_bytes_with_different_extensions_deduplicate_to_one_raw_file() {
     let a = ingest_capture(&boxed, "a.tif", b"same-bytes-two-names", "cap_ext_a");
     let b = ingest_capture(&boxed, "b.tiff", b"same-bytes-two-names", "cap_ext_b");
     assert_eq!(
-        a.record.channel_planes[0].path,
-        b.record.channel_planes[0].path
+        captured(&a).channel_planes[0].path,
+        captured(&b).channel_planes[0].path
     );
-    assert_eq!(a.record.channel_planes[0].original_filename, "a.tif");
-    assert_eq!(b.record.channel_planes[0].original_filename, "b.tiff");
-    let path = a.record.channel_planes[0].path.as_str();
+    assert_eq!(captured(&a).channel_planes[0].original_filename, "a.tif");
+    assert_eq!(captured(&b).channel_planes[0].original_filename, "b.tiff");
+    let path = captured(&a).channel_planes[0].path.as_str().to_owned();
     assert!(path.starts_with("raw/") && !path.contains('.'), "{path}");
     assert_eq!(
         std::fs::read_dir(boxed.root.join("archive/raw"))
@@ -2626,9 +2657,10 @@ fn identical_bytes_with_different_extensions_deduplicate_to_one_raw_file() {
 fn an_extensionless_source_ingests_into_a_digest_only_path() {
     let boxed = WorkedBox::seeded("ingest-extensionless");
     let receipt = ingest_capture(&boxed, "scan", b"no-extension-bytes", "cap_no_extension");
-    assert_eq!(receipt.record.channel_planes[0].original_filename, "scan");
+    let record = captured(&receipt);
+    assert_eq!(record.channel_planes[0].original_filename, "scan");
     assert_eq!(
-        receipt.record.channel_planes[0].path.as_str(),
+        record.channel_planes[0].path.as_str(),
         format!("raw/{}", digest_of(b"no-extension-bytes").hex())
     );
     assert!(verify(&boxed.root, None).expect("verify").ok);
@@ -2707,4 +2739,219 @@ fn a_ledger_write_failure_after_staging_leaves_a_quarantinable_orphan() {
     );
     assert!(!boxed.root.join("archive").join(&orphan).exists());
     assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn a_future_manifest_version_is_refused_before_strict_parsing() {
+    let boxed = WorkedBox::seeded("manifest-probe");
+    let anchor = known_anchor(&boxed.root);
+    let manifest = stored_manifest(&boxed.root);
+    std::fs::write(
+        boxed.manifest(),
+        serde_json::json!({
+            "format_version": 2,
+            "head_entry_sha256": manifest.head_entry_sha256,
+            "record_count": manifest.record_count,
+            "future_field": true,
+        })
+        .to_string(),
+    )
+    .expect("manifest");
+    let before = std::fs::read(boxed.manifest()).expect("manifest");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        report.archive_issues,
+        [ArchiveIssue::ManifestVersionUnsupported {
+            found: 2,
+            expected: 1
+        }]
+    );
+    assert!(matches!(
+        repair_manifest(&boxed.root, Some(anchor)),
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported {
+                found: 2,
+                expected: 1
+            }
+        ))
+    ));
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), before);
+}
+
+#[test]
+fn append_retries_idempotently_and_rejects_a_conflicting_payload() {
+    let boxed = WorkedBox::seeded("append-idempotent");
+    let geometry = platenpus_fixtures::geometry("geom_idem_rev1", 1, "item_idem", &boxed.front_sha);
+    let first = append(
+        &boxed.root,
+        LedgerRecord::from_json(&geometry).expect("geometry"),
+    )
+    .expect("append");
+    let retried = append(
+        &boxed.root,
+        LedgerRecord::from_json(&geometry).expect("geometry"),
+    )
+    .expect("idempotent retry after a lost ack");
+    assert_eq!(retried, first);
+    assert_eq!(retried.sequence, 18);
+    let conflicting =
+        platenpus_fixtures::geometry("geom_idem_rev1", 1, "item_other", &boxed.front_sha);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&conflicting).expect("geometry")
+        ),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), 18);
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn a_hand_placed_plane_path_is_refused_and_never_becomes_an_orphan() {
+    let boxed = WorkedBox::seeded("plane-addressing");
+    std::fs::write(
+        boxed.root.join("archive/raw/hand_placed.tif"),
+        b"hand bytes",
+    )
+    .expect("place");
+    let mut capture = capture_json(&boxed, "cap_hand_placed");
+    capture["channel_planes"][0]["path"] = serde_json::json!("raw/hand_placed.tif");
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&capture.to_string()).expect("capture")
+        ),
+        Err(CoreError::Invariant(
+            IssueKind::NonContentAddressedPlane { .. }
+        ))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), 17);
+    assert!(boxed.root.join("archive/raw/hand_placed.tif").is_file());
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
+    assert_eq!(repaired.quarantined_assets.len(), 1);
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn verify_reports_a_non_content_addressed_plane_sealed_into_the_ledger() {
+    let boxed = WorkedBox::seeded("plane-sealed");
+    let mut capture = capture_json(&boxed, "cap_plane_sealed");
+    capture["channel_planes"][0]["path"] =
+        serde_json::json!(platenpus_fixtures::asset_path(&boxed.back_sha));
+    let sealed = entries(&boxed.root)
+        .expect("entries")
+        .last()
+        .map(|entry| entry.entry_sha256().clone());
+    let entry = LedgerEntry::seal(
+        sealed,
+        LedgerRecord::from_json(&capture.to_string()).expect("capture"),
+    )
+    .expect("seal");
+    append_raw_line(&boxed.root, &entry);
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert!(
+        report.issues.iter().any(|issue| matches!(
+            issue.kind,
+            IssueKind::NonContentAddressedPlane { ref path }
+                if path.as_str() == platenpus_fixtures::asset_path(&boxed.back_sha)
+        )),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn an_unreferenced_sidecar_outside_raw_is_reported_and_quarantined() {
+    let boxed = WorkedBox::seeded("sidecar-orphan");
+    std::fs::write(
+        boxed.root.join("archive/preview/stale_sidecar.jpg"),
+        b"never referenced",
+    )
+    .expect("sidecar");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::OrphanAsset {
+            path: platenpus_contracts::RelativeAssetPath::new("preview/stale_sidecar.jpg")
+                .expect("path"),
+        }]
+    );
+    assert!(report.issues.is_empty());
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
+    assert_eq!(
+        repaired.quarantined_assets,
+        [
+            platenpus_contracts::RelativeAssetPath::new("quarantine/stale_sidecar.jpg")
+                .expect("path")
+        ]
+    );
+    assert!(
+        !boxed
+            .root
+            .join("archive/preview/stale_sidecar.jpg")
+            .exists()
+    );
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn a_subdirectory_inside_raw_is_an_unexpected_directory_that_blocks_repair() {
+    let boxed = WorkedBox::seeded("raw-subdir");
+    std::fs::create_dir_all(boxed.root.join("archive/raw/subdir")).expect("subdir");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::UnexpectedDirectory {
+            path: platenpus_contracts::RelativeAssetPath::new("raw/subdir").expect("path"),
+        }]
+    );
+    assert!(matches!(
+        repair_manifest(&boxed.root, None),
+        Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn an_empty_unexpected_archive_directory_is_refused_by_repair() {
+    let boxed = WorkedBox::seeded("empty-dir");
+    std::fs::create_dir_all(boxed.root.join("archive/scratch")).expect("scratch");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::UnexpectedDirectory {
+            path: platenpus_contracts::RelativeAssetPath::new("scratch").expect("path"),
+        }]
+    );
+    assert!(matches!(
+        repair_manifest(&boxed.root, None),
+        Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory { .. }))
+    ));
+    assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
+}
+
+#[test]
+fn quarantine_contents_are_never_audited_as_orphans() {
+    let boxed = WorkedBox::seeded("quarantine-ignored");
+    std::fs::create_dir_all(boxed.root.join("archive/quarantine")).expect("quarantine");
+    std::fs::write(
+        boxed.root.join("archive/quarantine/old_orphan.tif"),
+        b"already quarantined",
+    )
+    .expect("quarantined file");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(report.ok, "{report:?}");
+    assert!(
+        repair_manifest(&boxed.root, None)
+            .expect("repair")
+            .quarantined_assets
+            .is_empty()
+    );
 }

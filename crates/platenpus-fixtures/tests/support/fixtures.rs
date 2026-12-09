@@ -1,7 +1,7 @@
 use platenpus_contracts::{
-    BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
+    BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };
-use platenpus_core::{IngestRequest, LedgerRecord, append, init};
+use platenpus_core::{IngestRequest, LedgerRecord, SealedReceipt, append, init};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +75,10 @@ impl Drop for WorkedBox {
 
 pub fn digest_of(bytes: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(Sha256::digest(bytes).into())
+}
+
+pub fn captured(receipt: &SealedReceipt) -> CaptureRecord {
+    serde_json::from_str(receipt.record.get()).expect("capture record")
 }
 
 pub fn asset_path(digest: &Sha256Digest) -> String {

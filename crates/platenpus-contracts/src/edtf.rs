@@ -79,9 +79,7 @@ impl EdtfDate {
             precision,
         };
         if let Some(rest) = value.strip_suffix('X') {
-            fixed_digits(rest, 3)?
-                .checked_mul(10)
-                .ok_or_else(|| invalid(value))?;
+            fixed_digits(rest, 3)?;
             return Ok(build(EdtfPrecision::Decade));
         }
         if let Some(rest) = value.strip_suffix('~') {

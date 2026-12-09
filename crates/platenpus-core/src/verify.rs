@@ -56,6 +56,8 @@ pub enum IssueKind {
     DanglingConflict { assertion_id: RecordId },
     #[error("duplicate settled export: {attempt_id}")]
     DuplicateSettledExport { attempt_id: AttemptId },
+    #[error("plane path is not content addressed: {path}")]
+    NonContentAddressedPlane { path: RelativeAssetPath },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -95,8 +97,10 @@ pub enum ArchiveIssue {
     AnchorRequired,
     #[error("unreferenced archive asset: {path}")]
     OrphanAsset { path: RelativeAssetPath },
-    #[error("raw directory is unreadable: {detail}")]
-    RawDirUnreadable { detail: String },
+    #[error("unexpected archive directory: {path}")]
+    UnexpectedDirectory { path: RelativeAssetPath },
+    #[error("archive directory is unreadable: {detail}")]
+    ArchiveUnreadable { detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -194,6 +198,16 @@ impl LogicalAudit {
                         .entry(plane.role)
                         .or_default()
                         .insert(plane.sha256.clone());
+                    if !fsx::raw_asset_path(&plane.sha256)
+                        .is_ok_and(|expected| expected == plane.path)
+                    {
+                        issues.push(VerificationIssue::new(
+                            capture.id.clone(),
+                            IssueKind::NonContentAddressedPlane {
+                                path: plane.path.clone(),
+                            },
+                        ));
+                    }
                 }
                 self.capture_planes.insert(capture.id.clone(), planes);
                 self.capture_count += 1;
@@ -556,13 +570,20 @@ pub(crate) fn verify(
         check_assets(root, record, &mut issues);
     }
     issues.extend(audit.final_issues());
-    match orphans(root, &referenced_paths(records.iter().copied())) {
-        Ok(found) => archive_issues.extend(
-            found
-                .into_iter()
-                .map(|path| ArchiveIssue::OrphanAsset { path }),
-        ),
-        Err(error) => archive_issues.push(ArchiveIssue::RawDirUnreadable {
+    match stray_assets(root, &referenced_paths(records.iter().copied())) {
+        Ok(scan) => {
+            archive_issues.extend(
+                scan.orphans
+                    .into_iter()
+                    .map(|path| ArchiveIssue::OrphanAsset { path }),
+            );
+            archive_issues.extend(
+                scan.unexpected
+                    .into_iter()
+                    .map(|path| ArchiveIssue::UnexpectedDirectory { path }),
+            );
+        }
+        Err(error) => archive_issues.push(ArchiveIssue::ArchiveUnreadable {
             detail: error.to_string(),
         }),
     }
@@ -666,29 +687,100 @@ fn digest_issue(
     }
 }
 
-pub(crate) fn orphans(
+pub(crate) struct StrayScan {
+    pub orphans: Vec<RelativeAssetPath>,
+    pub unexpected: Vec<RelativeAssetPath>,
+}
+
+pub(crate) fn stray_assets(
     root: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-) -> Result<Vec<RelativeAssetPath>, CoreError> {
-    let raw = fsx::raw_dir(root);
-    let listing = match std::fs::read_dir(&raw) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(CoreError::io(&raw, source)),
+) -> Result<StrayScan, CoreError> {
+    let archive = fsx::archive_root(root);
+    let mut scan = StrayScan {
+        orphans: Vec::new(),
+        unexpected: Vec::new(),
     };
-    let mut found = Vec::new();
+    walk_archive(&archive, &archive, references, &mut scan)?;
+    scan.orphans.sort_unstable();
+    scan.unexpected.sort_unstable();
+    Ok(scan)
+}
+
+fn walk_archive(
+    archive: &Path,
+    directory: &Path,
+    references: &BTreeSet<RelativeAssetPath>,
+    scan: &mut StrayScan,
+) -> Result<(), CoreError> {
+    let listing = match std::fs::read_dir(directory) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(CoreError::io(directory, source)),
+    };
     for entry in listing {
-        let entry = entry.map_err(|source| CoreError::io(&raw, source))?;
-        let path = RelativeAssetPath::new(format!(
-            "{}/{}",
-            fsx::RAW_DIR,
-            fsx::file_name_str(&entry.path())?
-        ))
-        .map_err(CoreError::Contract)?;
-        if !references.contains(&path) {
-            found.push(path);
+        let entry = entry.map_err(|source| CoreError::io(directory, source))?;
+        let path = entry.path();
+        let relative = relative_path(archive, &path)?;
+        let is_dir = entry
+            .file_type()
+            .map_err(|source| CoreError::io(&path, source))?
+            .is_dir();
+        if is_dir {
+            if relative.as_str() == fsx::QUARANTINE_DIR {
+                continue;
+            }
+            if classify_directory(&relative, &path)? {
+                scan.unexpected.push(relative);
+            } else {
+                walk_archive(archive, &path, references, scan)?;
+            }
+        } else if !references.contains(&relative) && !is_archive_bookkeeping(&relative) {
+            scan.orphans.push(relative);
         }
     }
-    found.sort_unstable();
-    Ok(found)
+    Ok(())
+}
+
+fn classify_directory(relative: &RelativeAssetPath, path: &Path) -> Result<bool, CoreError> {
+    let text = relative.as_str();
+    let Some((parent, _)) = text.rsplit_once('/') else {
+        return Ok(!STANDARD_DIRS.contains(&text));
+    };
+    if parent == fsx::RAW_DIR {
+        return Ok(true);
+    }
+    let empty = std::fs::read_dir(path)
+        .map_err(|source| CoreError::io(path, source))?
+        .next()
+        .is_none();
+    Ok(empty)
+}
+
+const STANDARD_DIRS: [&str; 5] = [
+    fsx::RAW_DIR,
+    fsx::QUARANTINE_DIR,
+    "profiles",
+    "preview",
+    "export_spool",
+];
+
+fn relative_path(archive: &Path, path: &Path) -> Result<RelativeAssetPath, CoreError> {
+    let relative = path
+        .strip_prefix(archive)
+        .map_err(|_| CoreError::NonUtf8Path(path.to_path_buf()))?;
+    let segments = relative
+        .iter()
+        .map(|segment| {
+            segment
+                .to_str()
+                .ok_or_else(|| CoreError::NonUtf8Path(path.to_path_buf()))
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    RelativeAssetPath::new(segments.join("/")).map_err(CoreError::Contract)
+}
+
+fn is_archive_bookkeeping(relative: &RelativeAssetPath) -> bool {
+    let text = relative.as_str();
+    text == fsx::LEDGER_FILE || text == fsx::MANIFEST_FILE || text == fsx::LOCK_FILE
 }

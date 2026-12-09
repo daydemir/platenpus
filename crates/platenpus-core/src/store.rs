@@ -4,7 +4,7 @@ use platenpus_contracts::{
     ReceiptStatus, RecordId, RelativeAssetPath, Revision, Sha256Digest, UtcTimestamp,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -22,27 +22,29 @@ pub struct IngestRequest {
     pub producer_version: ProducerVersion,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AppendReceipt {
-    pub entry: LedgerEntry,
-    pub sequence: usize,
-}
-
-impl AppendReceipt {
-    pub fn entry_sha256(&self) -> &Sha256Digest {
-        self.entry.entry_sha256()
-    }
-
-    pub fn record_raw(&self) -> &serde_json::value::RawValue {
-        self.entry.record_raw()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct IngestReceipt {
-    pub record: CaptureRecord,
+#[derive(Debug, Clone, Serialize)]
+pub struct SealedReceipt {
     pub entry_sha256: Sha256Digest,
     pub sequence: usize,
+    pub record: Box<serde_json::value::RawValue>,
+}
+
+impl PartialEq for SealedReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry_sha256 == other.entry_sha256
+            && self.sequence == other.sequence
+            && self.record.get() == other.record.get()
+    }
+}
+
+impl SealedReceipt {
+    fn seal(sequence: usize, entry: &LedgerEntry) -> Self {
+        Self {
+            entry_sha256: entry.entry_sha256().clone(),
+            sequence,
+            record: entry.record_raw().to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -175,11 +177,14 @@ fn preflight(chain: &Chain) -> Result<(), CoreError> {
     }
 }
 
-pub fn append(root: &Path, record: LedgerRecord) -> Result<AppendReceipt, CoreError> {
+pub fn append(root: &Path, record: LedgerRecord) -> Result<SealedReceipt, CoreError> {
     let record = record.validated().map_err(CoreError::Contract)?;
     fsx::require(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
+    if let Some(receipt) = settled(root, &chain, &record)? {
+        return Ok(receipt);
+    }
     admit(&chain, &record)?;
     check_capture_assets(root, &record)?;
     commit_locked(root, &chain, record)
@@ -189,19 +194,38 @@ fn commit_locked(
     root: &Path,
     chain: &Chain,
     record: LedgerRecord,
-) -> Result<AppendReceipt, CoreError> {
-    let entry = LedgerEntry::seal(chain.hashes().last().cloned(), record)?;
-    fsx::append_line(&fsx::ledger_path(root), &serde_json::to_string(&entry)?)?;
+) -> Result<SealedReceipt, CoreError> {
     let mut sealed = chain.hashes();
+    let entry = LedgerEntry::seal(sealed.last().cloned(), record)?;
+    fsx::append_line(&fsx::ledger_path(root), &serde_json::to_string(&entry)?)?;
     sealed.push(entry.entry_sha256().clone());
     fsx::write_json_atomic(
         &fsx::manifest_path(root),
         &ArchiveManifest::from_hashes(&sealed),
     )?;
-    Ok(AppendReceipt {
-        sequence: sealed.len(),
-        entry,
-    })
+    Ok(SealedReceipt::seal(sealed.len(), &entry))
+}
+
+fn settled(
+    root: &Path,
+    chain: &Chain,
+    record: &LedgerRecord,
+) -> Result<Option<SealedReceipt>, CoreError> {
+    let raw = record.to_raw()?;
+    let prior = chain
+        .decoded()
+        .find(|(_, _, existing)| existing.id() == record.id());
+    let Some((sequence, entry, existing)) = prior else {
+        return Ok(None);
+    };
+    if entry.record_raw().get() != raw.get() {
+        return Err(CoreError::Invariant(IssueKind::DuplicateId));
+    }
+    existing.validate().map_err(CoreError::Contract)?;
+    if let Some(issue) = crate::verify::record_assets_issue(root, existing) {
+        return Err(CoreError::Invariant(issue));
+    }
+    Ok(Some(SealedReceipt::seal(sequence, entry)))
 }
 
 fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
@@ -233,12 +257,18 @@ pub fn repair_manifest(
     for record in &records {
         record.validate().map_err(CoreError::Contract)?;
     }
+    let references = crate::verify::referenced_paths(records.iter().copied());
+    let scan = crate::verify::stray_assets(root, &references)?;
+    if let Some(issue) = scan
+        .unexpected
+        .first()
+        .map(|path| ArchiveIssue::UnexpectedDirectory { path: path.clone() })
+    {
+        return Err(CoreError::Archive(issue));
+    }
+    let quarantined_assets = quarantine_orphans(root, &scan.orphans)?;
     let manifest = ArchiveManifest::from_hashes(&chain.hashes());
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
-    let quarantined_assets = quarantine_orphans(
-        root,
-        &crate::verify::referenced_paths(records.iter().copied()),
-    )?;
     Ok(RepairReceipt {
         manifest,
         ledger_action,
@@ -328,26 +358,23 @@ fn assert_repaired(chain: &Chain) -> Result<(), CoreError> {
 
 fn quarantine_orphans(
     root: &Path,
-    references: &BTreeSet<RelativeAssetPath>,
+    found: &[RelativeAssetPath],
 ) -> Result<Vec<RelativeAssetPath>, CoreError> {
-    let found = crate::verify::orphans(root, references)?;
     if found.is_empty() {
         return Ok(Vec::new());
     }
     let quarantine = fsx::quarantine_dir(root);
     fsx::ensure_dir(&quarantine)?;
     let mut quarantined = Vec::with_capacity(found.len());
-    for relative in &found {
+    for relative in found {
         let source = fsx::archive_root(root).join(relative.as_str());
         let moved = fsx::move_new(&source, &quarantine)?;
         quarantined.push(quarantine_relative(fsx::file_name_str(&moved)?)?);
     }
-    fsx::sync_dir(&quarantine)?;
-    fsx::sync_dir(&fsx::raw_dir(root))?;
     Ok(quarantined)
 }
 
-pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt, CoreError> {
+pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {
     fsx::require(root)?;
     let original_filename = fsx::file_name_str(&request.source_path)?.to_owned();
     let digest = fsx::hash_file(&request.source_path)?;
@@ -355,60 +382,14 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
     let record = capture_record(&request, &relative, &digest, &original_filename)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
-    if let Some(receipt) = settled_capture(root, &chain, &record)? {
+    let pending = LedgerRecord::Capture(Box::new(record));
+    if let Some(receipt) = settled(root, &chain, &pending)? {
         return Ok(receipt);
     }
-    admit(&chain, &LedgerRecord::Capture(Box::new(record.clone())))?;
+    admit(&chain, &pending)?;
     let asset = fsx::archive_root(root).join(relative.as_str());
     fsx::staged_asset(&asset, &request.source_path, &digest)?;
-    let appended = commit_locked(
-        root,
-        &chain,
-        LedgerRecord::Capture(Box::new(record.clone())),
-    )?;
-    Ok(IngestReceipt {
-        record,
-        entry_sha256: appended.entry.entry_sha256().clone(),
-        sequence: appended.sequence,
-    })
-}
-
-fn settled_capture(
-    root: &Path,
-    chain: &Chain,
-    record: &CaptureRecord,
-) -> Result<Option<IngestReceipt>, CoreError> {
-    let settled = chain
-        .decoded()
-        .find_map(|(position, entry, existing)| match existing {
-            LedgerRecord::Capture(prior) if prior.id == record.id => {
-                Some((position, entry, prior.as_ref()))
-            }
-            _ => None,
-        });
-    let Some((position, entry, prior)) = settled else {
-        return Ok(None);
-    };
-    prior.validate().map_err(CoreError::Contract)?;
-    if !same_capture(prior, record) {
-        return Err(CoreError::Invariant(IssueKind::DuplicateId));
-    }
-    if let Some(issue) =
-        crate::verify::record_assets_issue(root, &LedgerRecord::Capture(Box::new(prior.clone())))
-    {
-        return Err(CoreError::Invariant(issue));
-    }
-    Ok(Some(IngestReceipt {
-        record: prior.clone(),
-        entry_sha256: entry.entry_sha256().clone(),
-        sequence: position,
-    }))
-}
-
-fn same_capture(prior: &CaptureRecord, record: &CaptureRecord) -> bool {
-    let mut normalized = record.clone();
-    normalized.producer_version = prior.producer_version.clone();
-    *prior == normalized
+    commit_locked(root, &chain, pending)
 }
 
 fn capture_record(

@@ -748,6 +748,18 @@ fn stale_manifest_temp_does_not_brick_the_cli() {
     .expect("stale");
     let source = workspace.scan("incoming", "scan.tif", b"after-crash");
     workspace.value(&workspace.ingest_args(&source, "cap_after"));
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([{ "kind": "orphan_asset", "path": ".manifest.json.4242.0.tmp" }])
+    );
+    let repaired = workspace.value(&["repair-manifest"]);
+    assert_eq!(
+        repaired["quarantined_assets"],
+        serde_json::json!(["quarantine/.manifest.json.4242.0.tmp"])
+    );
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
@@ -1189,4 +1201,206 @@ fn append_rejects_a_logically_invalid_record_without_touching_the_ledger() {
     let rejected = workspace.fails(&["append", "--record", &unknown]);
     assert_eq!(rejected["error_kind"], "unknown_contract");
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn a_future_manifest_version_with_extra_fields_is_refused_without_writing() {
+    let workspace = Workspace::new("manifest-probe");
+    workspace.value(&["init"]);
+    let receipt = workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan.tif", b"probe-payload"),
+        "cap_probe",
+    ));
+    let anchor = receipt["entry_sha256"].as_str().expect("anchor").to_owned();
+    let manifest_path = workspace.archive().join("manifest.json");
+    let manifest = parse(&std::fs::read_to_string(&manifest_path).expect("manifest"));
+    std::fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "format_version": 2,
+            "head_entry_sha256": manifest["head_entry_sha256"],
+            "record_count": manifest["record_count"],
+            "future_field": true,
+        })
+        .to_string(),
+    )
+    .expect("future manifest");
+    let before = std::fs::read(&manifest_path).expect("manifest");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([
+            { "kind": "manifest_version_unsupported", "found": 2, "expected": 1 }
+        ])
+    );
+
+    let refused = workspace.fails(&["repair-manifest", "--anchor", &anchor]);
+    assert_eq!(
+        refused["archive_issue"]["kind"],
+        "manifest_version_unsupported"
+    );
+    assert_eq!(refused["archive_issue"]["found"], serde_json::json!(2));
+    assert_eq!(std::fs::read(&manifest_path).expect("manifest"), before);
+}
+
+#[test]
+fn append_retries_idempotently_after_a_lost_ack() {
+    let workspace = Workspace::new("append-idempotent");
+    workspace.value(&["init"]);
+    let receipt = workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan.tif", b"append-idempotent-payload"),
+        "cap_append_idem",
+    ));
+    let capture_sha = receipt["record"]["channel_planes"][0]["sha256"].clone();
+    let geometry = serde_json::json!({
+        "schema_version": "item_geometry.v1",
+        "id": "geom_idem_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-crop/0.1.0",
+        "logical_item_id": "item_idem",
+        "item_kind": "print",
+        "sequence_index": 1,
+        "front_region": {
+            "capture_id": "cap_append_idem",
+            "capture_sha256": capture_sha,
+            "coordinate_space": "source_raw",
+            "polygon_px": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            "rotation_deg": 0.0,
+            "source_to_canonical_3x3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "retained_border_intent": "tight_content",
+            "output_dimensions_px": null,
+        },
+        "back_association": {
+            "status": "none_captured",
+            "capture_id": null,
+            "capture_sha256": null,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "none",
+            "blank_back_detected": false,
+            "candidate_alternatives": [],
+        },
+        "review_state": "confirmed",
+    });
+    let path = workspace.record("idem.json", &geometry);
+    let first = workspace.value(&["append", "--record", &path]);
+    let retried = workspace.value(&["append", "--record", &path]);
+    assert_eq!(retried["entry_sha256"], first["entry_sha256"]);
+    assert_eq!(retried["sequence"], first["sequence"]);
+    assert_eq!(retried["record"], geometry);
+    assert_eq!(
+        count(&workspace.value(&["status"]), "logical_item_count"),
+        1
+    );
+
+    let mut conflicting = geometry;
+    conflicting["logical_item_id"] = serde_json::json!("item_other");
+    let conflict_path = workspace.record("idem_conflict.json", &conflicting);
+    let rejected = workspace.fails(&["append", "--record", &conflict_path]);
+    assert_eq!(rejected["error_kind"], "invariant");
+    assert_eq!(rejected["issue"]["kind"], "duplicate_id");
+    assert_eq!(
+        workspace.value(&["verify"])["records_checked"],
+        serde_json::json!(2)
+    );
+}
+
+#[test]
+fn a_hand_placed_plane_path_is_refused_and_never_write_path_addressed_bytes() {
+    let workspace = Workspace::new("plane-addressing");
+    workspace.value(&["init"]);
+    let receipt = workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan.tif", b"plane-address-payload"),
+        "cap_plane",
+    ));
+    let mut capture = receipt["record"].clone();
+    capture["id"] = serde_json::json!("cap_hand_placed");
+    capture["channel_planes"][0]["path"] = serde_json::json!("raw/hand_placed.tif");
+    std::fs::write(
+        workspace.archive().join("raw/hand_placed.tif"),
+        b"hand placed",
+    )
+    .expect("hand placed");
+
+    let rejected = workspace.fails(&[
+        "append",
+        "--record",
+        &workspace.record("hand.json", &capture),
+    ]);
+    assert_eq!(rejected["error_kind"], "invariant");
+    assert_eq!(rejected["issue"]["kind"], "non_content_addressed_plane");
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([{ "kind": "orphan_asset", "path": "raw/hand_placed.tif" }])
+    );
+    let repaired = workspace.value(&["repair-manifest"]);
+    assert_eq!(
+        repaired["quarantined_assets"],
+        serde_json::json!(["quarantine/hand_placed.tif"])
+    );
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn an_unreferenced_preview_sidecar_is_reported_and_quarantined() {
+    let workspace = Workspace::new("preview-orphan");
+    workspace.value(&["init"]);
+    std::fs::create_dir_all(workspace.archive().join("preview")).expect("preview");
+    std::fs::write(
+        workspace.archive().join("preview/stale_sidecar.jpg"),
+        b"never referenced",
+    )
+    .expect("sidecar");
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([{ "kind": "orphan_asset", "path": "preview/stale_sidecar.jpg" }])
+    );
+    let repaired = workspace.value(&["repair-manifest"]);
+    assert_eq!(
+        repaired["quarantined_assets"],
+        serde_json::json!(["quarantine/stale_sidecar.jpg"])
+    );
+    assert!(
+        !workspace
+            .archive()
+            .join("preview/stale_sidecar.jpg")
+            .exists()
+    );
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn a_subdirectory_inside_raw_is_unexpected_and_blocks_repair() {
+    let workspace = Workspace::new("raw-subdir");
+    workspace.value(&["init"]);
+    workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan.tif", b"raw-subdir-payload"),
+        "cap_subdir",
+    ));
+    std::fs::create_dir_all(workspace.archive().join("raw/subdir")).expect("subdir");
+    let manifest_path = workspace.archive().join("manifest.json");
+    let before = std::fs::read(&manifest_path).expect("manifest");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([{ "kind": "unexpected_directory", "path": "raw/subdir" }])
+    );
+
+    let refused = workspace.fails(&["repair-manifest"]);
+    assert_eq!(refused["archive_issue"]["kind"], "unexpected_directory");
+    assert_eq!(refused["archive_issue"]["path"], "raw/subdir");
+    assert_eq!(std::fs::read(&manifest_path).expect("manifest"), before);
 }

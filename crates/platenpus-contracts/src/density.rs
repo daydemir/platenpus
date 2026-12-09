@@ -5,10 +5,10 @@ pub fn relative_optical_density(
     base_transmittance: f64,
     epsilon: f64,
 ) -> Result<f64, ContractError> {
-    if !transmittance.is_finite() || transmittance < 0.0 {
+    if !transmittance.is_finite() || !(0.0..=1.0).contains(&transmittance) {
         return Err(ContractError::InvalidTransmittance);
     }
-    if !base_transmittance.is_finite() || base_transmittance <= 0.0 {
+    if !base_transmittance.is_finite() || base_transmittance <= 0.0 || base_transmittance > 1.0 {
         return Err(ContractError::InvalidBaseTransmittance);
     }
     if !epsilon.is_finite() || epsilon <= 0.0 {
@@ -44,10 +44,31 @@ mod tests {
 
     #[test]
     fn extreme_finite_inputs_never_overflow_the_ratio() {
-        let density = relative_optical_density(1e-308, 1e308, 1e-308).expect("finite density");
+        let density = relative_optical_density(1e-308, 1.0, 1e-308).expect("finite density");
         assert!(density.is_finite(), "{density}");
-        let opposite = relative_optical_density(1e308, 1e-308, 1e-308).expect("finite density");
-        assert!(opposite.is_finite(), "{opposite}");
+        assert_eq!(density, 308.0, "{density}");
+        let unit = relative_optical_density(1.0, 1e-308, 1e-308).expect("finite density");
+        assert!(unit.is_finite(), "{unit}");
+        assert_eq!(unit, -308.0, "{unit}");
+    }
+
+    #[test]
+    fn transmittance_outside_its_physical_domain_is_rejected() {
+        for transmittance in [1.0000001, 2.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                relative_optical_density(transmittance, 0.9, 1e-6),
+                Err(ContractError::InvalidTransmittance),
+                "{transmittance}"
+            );
+        }
+        for base in [1.0000001, 2.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                relative_optical_density(0.5, base, 1e-6),
+                Err(ContractError::InvalidBaseTransmittance),
+                "{base}"
+            );
+        }
+        assert!(relative_optical_density(1.0, 1.0, 1e-6).is_ok());
     }
 
     #[test]

@@ -140,7 +140,7 @@ fn suffixed(name: &str, index: usize) -> String {
     let stem = path
         .file_stem()
         .and_then(|value| value.to_str())
-        .map_or(name, |stem| stem);
+        .unwrap_or(name);
     match path.extension().and_then(|value| value.to_str()) {
         Some(extension) => format!("{stem}-{index}.{extension}"),
         None => format!("{stem}-{index}"),
@@ -186,14 +186,74 @@ pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
     loop {
         let candidate = dir.join(suffixed(&name, index));
         match fs::hard_link(source, &candidate) {
-            Ok(()) => {
-                fs::remove_file(source).map_err(|error| CoreError::io(source, error))?;
-                sync_dir(dir)?;
-                return Ok(candidate);
-            }
+            Ok(()) => return retire(source, dir, candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) if link_unavailable(&error) => {
+                return copy_new(source, dir, &name, index);
+            }
             Err(error) => return Err(CoreError::io(source, error)),
         }
+    }
+}
+
+fn link_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
+    )
+}
+
+fn retire(source: &Path, dir: &Path, candidate: PathBuf) -> Result<PathBuf, CoreError> {
+    sync_dir(dir)?;
+    fs::remove_file(source).map_err(|error| CoreError::io(source, error))?;
+    sync_dir(parent_of(source)?)?;
+    Ok(candidate)
+}
+
+fn copy_new(source: &Path, dir: &Path, name: &str, mut index: usize) -> Result<PathBuf, CoreError> {
+    loop {
+        let candidate = dir.join(suffixed(name, index));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => return stream_new(source, dir, candidate, &mut file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(source_error) => return Err(CoreError::io(&candidate, source_error)),
+        }
+    }
+}
+
+fn stream_new(
+    source: &Path,
+    dir: &Path,
+    candidate: PathBuf,
+    output: &mut File,
+) -> Result<PathBuf, CoreError> {
+    if let Err(error) = copy_stream(source, &candidate, output) {
+        discard(&candidate);
+        return Err(error);
+    }
+    retire(source, dir, candidate)
+}
+
+fn copy_stream(source: &Path, destination: &Path, output: &mut File) -> Result<(), CoreError> {
+    let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
+    let mut reader = BufReader::new(input);
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| CoreError::io(source, error))?;
+        if read == 0 {
+            return output
+                .sync_all()
+                .map_err(|error| CoreError::io(destination, error));
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| CoreError::io(destination, error))?;
     }
 }
 
@@ -303,7 +363,7 @@ pub fn append_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         .map_err(|source| CoreError::io(path, source))?;
     file.write_all(bytes)
         .map_err(|source| CoreError::io(path, source))?;
-    file.sync_data()
+    file.sync_all()
         .map_err(|source| CoreError::io(path, source))?;
     sync_dir(parent)
 }
@@ -376,10 +436,6 @@ pub fn read_ledger_text(path: &Path) -> Result<LedgerText, CoreError> {
     Ok(ledger)
 }
 
-pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, CoreError> {
-    serde_json::from_slice(&read_bytes(path)?).map_err(CoreError::Json)
-}
-
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(CoreError::Json)?;
     bytes.push(b'\n');
@@ -444,21 +500,24 @@ mod tests {
         path
     }
 
-    fn seed_stale_temps(dir: &Path, name: &str) -> u64 {
+    fn seed_stale_temps(dir: &Path, name: &str) -> Vec<PathBuf> {
         let pid = std::process::id();
         let start = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut seeded = Vec::new();
         for counter in start..start + 4 {
-            fs::write(dir.join(temp_name(name, pid, counter)), b"{stale").expect("stale");
+            let path = dir.join(temp_name(name, pid, counter));
+            fs::write(&path, b"{stale").expect("stale");
+            seeded.push(path);
         }
-        start
+        seeded
     }
 
-    fn assert_every_seeded_temp_was_skipped(start: u64) {
-        assert_eq!(
-            TEMP_COUNTER.load(Ordering::Relaxed),
-            start + 5,
-            "four stale temps must each be skipped before the fifth candidate"
-        );
+    fn assert_stale_temps_are_intact(seeded: &[PathBuf]) {
+        assert!(!seeded.is_empty());
+        for path in seeded {
+            assert!(path.is_file(), "stale temp must survive: {path:?}");
+            assert_eq!(fs::read(path).expect("stale"), b"{stale");
+        }
     }
 
     #[test]
@@ -475,10 +534,10 @@ mod tests {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("atomic");
         let target = dir.join("value.json");
-        let start = seed_stale_temps(&dir, "value.json");
+        let seeded = seed_stale_temps(&dir, "value.json");
         write_atomic(&target, b"fresh").expect("atomic write");
         assert_eq!(fs::read(&target).expect("target"), b"fresh");
-        assert_every_seeded_temp_was_skipped(start);
+        assert_stale_temps_are_intact(&seeded);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -490,10 +549,24 @@ mod tests {
         fs::write(&source, b"payload").expect("source");
         let digest = hash_file(&source).expect("digest");
         let destination = dir.join("payload.tif");
-        let start = seed_stale_temps(&dir, "payload.tif");
+        let seeded = seed_stale_temps(&dir, "payload.tif");
         staged_asset(&destination, &source, &digest).expect("staged");
         assert_eq!(fs::read(&destination).expect("destination"), b"payload");
-        assert_every_seeded_temp_was_skipped(start);
+        assert_stale_temps_are_intact(&seeded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_new_relocates_one_file_into_its_destination() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("move");
+        let source = dir.join("ledger-tail.bin");
+        fs::write(&source, b"tail-bytes").expect("source");
+        let destination_dir = dir.join("quarantine");
+        let moved = move_new(&source, &destination_dir).expect("move");
+        assert_eq!(moved, destination_dir.join("ledger-tail.bin"));
+        assert_eq!(fs::read(&moved).expect("moved"), b"tail-bytes");
+        assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
