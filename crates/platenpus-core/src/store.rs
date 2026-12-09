@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use crate::ledger::{ArchiveManifest, Chain, LedgerEntry, LedgerRecord, read_chain};
+use crate::ledger::{ArchiveManifest, Chain, LedgerEntry, LedgerRecord, ManifestState, read_chain};
 use crate::verify::{ArchiveIssue, IssueKind, LogicalAudit};
 use crate::{CoreError, VerificationReport, fsx};
 
@@ -29,7 +29,7 @@ pub struct IngestReceipt {
     pub sequence: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ArchiveSummary {
     pub archive_root: PathBuf,
     pub capture_count: usize,
@@ -69,14 +69,7 @@ pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
     fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::default())?;
     Ok(ArchiveSummary {
         archive_root: fsx::archive_root(root),
-        capture_count: 0,
-        logical_item_count: 0,
-        logical_item_ids: Vec::new(),
-        assertions_by_state: BTreeMap::new(),
-        export_receipts_by_status: BTreeMap::new(),
-        geometry_revisions_by_item: BTreeMap::new(),
-        preserved_blank_backs: 0,
-        evaluation_runs: 0,
+        ..ArchiveSummary::default()
     })
 }
 
@@ -157,18 +150,6 @@ fn preflight(chain: &Chain) -> Result<(), CoreError> {
     }
 }
 
-fn require_repairable(chain: &Chain) -> Result<(), CoreError> {
-    match chain.manifest_issue(true) {
-        None => Ok(()),
-        Some(
-            ArchiveIssue::ManifestBehindLedger { .. }
-            | ArchiveIssue::ManifestMissing
-            | ArchiveIssue::ManifestUnreadable { .. },
-        ) => Ok(()),
-        Some(issue) => Err(CoreError::Archive(issue)),
-    }
-}
-
 pub fn append(root: &Path, record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
     let record = record.validated().map_err(CoreError::Contract)?;
     fsx::require(root)?;
@@ -206,22 +187,22 @@ fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
 }
 
 fn check_capture_assets(root: &Path, record: &LedgerRecord) -> Result<(), CoreError> {
-    let issue = match record {
-        LedgerRecord::Capture(capture) => crate::verify::capture_assets_issue(root, capture),
-        _ => None,
-    };
-    match issue {
+    match crate::verify::record_assets_issue(root, record) {
         None => Ok(()),
         Some(issue) => Err(CoreError::Invariant(issue)),
     }
 }
 
-pub fn repair_manifest(root: &Path) -> Result<RepairReceipt, CoreError> {
+pub fn repair_manifest(
+    root: &Path,
+    anchor: Option<Sha256Digest>,
+) -> Result<RepairReceipt, CoreError> {
     fsx::require(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = read_chain(root)?;
-    require_repairable(&chain)?;
-    let ledger_action = repair_ledger(root, &chain)?;
+    let action = repairable_action(&chain)?;
+    verify_anchor(&chain, anchor.as_ref())?;
+    let ledger_action = apply_repair(root, action)?;
     let chain = read_chain(root)?;
     assert_repaired(&chain)?;
     let records = chain.records()?;
@@ -238,17 +219,63 @@ pub fn repair_manifest(root: &Path) -> Result<RepairReceipt, CoreError> {
     })
 }
 
-fn repair_ledger(root: &Path, chain: &Chain) -> Result<LedgerRepair, CoreError> {
-    let damage = chain.damage();
-    let byte_offset = match damage.as_slice() {
-        [] => return Ok(LedgerRepair::None),
-        [ArchiveIssue::UnterminatedLedgerTail { .. }] => {
-            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
-            return Ok(LedgerRepair::Terminated);
-        }
-        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => *byte_offset,
+fn verify_anchor(chain: &Chain, anchor: Option<&Sha256Digest>) -> Result<(), CoreError> {
+    let unanchored = matches!(
+        chain.manifest,
+        ManifestState::Missing | ManifestState::Unreadable(_)
+    ) && chain.depth() > 0;
+    match (unanchored, anchor) {
+        (true, None) => Err(CoreError::Archive(ArchiveIssue::AnchorRequired)),
+        (_, None) => Ok(()),
+        (_, Some(anchor)) => match chain.valid_hashes().contains(anchor) {
+            true => Ok(()),
+            false => Err(CoreError::Archive(ArchiveIssue::AnchorMissing {
+                anchor: anchor.clone(),
+            })),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerAction {
+    None,
+    Terminate,
+    Truncate { byte_offset: u64 },
+}
+
+fn repairable_action(chain: &Chain) -> Result<LedgerAction, CoreError> {
+    let action = match chain.damage().as_slice() {
+        [] => LedgerAction::None,
+        [ArchiveIssue::UnterminatedLedgerTail { .. }] => LedgerAction::Terminate,
+        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => LedgerAction::Truncate {
+            byte_offset: *byte_offset,
+        },
         [issue, ..] => return Err(CoreError::Archive(issue.clone())),
     };
+    let chain_valid = !matches!(action, LedgerAction::Truncate { .. });
+    match chain.manifest_issue(chain_valid) {
+        Some(
+            ArchiveIssue::ManifestBehindLedger { .. }
+            | ArchiveIssue::ManifestMissing
+            | ArchiveIssue::ManifestUnreadable { .. },
+        )
+        | None => Ok(action),
+        Some(issue) => Err(CoreError::Archive(issue)),
+    }
+}
+
+fn apply_repair(root: &Path, action: LedgerAction) -> Result<LedgerRepair, CoreError> {
+    match action {
+        LedgerAction::None => Ok(LedgerRepair::None),
+        LedgerAction::Terminate => {
+            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
+            Ok(LedgerRepair::Terminated)
+        }
+        LedgerAction::Truncate { byte_offset } => truncate_to(root, byte_offset),
+    }
+}
+
+fn truncate_to(root: &Path, byte_offset: u64) -> Result<LedgerRepair, CoreError> {
     let tail = fsx::read_tail(&fsx::ledger_path(root), byte_offset)?;
     let name = format!("ledger-tail-{byte_offset}.bin");
     let written = fsx::write_new(&fsx::quarantine_dir(root), &name, &tail)?;
@@ -339,7 +366,9 @@ fn settled_capture(
     if !same_capture(&prior, record) {
         return Err(CoreError::Invariant(IssueKind::DuplicateId));
     }
-    if let Some(issue) = crate::verify::capture_assets_issue(root, &prior) {
+    if let Some(issue) =
+        crate::verify::record_assets_issue(root, &LedgerRecord::Capture(prior.clone()))
+    {
         return Err(CoreError::Invariant(issue));
     }
     Ok(Some(IngestReceipt {
@@ -350,25 +379,9 @@ fn settled_capture(
 }
 
 fn same_capture(prior: &CaptureRecord, record: &CaptureRecord) -> bool {
-    let planes = |capture: &CaptureRecord| {
-        capture
-            .channel_planes
-            .iter()
-            .map(|plane| {
-                (
-                    plane.role,
-                    plane.path.clone(),
-                    plane.original_filename.clone(),
-                    plane.sha256.clone(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    prior.acquisition_kind == record.acquisition_kind
-        && prior.batch_id == record.batch_id
-        && prior.physical_side == record.physical_side
-        && prior.captured_at_utc == record.captured_at_utc
-        && planes(prior) == planes(record)
+    let mut normalized = record.clone();
+    normalized.producer_version = prior.producer_version.clone();
+    *prior == normalized
 }
 
 fn file_parts(source: &Path) -> Result<(String, String), CoreError> {
@@ -423,7 +436,11 @@ fn capture_record(
 }
 
 pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationReport, CoreError> {
-    fsx::require(root)?;
+    match fsx::ledger_state(root)? {
+        fsx::LedgerState::Present => {}
+        fsx::LedgerState::MissingInArchive => return Ok(crate::verify::ledger_missing()),
+        fsx::LedgerState::Absent => return Err(CoreError::NotInitialized(root.to_path_buf())),
+    }
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = read_chain(root)?;
     crate::verify::verify(root, &chain, anchor)

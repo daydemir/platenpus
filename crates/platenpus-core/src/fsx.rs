@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
+use crate::verify::ArchiveIssue;
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const RAW_DIR: &str = "raw";
@@ -150,6 +151,10 @@ fn suffixed(name: &str, index: usize) -> String {
     }
 }
 
+pub fn temp_name(name: &str, pid: u32, counter: u64) -> String {
+    format!(".{name}.{pid}.{counter}.tmp")
+}
+
 pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
     ensure_dir(dir)?;
     let mut index = 0;
@@ -200,7 +205,7 @@ fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
     let parent = parent_of(path)?;
     let name = file_name_str(path)?;
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id())))
+    Ok(parent.join(temp_name(name, std::process::id(), counter)))
 }
 
 fn create_temp(path: &Path) -> Result<(PathBuf, File), CoreError> {
@@ -381,16 +386,55 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     write_atomic(path, &bytes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerState {
+    Present,
+    MissingInArchive,
+    Absent,
+}
+
+pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
+    if ledger_path(root).is_file() {
+        return Ok(LedgerState::Present);
+    }
+    match archive_remnants(root)? {
+        true => Ok(LedgerState::MissingInArchive),
+        false => Ok(LedgerState::Absent),
+    }
+}
+
+fn archive_remnants(root: &Path) -> Result<bool, CoreError> {
+    if manifest_path(root).is_file() {
+        return Ok(true);
+    }
+    let raw = raw_dir(root);
+    let mut listing = match fs::read_dir(&raw) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(CoreError::io(&raw, source)),
+    };
+    match listing.next() {
+        Some(entry) => {
+            entry.map_err(|source| CoreError::io(&raw, source))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 pub fn require(root: &Path) -> Result<(), CoreError> {
-    match ledger_path(root).is_file() {
-        true => Ok(()),
-        false => Err(CoreError::NotInitialized(root.to_path_buf())),
+    match ledger_state(root)? {
+        LedgerState::Present => Ok(()),
+        LedgerState::MissingInArchive => Err(CoreError::Archive(ArchiveIssue::LedgerMissing)),
+        LedgerState::Absent => Err(CoreError::NotInitialized(root.to_path_buf())),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEMP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn scratch(label: &str) -> PathBuf {
         let path =
@@ -400,40 +444,56 @@ mod tests {
         path
     }
 
+    fn seed_stale_temps(dir: &Path, name: &str) -> u64 {
+        let pid = std::process::id();
+        let start = TEMP_COUNTER.load(Ordering::Relaxed);
+        for counter in start..start + 4 {
+            fs::write(dir.join(temp_name(name, pid, counter)), b"{stale").expect("stale");
+        }
+        start
+    }
+
+    fn assert_every_seeded_temp_was_skipped(start: u64) {
+        assert_eq!(
+            TEMP_COUNTER.load(Ordering::Relaxed),
+            start + 5,
+            "four stale temps must each be skipped before the fifth candidate"
+        );
+    }
+
+    #[test]
+    fn temp_name_encodes_pid_and_counter() {
+        assert_eq!(
+            temp_name("manifest.json", 4242, 7),
+            ".manifest.json.4242.7.tmp"
+        );
+        assert_eq!(temp_name("payload.tif", 1, 0), ".payload.tif.1.0.tmp");
+    }
+
     #[test]
     fn write_atomic_retries_past_a_stale_temp_with_its_own_pid() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("atomic");
         let target = dir.join("value.json");
-        let pid = std::process::id();
-        for counter in 0..6 {
-            fs::write(
-                dir.join(format!(".value.json.{pid}.{counter}.tmp")),
-                b"{stale",
-            )
-            .expect("stale");
-        }
+        let start = seed_stale_temps(&dir, "value.json");
         write_atomic(&target, b"fresh").expect("atomic write");
         assert_eq!(fs::read(&target).expect("target"), b"fresh");
+        assert_every_seeded_temp_was_skipped(start);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn staged_asset_retries_past_a_stale_temp_with_its_own_pid() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("asset");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
         let digest = hash_file(&source).expect("digest");
         let destination = dir.join("payload.tif");
-        let pid = std::process::id();
-        for counter in 0..6 {
-            fs::write(
-                dir.join(format!(".payload.tif.{pid}.{counter}.tmp")),
-                b"{stale",
-            )
-            .expect("stale");
-        }
+        let start = seed_stale_temps(&dir, "payload.tif");
         staged_asset(&destination, &source, &digest).expect("staged");
         assert_eq!(fs::read(&destination).expect("destination"), b"payload");
+        assert_every_seeded_temp_was_skipped(start);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -458,6 +518,7 @@ mod tests {
 
     #[test]
     fn stream_verified_refuses_a_mutated_source_without_leaving_a_destination() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("verify");
         let source = dir.join("source.tif");
         fs::write(&source, b"original").expect("source");

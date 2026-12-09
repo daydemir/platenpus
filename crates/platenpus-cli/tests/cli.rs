@@ -249,14 +249,22 @@ fn density_matches_film_physics() {
     let density = one["relative_optical_density"].as_f64().expect("density");
     assert!((density - 1.0).abs() < 1e-9);
     assert_eq!(one["epsilon"], serde_json::json!(1e-6));
-    let clear = workspace.value(&[
+    let (success, stdout, stderr) = workspace.invoke(&[
         "density",
         "--transmittance",
         "0.5",
         "--base-transmittance",
         "0.5",
     ]);
-    assert_eq!(clear["relative_optical_density"], serde_json::json!(0.0));
+    assert!(success, "{stdout} {stderr}");
+    assert!(
+        !stdout.contains("-0.0"),
+        "clear base must never print negative zero: {stdout}"
+    );
+    assert_eq!(
+        parse(&stdout)["relative_optical_density"],
+        serde_json::json!(0.0)
+    );
     workspace.fails(&[
         "density",
         "--transmittance",
@@ -775,4 +783,165 @@ fn verify_anchor_catches_a_rollback_with_a_rewritten_manifest() {
 
     let (success, report, _) = workspace.invoke(&["verify", "--anchor", &anchor]);
     assert!(success, "{report}");
+}
+
+#[test]
+fn tampered_preview_and_icc_sidecars_fail_verification_end_to_end() {
+    let boxed = platenpus_fixtures::WorkedBox::seeded("cli-sidecar-tamper");
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
+            .arg("--root")
+            .arg(&boxed.root)
+            .args(args)
+            .output()
+            .expect("run platenpus");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (success, report, _) = invoke(&["verify"]);
+    assert!(success, "{report}");
+
+    let preview = boxed
+        .root
+        .join("archive")
+        .join(platenpus_fixtures::PREVIEW_PATH);
+    std::fs::write(&preview, b"tampered-preview").expect("tamper preview");
+    let (success, report, _) = invoke(&["verify"]);
+    assert!(!success, "preview tamper must fail: {report}");
+    let value = parse(&report);
+    assert_eq!(value["issues"][0]["kind"]["kind"], "asset_hash_mismatch");
+    assert_eq!(
+        value["issues"][0]["kind"]["path"],
+        platenpus_fixtures::PREVIEW_PATH
+    );
+    std::fs::write(&preview, platenpus_fixtures::PREVIEW_BYTES).expect("restore preview");
+
+    let icc = boxed
+        .root
+        .join("archive")
+        .join(platenpus_fixtures::ICC_PATH);
+    std::fs::write(&icc, b"tampered-icc").expect("tamper icc");
+    let (success, report, _) = invoke(&["verify"]);
+    assert!(!success, "icc tamper must fail: {report}");
+    let value = parse(&report);
+    let mismatches: Vec<&Value> = value["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .filter(|issue| issue["kind"]["path"] == platenpus_fixtures::ICC_PATH)
+        .collect();
+    assert_eq!(mismatches.len(), 2);
+    for issue in mismatches {
+        assert_eq!(issue["kind"]["kind"], "asset_hash_mismatch");
+    }
+    std::fs::write(&icc, platenpus_fixtures::ICC_BYTES).expect("restore icc");
+    assert!(invoke(&["verify"]).0);
+}
+
+#[test]
+fn deleted_ledger_in_a_live_archive_reports_ledger_missing() {
+    let workspace = Workspace::new("ledger-missing");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"ledger-missing-payload");
+    workspace.value(&workspace.ingest_args(&source, "cap_ledger_missing"));
+    std::fs::remove_file(workspace.archive().join("ledger.jsonl")).expect("remove ledger");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(
+        value["archive_issues"],
+        serde_json::json!([{ "kind": "ledger_missing" }])
+    );
+    let status = workspace.fails(&["status"]);
+    assert_eq!(status["error_kind"], "archive");
+    assert_eq!(status["archive_issue"]["kind"], "ledger_missing");
+    let repaired = workspace.fails(&["repair-manifest"]);
+    assert_eq!(repaired["archive_issue"]["kind"], "ledger_missing");
+}
+
+#[test]
+fn repair_manifest_requires_a_known_anchor_for_a_missing_manifest() {
+    let workspace = Workspace::new("repair-anchor");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"anchor-repair-payload");
+    let receipt = workspace.value(&workspace.ingest_args(&source, "cap_anchor_repair"));
+    let anchor = receipt["entry_sha256"].as_str().expect("anchor").to_owned();
+    let manifest_path = workspace.archive().join("manifest.json");
+
+    std::fs::remove_file(&manifest_path).expect("remove manifest");
+    let required = workspace.fails(&["repair-manifest"]);
+    assert_eq!(required["archive_issue"]["kind"], "anchor_required");
+    let unknown = workspace.fails(&[
+        "repair-manifest",
+        "--anchor",
+        &format!("sha256:{}", "d".repeat(64)),
+    ]);
+    assert_eq!(unknown["archive_issue"]["kind"], "anchor_missing");
+    assert!(!manifest_path.exists());
+
+    let repaired = workspace.value(&["repair-manifest", "--anchor", &anchor]);
+    assert_eq!(repaired["manifest"]["record_count"], serde_json::json!(1));
+    assert!(workspace.value(&["verify"])["ok"].as_bool().expect("ok"));
+
+    std::fs::write(&manifest_path, b"{not json").expect("corrupt manifest");
+    let unreadable = workspace.fails(&["repair-manifest"]);
+    assert_eq!(unreadable["archive_issue"]["kind"], "anchor_required");
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("manifest"),
+        b"{not json"
+    );
+    workspace.value(&["repair-manifest", "--anchor", &anchor]);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn terminated_tampered_entry_is_a_chain_mismatch_and_is_never_truncated() {
+    let workspace = Workspace::new("chain-mismatch");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"chain-mismatch-payload");
+    workspace.value(&workspace.ingest_args(&source, "cap_chain_mismatch"));
+    let ledger = workspace.archive().join("ledger.jsonl");
+
+    let previous = platenpus_core::entries(&workspace.root)
+        .expect("entries")
+        .last()
+        .map(|entry| entry.entry_sha256.clone());
+    let record = LedgerRecord::from_json(&platenpus_fixtures::geometry(
+        "geom_chain_mismatch_rev1",
+        1,
+        "item_chain_mismatch",
+        &Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+    ))
+    .expect("geometry");
+    let sealed = LedgerEntry::seal(previous, record).expect("seal");
+    let forged = LedgerEntry {
+        prev_entry_sha256: sealed.prev_entry_sha256,
+        entry_sha256: Sha256Digest::from_hex(&"b".repeat(64)).expect("digest"),
+        record: sealed.record,
+    };
+    let mut text = std::fs::read_to_string(&ledger).expect("ledger");
+    text.push_str(&serde_json::to_string(&forged).expect("entry"));
+    text.push('\n');
+    std::fs::write(&ledger, &text).expect("append forged");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    let kinds: Vec<&str> = value["archive_issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| issue["kind"].as_str().expect("kind"))
+        .collect();
+    assert!(kinds.contains(&"chain_mismatch"), "{value}");
+    assert!(!kinds.contains(&"torn_ledger_tail"), "{value}");
+
+    let refused = workspace.fails(&["repair-manifest"]);
+    assert_eq!(refused["archive_issue"]["kind"], "chain_mismatch");
+    assert_eq!(std::fs::read_to_string(&ledger).expect("ledger"), text);
 }

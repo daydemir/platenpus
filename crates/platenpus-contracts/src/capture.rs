@@ -245,6 +245,13 @@ pub struct DimensionsPx {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AssetDigestRef {
+    pub path: RelativeAssetPath,
+    pub sha256: Sha256Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelPlane {
     pub role: PlaneRole,
     pub channel_order: ChannelOrder,
@@ -279,7 +286,7 @@ pub struct CaptureRecord {
     pub effective_bit_depth: Option<BitDepth>,
     pub container_bit_depth: Option<ContainerBitDepth>,
     pub transfer_function: Option<TransferFunction>,
-    pub icc_profile_ref: Option<RelativeAssetPath>,
+    pub icc_profile_ref: Option<AssetDigestRef>,
     pub black_level_ref: Option<Vec<f64>>,
     pub white_level_ref: Option<Vec<f64>>,
     pub channel_planes: Vec<ChannelPlane>,

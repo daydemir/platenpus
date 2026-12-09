@@ -24,11 +24,11 @@ platenpus --root <DIR> init
 platenpus --root <DIR> ingest --source <FILE> --capture-id <ID> --batch-id <ID> --side <SIDE> --captured-at <RFC3339>
 platenpus --root <DIR> status
 platenpus --root <DIR> verify [--anchor <SHA256>]
-platenpus --root <DIR> repair-manifest
+platenpus --root <DIR> repair-manifest [--anchor <SHA256>]
 platenpus density --transmittance <T> --base-transmittance <T_b> [--epsilon <EPS>]
 ```
 
-`verify` reports every integrity failure as structured JSON and exits non-zero. `--anchor <SHA256>` pins an externally remembered ledger head, so a rollback that also rewrites `manifest.json` still fails with `anchor_missing`. `repair-manifest` recovers a torn or unterminated ledger tail, rebuilds `manifest.json`, and quarantines unreferenced raw files without ever touching a referenced sidecar.
+`verify` reports every integrity failure as structured JSON and exits non-zero. `--anchor <SHA256>` pins an externally remembered ledger head, so a rollback that also rewrites `manifest.json` still fails with `anchor_missing`. `repair-manifest` recovers a torn or unterminated ledger tail, rebuilds `manifest.json`, and quarantines unreferenced raw files without ever touching a referenced sidecar. Because a missing or corrupt `manifest.json` can no longer vouch for the ledger's length, repairing one requires `--anchor <SHA256>` with a hash you already trust: anything else is refused as `anchor_required`, and an anchor absent from the surviving valid chain is refused as `anchor_missing` before a single byte changes. A terminated line with a tampered hash is always `chain_mismatch`, never a truncatable torn tail.
 
 ## Documentation
 

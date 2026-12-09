@@ -21,7 +21,6 @@ platenpus-fixtures = { path = "crates/platenpus-fixtures" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-hex = "0.4"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }

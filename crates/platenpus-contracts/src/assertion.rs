@@ -10,7 +10,6 @@ use crate::{
 pub enum SubjectKind {
     Item,
     FaceRegion,
-    InscriptionSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -163,7 +162,7 @@ impl AssertionRecord {
             (SubjectKind::FaceRegion, None) => {
                 return Err(ContractError::EmptyField("subject_key"));
             }
-            (SubjectKind::Item | SubjectKind::InscriptionSpan, Some(_)) => {
+            (SubjectKind::Item, Some(_)) => {
                 return Err(ContractError::FieldValueMismatch("subject_key"));
             }
             _ => {}
@@ -238,7 +237,7 @@ mod tests {
         let subject_kind = field_name.subject_kind();
         let subject_key = match subject_kind {
             SubjectKind::FaceRegion => Some(RecordId::new("face_01").unwrap()),
-            SubjectKind::Item | SubjectKind::InscriptionSpan => None,
+            SubjectKind::Item => None,
         };
         AssertionRecord {
             schema_version: AssertionRecord::SCHEMA,

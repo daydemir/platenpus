@@ -87,7 +87,7 @@ impl LedgerRecord {
         }
     }
 
-    pub fn capture_references(&self) -> Vec<CaptureReference<'_>> {
+    pub(crate) fn capture_references(&self) -> Vec<CaptureReference<'_>> {
         match self {
             Self::Geometry(geometry) => {
                 let mut references = Vec::new();
@@ -135,14 +135,14 @@ impl LedgerRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaneMatcher {
+pub(crate) enum PlaneMatcher {
     Any,
     Primary,
     Ir,
 }
 
 impl PlaneMatcher {
-    pub const fn matches(self, role: PlaneRole) -> bool {
+    pub(crate) const fn matches(self, role: PlaneRole) -> bool {
         match self {
             Self::Any => true,
             Self::Primary => matches!(
@@ -155,7 +155,7 @@ impl PlaneMatcher {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct CaptureReference<'a> {
+pub(crate) struct CaptureReference<'a> {
     pub capture_id: &'a RecordId,
     pub matcher: PlaneMatcher,
     pub sha256: Option<&'a Sha256Digest>,
@@ -355,6 +355,17 @@ impl Chain {
             .collect()
     }
 
+    pub fn valid_hashes(&self) -> Vec<Sha256Digest> {
+        self.lines
+            .iter()
+            .filter(|line| line.linked)
+            .filter_map(|line| match &line.outcome {
+                LineOutcome::Parsed(entry) => Some(entry.entry_sha256.clone()),
+                LineOutcome::Unparseable => None,
+            })
+            .collect()
+    }
+
     pub fn records(&self) -> Result<Vec<LedgerRecord>, CoreError> {
         self.entries().map(LedgerEntry::parse).collect()
     }
@@ -386,14 +397,14 @@ impl Chain {
             (LineOutcome::Parsed(_), true, false) => {
                 Some(ArchiveIssue::UnterminatedLedgerTail { line: line.number })
             }
+            (LineOutcome::Parsed(_), false, _) => {
+                Some(ArchiveIssue::ChainMismatch { line: line.number })
+            }
             _ if line.number == last && self.torn_tail(line.number, line.terminated) => {
                 Some(ArchiveIssue::TornLedgerTail {
                     line: line.number,
                     byte_offset: line.byte_offset,
                 })
-            }
-            (LineOutcome::Parsed(_), false, _) => {
-                Some(ArchiveIssue::ChainMismatch { line: line.number })
             }
             (LineOutcome::Unparseable, _, _) => {
                 Some(ArchiveIssue::UnparseableEntry { line: line.number })

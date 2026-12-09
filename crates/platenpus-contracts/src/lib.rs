@@ -17,9 +17,10 @@ pub use assertion::{
     Provenance, SubjectKind,
 };
 pub use capture::{
-    AcquisitionKind, ActualSettings, Backend, BitDepth, CaptureRecord, ChannelOrder, ChannelPlane,
-    CompletionState, ContainerBitDepth, Device, DimensionsPx, ExifOrientation, MediaSource,
-    PhysicalSide, PlaneRole, RequestedSettings, TransferFunction, Transport,
+    AcquisitionKind, ActualSettings, AssetDigestRef, Backend, BitDepth, CaptureRecord,
+    ChannelOrder, ChannelPlane, CompletionState, ContainerBitDepth, Device, DimensionsPx,
+    ExifOrientation, MediaSource, PhysicalSide, PlaneRole, RequestedSettings, TransferFunction,
+    Transport,
 };
 pub use density::relative_optical_density;
 pub use digest::Sha256Digest;

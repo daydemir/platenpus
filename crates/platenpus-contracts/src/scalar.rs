@@ -200,15 +200,14 @@ pub enum Contract {
 }
 
 impl Contract {
-    pub fn ensure(self, expected: Self) -> Result<Self, ContractError> {
+    pub fn ensure(self, expected: Self) -> Result<(), ContractError> {
         if self == expected {
-            Ok(self)
-        } else {
-            Err(ContractError::SchemaMismatch {
-                expected,
-                found: self,
-            })
+            return Ok(());
         }
+        Err(ContractError::SchemaMismatch {
+            expected,
+            found: self,
+        })
     }
 }
 

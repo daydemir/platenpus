@@ -16,182 +16,87 @@ pub struct VerificationIssue {
     pub kind: IssueKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueKind {
+    #[error("duplicate record id")]
     DuplicateId,
-    InvalidContract(platenpus_contracts::ContractError),
-    AssetMissing {
-        path: RelativeAssetPath,
-    },
+    #[error("invalid contract: {0}")]
+    InvalidContract(#[from] platenpus_contracts::ContractError),
+    #[error("asset missing: {path}")]
+    AssetMissing { path: RelativeAssetPath },
+    #[error("asset unreadable: {path}: {detail}")]
     AssetUnreadable {
         path: RelativeAssetPath,
         detail: String,
     },
+    #[error("asset hash mismatch: {path}: {found}")]
     AssetHashMismatch {
         path: RelativeAssetPath,
         found: Sha256Digest,
     },
-    NonMonotonicRevision {
-        revisions: Vec<Revision>,
-    },
-    DanglingSupersedes {
-        previous: Revision,
-    },
-    DanglingCapture {
-        capture_id: RecordId,
-    },
+    #[error("non-monotonic revision: {revisions:?}")]
+    NonMonotonicRevision { revisions: Vec<Revision> },
+    #[error("dangling superseded revision: {}", previous.get())]
+    DanglingSupersedes { previous: Revision },
+    #[error("dangling capture: {capture_id}")]
+    DanglingCapture { capture_id: RecordId },
+    #[error("capture plane hash mismatch: {capture_id}: {found}")]
     CaptureHashMismatch {
         capture_id: RecordId,
         found: Sha256Digest,
     },
-    DanglingGeometryRevision {
-        revision: Revision,
-    },
-    DanglingRenderRevision {
-        revision: Revision,
-    },
-    DanglingAssertionRevision {
-        revision: Revision,
-    },
-    DanglingConflict {
-        assertion_id: RecordId,
-    },
-    DuplicateSettledExport {
-        attempt_id: AttemptId,
-    },
+    #[error("dangling geometry revision: {}", revision.get())]
+    DanglingGeometryRevision { revision: Revision },
+    #[error("dangling render revision: {}", revision.get())]
+    DanglingRenderRevision { revision: Revision },
+    #[error("dangling assertion revision: {}", revision.get())]
+    DanglingAssertionRevision { revision: Revision },
+    #[error("dangling conflict: {assertion_id}")]
+    DanglingConflict { assertion_id: RecordId },
+    #[error("duplicate settled export: {attempt_id}")]
+    DuplicateSettledExport { attempt_id: AttemptId },
 }
 
-impl std::fmt::Display for IssueKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DuplicateId => f.write_str("duplicate record id"),
-            Self::InvalidContract(error) => write!(f, "invalid contract: {error}"),
-            Self::AssetMissing { path } => write!(f, "asset missing: {path}"),
-            Self::AssetUnreadable { path, detail } => {
-                write!(f, "asset unreadable: {path}: {detail}")
-            }
-            Self::AssetHashMismatch { path, found } => {
-                write!(f, "asset hash mismatch: {path}: {found}")
-            }
-            Self::NonMonotonicRevision { revisions } => {
-                write!(f, "non-monotonic revision: {revisions:?}")
-            }
-            Self::DanglingSupersedes { previous } => {
-                write!(f, "dangling superseded revision: {}", previous.get())
-            }
-            Self::DanglingCapture { capture_id } => write!(f, "dangling capture: {capture_id}"),
-            Self::CaptureHashMismatch { capture_id, found } => {
-                write!(f, "capture plane hash mismatch: {capture_id}: {found}")
-            }
-            Self::DanglingGeometryRevision { revision } => {
-                write!(f, "dangling geometry revision: {}", revision.get())
-            }
-            Self::DanglingRenderRevision { revision } => {
-                write!(f, "dangling render revision: {}", revision.get())
-            }
-            Self::DanglingAssertionRevision { revision } => {
-                write!(f, "dangling assertion revision: {}", revision.get())
-            }
-            Self::DanglingConflict { assertion_id } => {
-                write!(f, "dangling conflict: {assertion_id}")
-            }
-            Self::DuplicateSettledExport { attempt_id } => {
-                write!(f, "duplicate settled export: {attempt_id}")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArchiveIssue {
+    #[error("manifest.json is missing")]
     ManifestMissing,
-    ManifestUnreadable {
-        detail: String,
-    },
-    ManifestVersionUnsupported {
-        found: u32,
-        expected: u32,
-    },
+    #[error("manifest.json is unreadable: {detail}")]
+    ManifestUnreadable { detail: String },
+    #[error("manifest format version {found} is unsupported, expected {expected}")]
+    ManifestVersionUnsupported { found: u32, expected: u32 },
+    #[error("manifest holds {manifest_seq} record(s) but the ledger holds {ledger_seq}")]
     ManifestBehindLedger {
         manifest_seq: usize,
         ledger_seq: usize,
     },
+    #[error("manifest holds {expected_count} record(s) but the ledger holds {found_count}")]
     ManifestMismatch {
         expected_head: Option<Sha256Digest>,
         found_head: Option<Sha256Digest>,
         expected_count: usize,
         found_count: usize,
     },
-    TornLedgerTail {
-        line: usize,
-        byte_offset: u64,
-    },
-    UnterminatedLedgerTail {
-        line: usize,
-    },
-    UnparseableEntry {
-        line: usize,
-    },
-    ChainMismatch {
-        line: usize,
-    },
-    AnchorMissing {
-        anchor: Sha256Digest,
-    },
-    OrphanAsset {
-        path: RelativeAssetPath,
-    },
-    RawDirUnreadable {
-        detail: String,
-    },
-}
-
-impl std::fmt::Display for ArchiveIssue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ManifestMissing => f.write_str("manifest.json is missing"),
-            Self::ManifestUnreadable { detail } => {
-                write!(f, "manifest.json is unreadable: {detail}")
-            }
-            Self::ManifestVersionUnsupported { found, expected } => write!(
-                f,
-                "manifest format version {found} is unsupported, expected {expected}"
-            ),
-            Self::ManifestBehindLedger {
-                manifest_seq,
-                ledger_seq,
-            } => write!(
-                f,
-                "manifest holds {manifest_seq} record(s) but the ledger holds {ledger_seq}"
-            ),
-            Self::ManifestMismatch {
-                expected_count,
-                found_count,
-                ..
-            } => write!(
-                f,
-                "manifest holds {expected_count} record(s) but the ledger holds {found_count}"
-            ),
-            Self::TornLedgerTail { line, byte_offset } => {
-                write!(
-                    f,
-                    "ledger ends with a torn line at byte {byte_offset} (line {line})"
-                )
-            }
-            Self::UnterminatedLedgerTail { line } => {
-                write!(f, "ledger line {line} is not newline-terminated")
-            }
-            Self::UnparseableEntry { line } => write!(f, "ledger line {line} is corrupt"),
-            Self::ChainMismatch { line } => write!(f, "ledger hash chain mismatch at line {line}"),
-            Self::AnchorMissing { anchor } => {
-                write!(f, "external anchor is not present in the ledger: {anchor}")
-            }
-            Self::OrphanAsset { path } => write!(f, "unreferenced archive asset: {path}"),
-            Self::RawDirUnreadable { detail } => write!(f, "raw directory is unreadable: {detail}"),
-        }
-    }
+    #[error("ledger ends with a torn line at byte {byte_offset} (line {line})")]
+    TornLedgerTail { line: usize, byte_offset: u64 },
+    #[error("ledger line {line} is not newline-terminated")]
+    UnterminatedLedgerTail { line: usize },
+    #[error("ledger line {line} is corrupt")]
+    UnparseableEntry { line: usize },
+    #[error("ledger hash chain mismatch at line {line}")]
+    ChainMismatch { line: usize },
+    #[error("ledger.jsonl is missing from an archive that still holds records")]
+    LedgerMissing,
+    #[error("external anchor is not present in the ledger: {anchor}")]
+    AnchorMissing { anchor: Sha256Digest },
+    #[error("a missing or unreadable manifest requires the known external anchor")]
+    AnchorRequired,
+    #[error("unreferenced archive asset: {path}")]
+    OrphanAsset { path: RelativeAssetPath },
+    #[error("raw directory is unreadable: {detail}")]
+    RawDirUnreadable { detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -612,6 +517,17 @@ fn assertion_subject(record: &AssertionRecord) -> AssertionSubject {
     }
 }
 
+pub(crate) fn ledger_missing() -> VerificationReport {
+    VerificationReport {
+        ok: false,
+        records_checked: 0,
+        assets_checked: 0,
+        logical_items_checked: 0,
+        archive_issues: vec![ArchiveIssue::LedgerMissing],
+        issues: Vec::new(),
+    }
+}
+
 pub(crate) fn verify(
     root: &Path,
     chain: &Chain,
@@ -624,7 +540,7 @@ pub(crate) fn verify(
         archive_issues.push(issue);
     }
     if let Some(anchor) = anchor
-        && !chain.hashes().contains(&anchor)
+        && !chain.valid_hashes().contains(&anchor)
     {
         archive_issues.push(ArchiveIssue::AnchorMissing { anchor });
     }
@@ -672,7 +588,12 @@ fn record_paths(record: &LedgerRecord) -> Vec<RelativeAssetPath> {
         .map(|plane| plane.path.clone())
         .collect();
     match record {
-        LedgerRecord::Capture(capture) => paths.extend(capture.icc_profile_ref.clone()),
+        LedgerRecord::Capture(capture) => paths.extend(
+            capture
+                .icc_profile_ref
+                .as_ref()
+                .map(|profile| profile.path.clone()),
+        ),
         LedgerRecord::Render(render) => paths.extend(render.preview_path.clone()),
         LedgerRecord::Export(receipt) => paths.extend(receipt.retained_payload_path.clone()),
         LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
@@ -706,11 +627,9 @@ fn check_assets(root: &Path, record: &LedgerRecord, issues: &mut Vec<Verificatio
     }
     match record {
         LedgerRecord::Capture(capture) => push(profile_issue(root, capture)),
-        LedgerRecord::Render(render) => {
-            if let Some(path) = &render.preview_path {
-                push(path_issue(root, path));
-            }
-        }
+        LedgerRecord::Render(render) => push(render.preview_path.as_ref().and_then(|path| {
+            digest_issue(root, path, &render.output_artifacts.preview_srgb_sha256)
+        })),
         LedgerRecord::Export(receipt) => {
             if let Some(path) = &receipt.retained_payload_path {
                 push(digest_issue(root, path, &receipt.payload_sha256));
@@ -724,22 +643,17 @@ fn asset_issue(root: &Path, plane: &ChannelPlane) -> Option<IssueKind> {
     digest_issue(root, &plane.path, &plane.sha256)
 }
 
-pub(crate) fn capture_assets_issue(
-    root: &Path,
-    capture: &platenpus_contracts::CaptureRecord,
-) -> Option<IssueKind> {
-    capture
-        .channel_planes
-        .iter()
-        .find_map(|plane| asset_issue(root, plane))
-        .or_else(|| profile_issue(root, capture))
+pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
+    let mut issues = Vec::new();
+    check_assets(root, record, &mut issues);
+    issues.into_iter().next().map(|issue| issue.kind)
 }
 
 fn profile_issue(root: &Path, capture: &platenpus_contracts::CaptureRecord) -> Option<IssueKind> {
     capture
         .icc_profile_ref
         .as_ref()
-        .and_then(|path| path_issue(root, path))
+        .and_then(|profile| digest_issue(root, &profile.path, &profile.sha256))
 }
 
 fn digest_issue(
@@ -755,24 +669,6 @@ fn digest_issue(
             found,
         }),
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Some(IssueKind::AssetMissing { path: path.clone() })
-        }
-        Err(error) => Some(IssueKind::AssetUnreadable {
-            path: path.clone(),
-            detail: error.to_string(),
-        }),
-    }
-}
-
-fn path_issue(root: &Path, path: &RelativeAssetPath) -> Option<IssueKind> {
-    let candidate = fsx::archive_root(root).join(path.as_str());
-    match std::fs::metadata(&candidate) {
-        Ok(metadata) if metadata.is_file() => None,
-        Ok(_) => Some(IssueKind::AssetUnreadable {
-            path: path.clone(),
-            detail: "not a regular file".to_owned(),
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Some(IssueKind::AssetMissing { path: path.clone() })
         }
         Err(error) => Some(IssueKind::AssetUnreadable {

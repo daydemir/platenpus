@@ -97,28 +97,28 @@ fn status_counts_every_contract() {
             .collect::<Vec<_>>(),
         ["item_P1", "item_P2", "item_P3"]
     );
-    assert_eq!(
-        summary
-            .geometry_revisions_by_item
+    let revisions = |values: &[u32]| {
+        values
             .iter()
-            .map(|(item, revisions)| (item.as_str(), revisions.as_slice()))
-            .collect::<Vec<_>>(),
-        [
-            ("item_P1", [1u32].as_slice()),
-            ("item_P2", [1u32, 2].as_slice()),
-            ("item_P3", [1u32].as_slice()),
-        ]
-        .map(|(item, revisions)| (
-            item,
-            revisions
-                .iter()
-                .map(|value| platenpus_contracts::Revision::new(*value).expect("revision"))
-                .collect::<Vec<_>>()
-        ))
-        .to_vec()
-        .iter()
-        .map(|(item, revisions)| (*item, revisions.as_slice()))
-        .collect::<Vec<_>>()
+            .map(|value| platenpus_contracts::Revision::new(*value).expect("revision"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        summary.geometry_revisions_by_item,
+        std::collections::BTreeMap::from([
+            (
+                platenpus_contracts::LogicalItemId::new("item_P1").expect("item"),
+                revisions(&[1])
+            ),
+            (
+                platenpus_contracts::LogicalItemId::new("item_P2").expect("item"),
+                revisions(&[1, 2])
+            ),
+            (
+                platenpus_contracts::LogicalItemId::new("item_P3").expect("item"),
+                revisions(&[1])
+            ),
+        ])
     );
     assert_eq!(
         summary.assertions_by_state,
@@ -356,7 +356,7 @@ fn torn_ledger_tail_is_detected_and_repaired() {
     );
     assert!(report.issues.is_empty());
     assert_eq!(report.records_checked, 17);
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     let quarantined = boxed
         .root
         .join("archive/quarantine")
@@ -403,7 +403,7 @@ fn zeroed_terminated_line_beyond_the_manifest_head_is_a_torn_tail() {
     );
     assert!(report.issues.is_empty());
     assert_eq!(report.records_checked, 17);
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert!(matches!(
         repaired.ledger_action,
         LedgerRepair::Truncated { byte_offset, bytes, .. }
@@ -417,7 +417,7 @@ fn zeroed_terminated_line_beyond_the_manifest_head_is_a_torn_tail() {
 }
 
 #[test]
-fn parseable_unlinked_tail_is_truncated_and_quarantined() {
+fn tampered_terminated_entry_beyond_the_manifest_head_is_a_chain_mismatch() {
     let boxed = WorkedBox::seeded("unlinked-tail");
     let ledger = boxed.root.join("archive/ledger.jsonl");
     let before = std::fs::read(&ledger).expect("ledger");
@@ -440,34 +440,29 @@ fn parseable_unlinked_tail_is_truncated_and_quarantined() {
     let mut text = before.clone();
     text.extend_from_slice(&tail);
     std::fs::write(&ledger, &text).expect("append tail");
-    let byte_offset = before.len() as u64;
 
     let report = verify(&boxed.root, None).expect("verify");
     assert!(!report.ok);
     assert!(
         report
             .archive_issues
-            .contains(&ArchiveIssue::TornLedgerTail {
-                line: 18,
-                byte_offset,
-            }),
+            .contains(&ArchiveIssue::ChainMismatch { line: 18 }),
         "{report:?}"
+    );
+    assert!(
+        !report
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. })),
+        "a terminated entry must never be truncatable: {report:?}"
     );
     assert_eq!(report.records_checked, 18);
 
-    let repaired = repair_manifest(&boxed.root).expect("repair");
     assert!(matches!(
-        repaired.ledger_action,
-        LedgerRepair::Truncated { .. }
+        repair_manifest(&boxed.root, None),
+        Err(CoreError::Archive(ArchiveIssue::ChainMismatch { line: 18 }))
     ));
-    assert_eq!(repaired.manifest.record_count, 17);
-    let quarantined = boxed
-        .root
-        .join("archive/quarantine")
-        .join(format!("ledger-tail-{byte_offset}.bin"));
-    assert_eq!(std::fs::read(&quarantined).expect("quarantined tail"), tail);
-    assert_eq!(std::fs::read(&ledger).expect("ledger"), before);
-    assert!(verify(&boxed.root, None).expect("verify").ok);
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), text);
 }
 
 #[test]
@@ -485,7 +480,7 @@ fn repair_refuses_a_torn_tail_when_the_manifest_is_unsupported() {
         manifest.record_count,
     );
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(
             ArchiveIssue::ManifestVersionUnsupported {
                 found: 2,
@@ -506,7 +501,7 @@ fn repair_refuses_a_torn_tail_when_the_manifest_mismatches() {
     let tampered = Sha256Digest::from_hex(&"7".repeat(64)).expect("digest");
     write_manifest(&boxed.root, 1, Some(&tampered), 17);
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert_eq!(std::fs::read(&ledger).expect("ledger"), text);
@@ -568,7 +563,7 @@ fn unterminated_valid_final_line_fails_fast_and_is_terminated_by_repair() {
             line: 17,
         }))
     ));
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert_eq!(repaired.ledger_action, LedgerRepair::Terminated);
     assert!(
         std::fs::read_to_string(&ledger)
@@ -946,7 +941,7 @@ fn manifest_behind_ledger_is_repairable() {
             ledger_seq: 17
         }
     ));
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert_eq!(repaired.manifest, derived_manifest(&boxed.root));
     assert_eq!(repaired.manifest, manifest);
     assert_eq!(repaired.ledger_action, LedgerRepair::None);
@@ -955,17 +950,28 @@ fn manifest_behind_ledger_is_repairable() {
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
+fn known_anchor(root: &Path) -> Sha256Digest {
+    entries(root)
+        .expect("entries")
+        .last()
+        .map(|entry| entry.entry_sha256.clone())
+        .expect("anchor")
+}
+
 #[test]
 fn repair_manifest_rebuilds_a_deleted_manifest() {
     let boxed = WorkedBox::seeded("manifest-deleted");
     let manifest = stored_manifest(&boxed.root);
+    let anchor = known_anchor(&boxed.root);
     std::fs::remove_file(boxed.manifest()).expect("remove manifest");
     assert!(matches!(
         verify(&boxed.root, None).expect("verify").archive_issues[0],
         ArchiveIssue::ManifestMissing
     ));
     assert_eq!(
-        repair_manifest(&boxed.root).expect("repair").manifest,
+        repair_manifest(&boxed.root, Some(anchor))
+            .expect("repair")
+            .manifest,
         manifest
     );
     assert!(verify(&boxed.root, None).expect("verify").ok);
@@ -974,6 +980,7 @@ fn repair_manifest_rebuilds_a_deleted_manifest() {
 #[test]
 fn deleted_manifest_is_reported_as_missing_not_uninitialized() {
     let boxed = WorkedBox::seeded("manifest-deleted-status");
+    let anchor = known_anchor(&boxed.root);
     std::fs::remove_file(boxed.manifest()).expect("remove manifest");
     assert!(matches!(
         status(&boxed.root),
@@ -984,15 +991,46 @@ fn deleted_manifest_is_reported_as_missing_not_uninitialized() {
         Err(CoreError::Archive(ArchiveIssue::ManifestMissing))
     ));
     assert_eq!(
-        repair_manifest(&boxed.root).expect("repair").ledger_action,
+        repair_manifest(&boxed.root, Some(anchor))
+            .expect("repair")
+            .ledger_action,
         LedgerRepair::None
     );
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
 #[test]
+fn repairing_a_missing_manifest_requires_a_known_anchor() {
+    let boxed = WorkedBox::seeded("manifest-anchor-required");
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    let ledger = std::fs::read(boxed.root.join("archive/ledger.jsonl")).expect("ledger");
+    let anchor = known_anchor(&boxed.root);
+    for damage in ["missing", "unreadable"] {
+        match damage {
+            "missing" => std::fs::remove_file(boxed.manifest()).expect("remove manifest"),
+            _ => std::fs::write(boxed.manifest(), b"{not json").expect("corrupt manifest"),
+        }
+        assert!(matches!(
+            repair_manifest(&boxed.root, None),
+            Err(CoreError::Archive(ArchiveIssue::AnchorRequired))
+        ));
+        let unknown = Sha256Digest::from_hex(&"d".repeat(64)).expect("digest");
+        assert!(matches!(
+            repair_manifest(&boxed.root, Some(unknown)),
+            Err(CoreError::Archive(ArchiveIssue::AnchorMissing { .. }))
+        ));
+        let repaired = repair_manifest(&boxed.root, Some(anchor.clone())).expect("repair");
+        assert_eq!(repaired.manifest.record_count, 17);
+        assert!(verify(&boxed.root, None).expect("verify").ok);
+        std::fs::write(boxed.manifest(), &manifest).expect("restore manifest");
+        std::fs::write(boxed.root.join("archive/ledger.jsonl"), &ledger).expect("restore ledger");
+    }
+}
+
+#[test]
 fn corrupt_manifest_is_unreadable_when_writing() {
     let boxed = WorkedBox::seeded("manifest-corrupt-write");
+    let anchor = known_anchor(&boxed.root);
     std::fs::write(boxed.manifest(), b"{not json").expect("write");
     assert!(matches!(
         status(&boxed.root),
@@ -1011,13 +1049,14 @@ fn corrupt_manifest_is_unreadable_when_writing() {
         ),
         Err(CoreError::Archive(ArchiveIssue::ManifestUnreadable { .. }))
     ));
-    assert!(repair_manifest(&boxed.root).is_ok());
+    assert!(repair_manifest(&boxed.root, Some(anchor)).is_ok());
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
 #[test]
 fn corrupt_manifest_is_unreadable_not_missing() {
     let boxed = WorkedBox::seeded("manifest-corrupt");
+    let anchor = known_anchor(&boxed.root);
     std::fs::write(boxed.manifest(), b"{not json").expect("write");
     let report = verify(&boxed.root, None).expect("verify");
     assert!(!report.ok);
@@ -1026,7 +1065,7 @@ fn corrupt_manifest_is_unreadable_not_missing() {
         archive_kinds(&report)[0],
         ArchiveIssue::ManifestUnreadable { .. }
     ));
-    assert!(repair_manifest(&boxed.root).is_ok());
+    assert!(repair_manifest(&boxed.root, Some(anchor)).is_ok());
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
@@ -1117,7 +1156,7 @@ fn writes_and_repair_refuse_a_rolled_back_ledger() {
     ));
     let original = std::fs::read_to_string(boxed.manifest()).expect("manifest");
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert_eq!(
@@ -1212,7 +1251,7 @@ fn writes_and_repair_refuse_a_future_manifest_version() {
         ))
     ));
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(
             ArchiveIssue::ManifestVersionUnsupported { .. }
         ))
@@ -1255,10 +1294,10 @@ fn quarantine_filename_collision_never_overwrites() {
     let boxed = WorkedBox::seeded("quarantine-collision");
     let orphan = boxed.root.join("archive/raw/orphan.tif");
     std::fs::write(&orphan, b"first-unreferenced").expect("orphan");
-    let first = repair_manifest(&boxed.root).expect("first repair");
+    let first = repair_manifest(&boxed.root, None).expect("first repair");
     assert_eq!(first.quarantined_assets.len(), 1);
     std::fs::write(&orphan, b"second-unreferenced").expect("orphan again");
-    let second = repair_manifest(&boxed.root).expect("second repair");
+    let second = repair_manifest(&boxed.root, None).expect("second repair");
     assert_eq!(second.quarantined_assets.len(), 1);
     assert_ne!(first.quarantined_assets[0], second.quarantined_assets[0]);
     let quarantine = boxed.root.join("archive/quarantine");
@@ -1509,7 +1548,7 @@ fn manifest_write_failure_keeps_the_committed_asset_and_is_repairable() {
             ledger_seq: 18,
         }]
     );
-    repair_manifest(&boxed.root).expect("repair");
+    repair_manifest(&boxed.root, None).expect("repair");
 
     let settled = ingest_file(
         &boxed.root,
@@ -1695,7 +1734,7 @@ fn repair_manifest_validates_records_before_blessing_the_manifest() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     let ledger = std::fs::read(boxed.root.join("archive/ledger.jsonl")).expect("ledger");
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Contract(
             platenpus_contracts::ContractError::FieldValueMismatch("polygon_px")
         ))
@@ -1754,7 +1793,7 @@ fn same_pid_stale_temp_files_never_brick_writes() {
             .count(),
         8
     );
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert_eq!(repaired.quarantined_assets.len(), 8);
     assert!(verify(&boxed.root, None).expect("verify").ok);
     assert_eq!(status(&boxed.root).expect("status").capture_count, 3);
@@ -2106,7 +2145,7 @@ fn behind_manifest_refuses_mid_ledger_corruption_without_touching_bytes() {
         "mid-ledger corruption must never look like a torn tail: {report:?}"
     );
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
             line: 5
         }))
@@ -2138,7 +2177,7 @@ fn manifest_two_behind_never_truncates_valid_committed_entries() {
         issue,
         ArchiveIssue::TornLedgerTail { .. } | ArchiveIssue::ChainMismatch { .. }
     )));
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert_eq!(repaired.ledger_action, LedgerRepair::None);
     assert_eq!(std::fs::read(&ledger).expect("ledger"), bytes);
     assert_eq!(
@@ -2175,7 +2214,7 @@ fn non_final_damaged_line_is_never_mistaken_for_a_torn_tail() {
             .iter()
             .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
     );
-    assert!(repair_manifest(&boxed.root).is_err());
+    assert!(repair_manifest(&boxed.root, None).is_err());
     assert_eq!(std::fs::read(&ledger).expect("ledger"), damaged);
 }
 
@@ -2190,7 +2229,7 @@ fn missing_manifest_never_truncates_a_terminated_ledger_line() {
     });
     let damaged = std::fs::read(&ledger).expect("ledger");
     assert!(matches!(
-        repair_manifest(&boxed.root),
+        repair_manifest(&boxed.root, None),
         Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
             line: 3
         }))
@@ -2211,7 +2250,7 @@ fn anchored_verify_catches_a_rollback_with_a_rewritten_manifest() {
         lines
     });
     write_manifest(&boxed.root, 1, None, 0);
-    let repaired = repair_manifest(&boxed.root).expect("repair truncated ledger");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair truncated ledger");
     assert_eq!(repaired.manifest.record_count, 16);
     assert!(verify(&boxed.root, None).expect("verify").ok);
 
@@ -2291,14 +2330,14 @@ fn repair_manifest_never_quarantines_a_non_plane_reference_under_raw() {
     let profile = format!("raw/{}.icc", digest.hex());
     std::fs::write(boxed.root.join("archive").join(&profile), sidecar).expect("sidecar");
     let mut capture = capture_json(&boxed, "cap_sidecar_01");
-    capture["icc_profile_ref"] = serde_json::json!(profile);
+    capture["icc_profile_ref"] = serde_json::json!({ "path": profile, "sha256": digest.clone() });
     append(
         &boxed.root,
         LedgerRecord::from_json(&capture.to_string()).expect("capture"),
     )
     .expect("capture referencing a raw sidecar");
 
-    let repaired = repair_manifest(&boxed.root).expect("repair");
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
     assert!(repaired.quarantined_assets.is_empty(), "{repaired:?}");
     assert!(boxed.root.join("archive").join(&profile).is_file());
     assert!(verify(&boxed.root, None).expect("verify").ok);
@@ -2385,4 +2424,180 @@ fn missing_icc_profile_and_preview_are_reported() {
             ),
         ]
     );
+}
+
+#[test]
+fn deleted_ledger_in_a_live_archive_is_never_reported_as_uninitialized() {
+    let boxed = WorkedBox::seeded("ledger-deleted");
+    std::fs::remove_file(boxed.root.join("archive/ledger.jsonl")).expect("remove ledger");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(report.archive_issues, [ArchiveIssue::LedgerMissing]);
+    assert!(report.issues.is_empty());
+    assert!(matches!(
+        status(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+    assert!(matches!(
+        entries(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&platenpus_fixtures::geometry(
+                "geom_no_ledger_rev1",
+                1,
+                "item_no_ledger",
+                &boxed.front_sha,
+            ))
+            .expect("geometry")
+        ),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+    assert!(matches!(
+        ingest_file(
+            &boxed.root,
+            ingest(&boxed.root, "no-ledger.tif", b"payload", "cap_no_ledger")
+        ),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+    assert!(matches!(
+        repair_manifest(&boxed.root, None),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+}
+
+#[test]
+fn deleted_ledger_with_only_raw_bytes_is_still_ledger_missing() {
+    let boxed = WorkedBox::seeded("ledger-deleted-raw");
+    std::fs::remove_file(boxed.root.join("archive/ledger.jsonl")).expect("remove ledger");
+    std::fs::remove_file(boxed.manifest()).expect("remove manifest");
+    assert!(matches!(
+        status(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+}
+
+#[test]
+fn tampered_preview_sidecar_is_caught_by_its_recorded_digest() {
+    let boxed = WorkedBox::seeded("preview-tamper");
+    std::fs::write(
+        boxed
+            .root
+            .join("archive")
+            .join(platenpus_fixtures::PREVIEW_PATH),
+        b"tampered-preview-bytes",
+    )
+    .expect("tamper preview");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    let matches_preview = |kind: &IssueKind| {
+        matches!(kind, IssueKind::AssetHashMismatch { path, .. }
+            if path.as_str() == platenpus_fixtures::PREVIEW_PATH)
+    };
+    assert_eq!(kinds(&report).len(), 1);
+    assert!(matches_preview(kinds(&report)[0]), "{report:?}");
+}
+
+#[test]
+fn tampered_icc_sidecar_is_caught_by_its_recorded_digest() {
+    let boxed = WorkedBox::seeded("icc-tamper");
+    std::fs::write(
+        boxed
+            .root
+            .join("archive")
+            .join(platenpus_fixtures::ICC_PATH),
+        b"tampered-icc-bytes",
+    )
+    .expect("tamper icc");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    let mismatches: Vec<&platenpus_contracts::RecordId> = report
+        .issues
+        .iter()
+        .filter(|issue| {
+            matches!(&issue.kind, IssueKind::AssetHashMismatch { path, .. }
+                if path.as_str() == platenpus_fixtures::ICC_PATH)
+        })
+        .map(|issue| &issue.record_id)
+        .collect();
+    assert_eq!(
+        mismatches.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+        ["cap_front_01", "cap_back_01"]
+    );
+}
+
+#[test]
+fn conflicting_same_capture_retry_is_rejected() {
+    let boxed = WorkedBox::seeded("settled-conflict");
+    let payload = b"settled-conflict-payload";
+    ingest_capture(&boxed, "settled.tif", payload, "cap_settled_conflict");
+    let mut different_dimensions =
+        ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict");
+    different_dimensions.side = platenpus_contracts::PhysicalSide::Back;
+    assert!(matches!(
+        ingest_file(&boxed.root, different_dimensions),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    let mut different_stamp = ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict");
+    different_stamp.captured_at_utc =
+        platenpus_contracts::UtcTimestamp::parse("2026-12-09T08:00:00Z").expect("stamp");
+    assert!(matches!(
+        ingest_file(&boxed.root, different_stamp),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    let replay = ingest_file(
+        &boxed.root,
+        ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict"),
+    )
+    .expect("identical retry");
+    assert_eq!(replay.record.id.as_str(), "cap_settled_conflict");
+}
+
+#[test]
+fn settled_capture_retry_with_a_different_pass_index_is_rejected() {
+    let boxed = WorkedBox::seeded("settled-pass-index");
+    let mut capture = capture_json(&boxed, "cap_settled_pass");
+    capture["pass_index"] = serde_json::json!(2);
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&capture.to_string()).expect("capture"),
+    )
+    .expect("append settled capture");
+    let retried = ingest_file(
+        &boxed.root,
+        ingest(
+            &boxed.root,
+            "cap_front_01.tif",
+            &std::fs::read(boxed.raw(&boxed.back_sha)).expect("back bytes"),
+            "cap_settled_pass",
+        ),
+    );
+    assert!(
+        matches!(retried, Err(CoreError::Invariant(IssueKind::DuplicateId))),
+        "{retried:?}"
+    );
+}
+
+#[test]
+fn append_rejects_a_capture_whose_icc_sidecar_hash_is_wrong_on_disk() {
+    let boxed = WorkedBox::seeded("append-wrong-icc");
+    std::fs::write(
+        boxed
+            .root
+            .join("archive")
+            .join(platenpus_fixtures::ICC_PATH),
+        b"mutated-icc",
+    )
+    .expect("tamper icc");
+    let capture = capture_json(&boxed, "cap_wrong_icc");
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&capture.to_string()).expect("capture")
+        ),
+        Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), 17);
 }

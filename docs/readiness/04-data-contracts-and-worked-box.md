@@ -109,7 +109,14 @@ Produced by: Tier 1–3 drivers & File Ingest → Consumed by: `climb-crop`, `cl
     "effective_bit_depth": { "type": "integer", "enum": [1, 8, 10, 12, 14, 16] },
     "container_bit_depth": { "type": "integer", "enum": [1, 8, 16, 32] },
     "transfer_function": { "enum": ["linear", "gamma_2_2", "srgb", "unknown"] },
-    "icc_profile_ref": { "type": ["string", "null"] },
+    "icc_profile_ref": {
+      "type": ["object", "null"],
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
     "black_level_ref": { "type": ["array", "null"], "items": { "type": "number" } },
     "white_level_ref": { "type": ["array", "null"], "items": { "type": "number" } },
     "channel_planes": {
@@ -150,7 +157,10 @@ Produced by: `climb-crop` (Auto-split & Flip-pair) → Consumed by: `climb-color
     "revision": { "type": "integer", "minimum": 1 },
     "producer_version": { "type": "string" },
     "logical_item_id": { "type": "string" },
-    "item_kind": { "enum": ["print", "film_frame", "slide", "orphan_back"] },
+    "item_kind": {
+      "enum": ["print", "film_frame", "slide", "orphan_back"],
+      "description": "orphan_back requires front_region to be null and a captured back with status unmatched or ambiguous; every other kind requires front_region and pairs exactly when it carries a capture."
+    },
     "sequence_index": { "type": "integer", "minimum": 1 },
     "front_region": {
       "type": ["object", "null"],
@@ -174,7 +184,10 @@ Produced by: `climb-crop` (Auto-split & Flip-pair) → Consumed by: `climb-color
       "type": "object",
       "required": ["status", "blank_back_detected", "preserved_in_archive"],
       "properties": {
-        "status": { "enum": ["paired_auto", "paired_confirmed", "paired_blank", "unmatched", "ambiguous", "none_captured"] },
+        "status": {
+          "enum": ["paired_auto", "paired_confirmed", "paired_blank", "unmatched", "ambiguous", "none_captured"],
+          "description": "capture_id and capture_sha256 are present together. paired_* requires both, no other status may carry them on a non-orphan item, and orphan_back requires both with status unmatched or ambiguous."
+        },
         "capture_id": { "type": ["string", "null"] },
         "capture_sha256": { "type": ["string", "null"] },
         "polygon_px": { "type": ["array", "null"] },
@@ -297,10 +310,10 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
     "revision": { "type": "integer", "minimum": 1 },
     "producer_version": { "type": "string" },
     "logical_item_id": { "type": "string" },
-    "subject_kind": { "enum": ["item", "face_region", "inscription_span"] },
+    "subject_kind": { "enum": ["item", "face_region"] },
     "subject_key": {
       "type": ["string", "null"],
-      "description": "Stable face identity anchor (the face-cluster id). Required for face_region and forbidden for item and inscription_span. Supersede lineage for faces is keyed on this value, never on box_px."
+      "description": "Stable face identity anchor (the face-cluster id). Required for face_region and forbidden for item. Supersede lineage for faces is keyed on this value, never on box_px."
     },
     "field_name": {
       "enum": [
@@ -490,7 +503,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": "archive/profiles/v850_reflective.icc",
+    "icc_profile_ref": { "path": "archive/profiles/v850_reflective.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [
@@ -522,7 +535,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": "archive/profiles/v850_reflective.icc",
+    "icc_profile_ref": { "path": "archive/profiles/v850_reflective.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [

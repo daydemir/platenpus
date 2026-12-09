@@ -17,4 +17,3 @@ platenpus-contracts.workspace = true
 platenpus-core.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-hex.workspace = true

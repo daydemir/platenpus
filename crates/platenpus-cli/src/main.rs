@@ -62,7 +62,10 @@ enum Command {
     #[command(
         about = "Recover a torn ledger tail, rebuild manifest.json and quarantine unreferenced raw files"
     )]
-    RepairManifest,
+    RepairManifest {
+        #[arg(long, value_name = "SHA256")]
+        anchor: Option<Sha256Digest>,
+    },
     #[command(about = "Compute relative optical density -log10(max(T, eps) / T_b)")]
     Density {
         #[arg(long)]
@@ -86,29 +89,17 @@ struct DensityOutput {
 enum CliError {
     #[error(transparent)]
     Core(#[from] CoreError),
-    #[error(transparent)]
-    Contract(#[from] platenpus_contracts::ContractError),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
     #[error("{0}")]
     InvalidArguments(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 enum ErrorKindOutput {
     Cli(CliErrorKind),
     Core(ErrorKind),
-}
-
-impl Serialize for ErrorKindOutput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Cli(kind) => kind.serialize(serializer),
-            Self::Core(kind) => kind.serialize(serializer),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -132,8 +123,9 @@ impl ErrorOutput<'_> {
     }
 
     fn report(&self) -> ExitCode {
-        if let Ok(text) = serde_json::to_string(self) {
-            eprintln!("{text}");
+        match serde_json::to_string(self) {
+            Ok(text) => eprintln!("{text}"),
+            Err(error) => eprintln!("{}: {error}", self.message),
         }
         ExitCode::FAILURE
     }
@@ -148,12 +140,6 @@ impl CliError {
                 issue: error.issue(),
                 archive_issue: error.archive_issue(),
             },
-            Self::Contract(_) => {
-                ErrorOutput::new(ErrorKindOutput::Core(ErrorKind::Contract), self.to_string())
-            }
-            Self::Json(_) => {
-                ErrorOutput::new(ErrorKindOutput::Core(ErrorKind::Json), self.to_string())
-            }
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),
                 self.to_string(),
@@ -167,7 +153,7 @@ impl CliError {
 }
 
 fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
-    let text = serde_json::to_string_pretty(value)?;
+    let text = serde_json::to_string_pretty(value).map_err(CoreError::Json)?;
     println!("{text}");
     Ok(())
 }
@@ -177,7 +163,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init => emit(&init(root)?),
         Command::Status => emit(&status(root)?),
-        Command::RepairManifest => emit(&repair_manifest(root)?),
+        Command::RepairManifest { anchor } => emit(&repair_manifest(root, anchor)?),
         Command::Verify { anchor } => {
             let report = verify(root, anchor)?;
             emit(&report)?;
@@ -202,7 +188,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 batch_id,
                 side,
                 captured_at_utc: captured_at,
-                producer_version: ProducerVersion::new(PRODUCER_VERSION)?,
+                producer_version: ProducerVersion::new(PRODUCER_VERSION)
+                    .map_err(CoreError::from)?,
             },
         )?),
         Command::Density {
@@ -217,7 +204,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 transmittance,
                 base_transmittance,
                 epsilon,
-            )?,
+            )
+            .map_err(CoreError::from)?,
         }),
     }
 }

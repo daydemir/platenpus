@@ -233,6 +233,16 @@ impl OutputArtifacts {
     pub fn validate(&self) -> Result<(), ContractError> {
         require_text(&self.master_icc_profile, "master_icc_profile")
     }
+
+    pub fn validate_preview(&self) -> Result<(), ContractError> {
+        let distinct = self.preview_srgb_sha256 != self.master_rgb_tiff_sha256
+            && self.master_ir_tiff_sha256.as_ref() != Some(&self.preview_srgb_sha256);
+        if distinct {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,6 +278,9 @@ impl RenderRepairRecord {
         }
         for operation in &self.operations {
             operation.validate()?;
+        }
+        if self.preview_path.is_some() {
+            self.output_artifacts.validate_preview()?;
         }
         match &self.film_physics {
             Some(physics) => validate_film_physics(physics),
@@ -367,6 +380,22 @@ mod tests {
         assert!(text.contains("\"outside_mask_byte_identical\":true"));
         let broken = text.replace(":true", ":false");
         assert!(serde_json::from_str::<RepairSafety>(&broken).is_err());
+    }
+
+    #[test]
+    fn a_preview_sidecar_must_carry_its_own_distinct_digest() {
+        let mut record = record();
+        record.preview_path =
+            Some(RelativeAssetPath::new("preview/ren_unit_rev1.jpg").expect("path"));
+        record.output_artifacts.preview_srgb_sha256 =
+            record.output_artifacts.master_rgb_tiff_sha256.clone();
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
+        );
+        record.output_artifacts.preview_srgb_sha256 =
+            Sha256Digest::from_hex(&"5".repeat(64)).expect("digest");
+        assert_eq!(record.validate(), Ok(()));
     }
 
     #[test]
