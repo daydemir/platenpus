@@ -474,12 +474,6 @@ impl Chain {
             .filter_map(|line| Some((line.number, line.entry()?, line.decoded()?)))
     }
 
-    pub fn hashes(&self) -> Vec<Sha256Digest> {
-        self.entries()
-            .map(|entry| entry.entry_sha256().clone())
-            .collect()
-    }
-
     pub fn valid_hashes(&self) -> Vec<Sha256Digest> {
         self.lines
             .iter()
@@ -547,7 +541,7 @@ impl Chain {
     }
 
     pub fn audit(&self) -> ChainAudit {
-        let hashes = self.hashes();
+        let hashes = self.valid_hashes();
         let damage = self.damage();
         let manifest = self.manifest_issue(&hashes, &damage);
         ChainAudit {
@@ -802,7 +796,7 @@ mod tests {
         let tampered = second.replace("geom_2", "geom_x");
         let rebuilt = chain(&[first, tampered]);
         assert_eq!(rebuilt.valid_hashes(), [first_hash]);
-        assert_eq!(rebuilt.hashes().len(), 2);
+        assert_eq!(rebuilt.entries().count(), 2);
         assert!(!rebuilt.valid_hashes().contains(&third_hash));
     }
 

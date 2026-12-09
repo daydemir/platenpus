@@ -78,6 +78,7 @@ pub struct RepairReceipt {
     pub manifest: ArchiveManifest,
     pub ledger_action: LedgerRepair,
     pub quarantined_assets: Vec<AssetDigestRef>,
+    pub lock_recreated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,17 @@ fn locked(root: &Path) -> Result<fsx::ArchiveLock, CoreError> {
     Ok(lock)
 }
 
+fn locked_for_repair(root: &Path) -> Result<(fsx::ArchiveLock, bool), CoreError> {
+    require(root)?;
+    let (lock, recreated) = match fsx::ArchiveLock::acquire(root) {
+        Ok(lock) => (lock, false),
+        Err(CoreError::LockMissing(_)) => (fsx::ArchiveLock::recreate(root)?, true),
+        Err(error) => return Err(error),
+    };
+    require(root)?;
+    Ok((lock, recreated))
+}
+
 fn locked_and_checked(
     root: &Path,
 ) -> Result<(fsx::ArchiveLock, Chain, ChainAudit, LogicalAudit), CoreError> {
@@ -301,9 +313,6 @@ fn settled(
     if entry.record_raw().get() != raw.get() {
         return Err(invariant(record.id(), IssueKind::DuplicateId));
     }
-    existing
-        .validate()
-        .map_err(|error| invariant(existing.id(), IssueKind::InvalidContract(error)))?;
     check_assets(root, existing, &[])?;
     Ok(Some(SealedReceipt::seal(sequence, entry)))
 }
@@ -335,26 +344,27 @@ pub fn repair_manifest(
     root: &Path,
     anchor: Option<Sha256Digest>,
 ) -> Result<RepairReceipt, CoreError> {
-    let _lock = locked(root)?;
+    let (_lock, lock_recreated) = locked_for_repair(root)?;
     let chain = read_chain(root)?;
     let audit = chain.audit();
     let surviving = chain.records();
     let references = crate::verify::referenced_paths(surviving.iter().copied());
     let scan = crate::scan::scan(root, &references)
         .map_err(|source| CoreError::io(fsx::archive_root(root), source))?;
-    repairable(&audit)?;
+    let ledger_plan = plan(&audit)?;
     verify_anchor(&chain, anchor.as_ref(), scan.found_bytes())?;
     preflight_repair(root, &surviving, &scan)?;
-    let ledger_action = repair_ledger(root, &audit)?;
-    assert_repaired(&read_chain(root)?.audit())?;
+    let ledger_action = repair_ledger(root, ledger_plan)?;
+    let repaired = assert_repaired(read_chain(root)?.audit())?;
     let mut quarantined_assets = recover_quarantine_temps(&scan.recoverable_temps)?;
     quarantined_assets.extend(quarantine_orphans(root, &scan.orphans)?);
-    let manifest = ArchiveManifest::from_hashes(&audit.hashes);
+    let manifest = ArchiveManifest::from_hashes(&repaired.hashes);
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
     Ok(RepairReceipt {
         manifest,
         ledger_action,
         quarantined_assets,
+        lock_recreated,
     })
 }
 
@@ -403,24 +413,34 @@ fn verify_anchor(
     }
 }
 
-fn repairable(audit: &ChainAudit) -> Result<(), CoreError> {
-    match audit.damage.as_slice() {
-        []
-        | [ArchiveIssue::UnterminatedLedgerTail { .. }]
-        | [ArchiveIssue::TornLedgerTail { .. }] => refuse_manifest(audit),
-        [issue, ..] => Err(CoreError::Archive(issue.clone())),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerRepairPlan {
+    None,
+    Terminate,
+    Truncate(u64),
 }
 
-fn repair_ledger(root: &Path, audit: &ChainAudit) -> Result<LedgerRepair, CoreError> {
-    match audit.damage.as_slice() {
-        [] => Ok(LedgerRepair::None),
-        [ArchiveIssue::UnterminatedLedgerTail { .. }] => {
+fn plan(audit: &ChainAudit) -> Result<LedgerRepairPlan, CoreError> {
+    let truncation = match audit.damage.as_slice() {
+        [] => LedgerRepairPlan::None,
+        [ArchiveIssue::UnterminatedLedgerTail { .. }] => LedgerRepairPlan::Terminate,
+        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => {
+            LedgerRepairPlan::Truncate(*byte_offset)
+        }
+        [issue, ..] => return Err(CoreError::Archive(issue.clone())),
+    };
+    refuse_manifest(audit)?;
+    Ok(truncation)
+}
+
+fn repair_ledger(root: &Path, plan: LedgerRepairPlan) -> Result<LedgerRepair, CoreError> {
+    match plan {
+        LedgerRepairPlan::None => Ok(LedgerRepair::None),
+        LedgerRepairPlan::Terminate => {
             fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
             Ok(LedgerRepair::Terminated)
         }
-        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => truncate_to(root, *byte_offset),
-        [issue, ..] => Err(CoreError::Archive(issue.clone())),
+        LedgerRepairPlan::Truncate(byte_offset) => truncate_to(root, byte_offset),
     }
 }
 
@@ -451,9 +471,9 @@ fn truncate_to(root: &Path, byte_offset: u64) -> Result<LedgerRepair, CoreError>
     })
 }
 
-fn assert_repaired(audit: &ChainAudit) -> Result<(), CoreError> {
+fn assert_repaired(audit: ChainAudit) -> Result<ChainAudit, CoreError> {
     match audit.damage.first() {
-        None => Ok(()),
+        None => Ok(audit),
         Some(issue) => Err(CoreError::Archive(issue.clone())),
     }
 }

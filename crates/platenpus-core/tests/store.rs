@@ -339,12 +339,19 @@ fn ledger_bytes_are_the_sole_chain_of_trust() {
         lines[2] = lines[2].replacen(needle, &format!("\"note\":\"x\",{needle}"), 1);
         lines
     });
+    let found = report(&injected.root).archive_issues;
     assert_eq!(
-        report(&injected.root).archive_issues,
+        found[..2],
         [
             ArchiveIssue::ChainMismatch { line: 3 },
             ArchiveIssue::UnparseableEntry { line: 3 },
         ]
+    );
+    assert!(
+        found
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
+        "a head that stops before the manifest can never be blessed: {found:?}"
     );
 
     let reformatted = WorkedBox::seeded("reformat");
@@ -352,9 +359,13 @@ fn ledger_bytes_are_the_sole_chain_of_trust() {
         lines[2] = lines[2].replacen("\"rotation_deg\":-0.15", "\"rotation_deg\":-0.150", 1);
         lines
     });
-    assert_eq!(
-        report(&reformatted.root).archive_issues,
-        [ArchiveIssue::ChainMismatch { line: 3 }]
+    let found = report(&reformatted.root).archive_issues;
+    assert_eq!(found[0], ArchiveIssue::ChainMismatch { line: 3 });
+    assert!(
+        found
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
+        "{found:?}"
     );
 
     let swapped = WorkedBox::seeded("swap");
@@ -362,13 +373,20 @@ fn ledger_bytes_are_the_sole_chain_of_trust() {
         lines.swap(2, 3);
         lines
     });
+    let found = report(&swapped.root).archive_issues;
     assert_eq!(
-        report(&swapped.root).archive_issues,
+        found[..3],
         [
             ArchiveIssue::ChainMismatch { line: 3 },
             ArchiveIssue::ChainMismatch { line: 4 },
             ArchiveIssue::ChainMismatch { line: 5 },
         ]
+    );
+    assert!(
+        found
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
+        "{found:?}"
     );
 }
 
@@ -987,6 +1005,41 @@ fn identical_bytes_are_deduplicated_into_one_raw_file() {
     assert_eq!(raw_count(&boxed.root), 3);
     assert!(boxed.report().ok);
     assert_eq!(boxed.summary().capture_count, 4);
+}
+
+#[test]
+fn intra_call_duplicate_bytes_are_deduplicated_without_orphans() {
+    let boxed = WorkedBox::seeded("intra-call-dedup");
+    let mut request = ingest(&boxed.root, "pair.tif", b"pair-bytes", "cap_pair");
+    request.ir_plane = Some(request.source_path.clone());
+    let receipt = ingest_file(&boxed.root, request).expect("dual-plane ingest");
+    let planes = captured(&receipt).channel_planes;
+    assert_eq!(planes.len(), 2);
+    assert_eq!(planes[0].path, planes[1].path);
+    assert_eq!(planes[0].sha256, planes[1].sha256);
+    assert_eq!(
+        raw_count(&boxed.root),
+        3,
+        "identical source and IR bytes share one content address"
+    );
+
+    let payload_sha = digest_of(b"shared-payload-bytes");
+    let payload = platenpus_fixtures::sidecar_source(
+        &boxed.root,
+        "shared-payload.jpg",
+        b"shared-payload-bytes",
+    );
+    let attachment = Attachment::new(SidecarDir::ExportSpool, &payload);
+    append(
+        &boxed.root,
+        export_attachment_record(&payload_sha),
+        &[attachment.clone(), attachment],
+    )
+    .expect("duplicate attachments");
+    assert_eq!(entry_count(&boxed.root), SEEDED + 2);
+    let found = boxed.report();
+    assert!(found.ok, "{found:?}");
+    assert!(found.archive_issues.is_empty(), "{found:?}");
 }
 
 #[test]
@@ -2972,19 +3025,12 @@ fn refuses_symlinked_bookkeeping(outcome: Result<(), CoreError>, name: &str) {
 fn symlinked_bookkeeping_files_are_refused_without_following_or_mutating() {
     use std::os::unix::fs::symlink;
 
-    for (name, external_name) in [
-        ("ledger.jsonl", "external-ledger.jsonl"),
-        ("manifest.json", "external-manifest.json"),
-    ] {
+    for name in ["ledger.jsonl", "manifest.json", ".lock"] {
         let boxed = WorkedBox::seeded(&format!("bookkeeping-symlink-{name}"));
-        let ledger = std::fs::read(boxed.ledger()).expect("ledger");
-        let manifest = std::fs::read(boxed.manifest()).expect("manifest");
-        let external = boxed.root.join(external_name);
-        let live = match name {
-            "ledger.jsonl" => boxed.ledger(),
-            _ => boxed.manifest(),
-        };
-        std::fs::write(&external, std::fs::read(&live).expect("live bytes")).expect("external");
+        let live = boxed.root.join("archive").join(name);
+        let original = std::fs::read(&live).expect("live bytes");
+        let external = boxed.root.join(format!("external-{name}"));
+        std::fs::write(&external, &original).expect("external");
         std::fs::remove_file(&live).expect("remove bookkeeping file");
         symlink(&external, &live).expect("bookkeeping symlink");
 
@@ -3011,7 +3057,11 @@ fn symlinked_bookkeeping_files_are_refused_without_following_or_mutating() {
             name,
         );
         refuses_symlinked_bookkeeping(verify(&boxed.root, None).map(|_| ()), name);
-        assert!(std::fs::read_to_string(&external).is_ok(), "{name}");
+        assert_eq!(
+            std::fs::read(&external).expect("external"),
+            original,
+            "{name}"
+        );
         assert!(
             std::fs::symlink_metadata(&live)
                 .expect("bookkeeping link")
@@ -3019,16 +3069,11 @@ fn symlinked_bookkeeping_files_are_refused_without_following_or_mutating() {
                 .is_symlink(),
             "{name}"
         );
-        if name == "ledger.jsonl" {
-            assert_eq!(std::fs::read(&external).expect("external"), ledger);
-        } else {
-            assert_eq!(std::fs::read(&external).expect("external"), manifest);
-        }
     }
 }
 
 #[test]
-fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
+fn an_unparseable_linked_entry_never_counts_as_a_manifest_head() {
     let boxed = WorkedBox::seeded("unparseable-behind");
     let hashes: Vec<Sha256Digest> = boxed
         .entries()
@@ -3047,31 +3092,18 @@ fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
     write_manifest(&boxed.root, 1, hashes.last(), SEEDED);
 
     let found = boxed.report();
-    assert!(
-        found.archive_issues.iter().any(
-            |issue| matches!(issue, ArchiveIssue::UnparseableEntry { line } if *line == SEEDED + 1)
-        ),
+    assert_eq!(
+        found.archive_issues,
+        [ArchiveIssue::UnparseableEntry { line: SEEDED + 1 }],
         "{found:?}"
     );
+    assert_eq!(found.record_count, SEEDED);
+    assert_eq!(found.records_checked, SEEDED);
     assert!(
         !found
             .archive_issues
             .contains(&ArchiveIssue::ChainMismatch { line: SEEDED + 1 }),
         "the forged line must be genuinely hash-linked: {found:?}"
-    );
-    assert!(
-        found
-            .archive_issues
-            .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
-        "a hash-linked entry with an unparseable payload is a mismatch: {found:?}"
-    );
-    assert!(
-        !found
-            .archive_issues
-            .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::ManifestBehindLedger { .. })),
-        "only a fully decodable ledger may be classified as behind: {found:?}"
     );
     assert!(matches!(
         boxed.repair(),
@@ -3301,6 +3333,42 @@ fn a_read_only_archive_without_a_lock_never_creates_one() {
         1,
         "a refused append must leave no attachment temp behind"
     );
+}
+
+#[test]
+fn a_missing_archive_lock_is_recreated_by_repair_manifest() {
+    let boxed = WorkedBox::seeded("lock-recovery");
+    let lock = boxed.root.join("archive/.lock");
+    std::fs::remove_file(&lock).expect("drop lock");
+    assert!(matches!(
+        ingest_file(
+            &boxed.root,
+            ingest(&boxed.root, "no-lock.tif", b"no-lock-bytes", "cap_no_lock"),
+        ),
+        Err(CoreError::LockMissing(_))
+    ));
+    assert!(!lock.exists(), "a refused ingest must never create .lock");
+
+    let receipt = boxed.repair().expect("repair recreates the lock");
+    assert!(receipt.lock_recreated, "{receipt:?}");
+    assert_eq!(receipt.ledger_action, LedgerRepair::None);
+    assert!(lock.is_file(), "repair must recreate archive/.lock");
+    assert_eq!(receipt.manifest.record_count, SEEDED);
+    assert!(boxed.report().ok);
+    ingest_file(
+        &boxed.root,
+        ingest(
+            &boxed.root,
+            "with-lock.tif",
+            b"with-lock-bytes",
+            "cap_with_lock",
+        ),
+    )
+    .expect("ingest succeeds once the lock is back");
+    assert!(boxed.report().ok);
+
+    let second = boxed.repair().expect("second repair");
+    assert!(!second.lock_recreated, "a present lock is never recreated");
 }
 
 #[test]

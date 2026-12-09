@@ -168,6 +168,7 @@ impl ArchiveLock {
     pub fn create_for_init(root: &Path) -> Result<Self, CoreError> {
         ensure_dir(&archive_root(root))?;
         let path = lock_path(root);
+        require_regular(&path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -181,6 +182,7 @@ impl ArchiveLock {
 
     pub fn acquire(root: &Path) -> Result<Self, CoreError> {
         let path = lock_path(root);
+        require_regular(&path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -194,8 +196,22 @@ impl ArchiveLock {
         Ok(Self { _file: file })
     }
 
+    pub fn recreate(root: &Path) -> Result<Self, CoreError> {
+        let path = lock_path(root);
+        require_regular(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|source| CoreError::io(&path, source))?;
+        file.lock().map_err(|source| CoreError::io(&path, source))?;
+        Ok(Self { _file: file })
+    }
+
     pub fn shared(root: &Path) -> Result<Option<Self>, CoreError> {
         let path = lock_path(root);
+        require_regular(&path)?;
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -281,51 +297,9 @@ fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
         match fs::hard_link(temp, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-                match copy_publish(temp, &candidate)? {
-                    Some(published) => return Ok(published),
-                    None => continue,
-                }
-            }
             Err(source) => return Err(CoreError::io(&candidate, source)),
         }
     }
-}
-
-fn copy_publish(temp: &Path, candidate: &Path) -> Result<Option<PathBuf>, CoreError> {
-    let mut output = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(candidate)
-    {
-        Ok(file) => file,
-        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-        Err(source) => return Err(CoreError::io(candidate, source)),
-    };
-    match copy_stream(temp, &mut output, candidate) {
-        Ok(()) => Ok(Some(candidate.to_path_buf())),
-        Err(error) => {
-            drop(output);
-            discard(candidate);
-            Err(error)
-        }
-    }
-}
-
-fn copy_stream(temp: &Path, output: &mut File, candidate: &Path) -> Result<(), CoreError> {
-    let mut input = BufReader::new(File::open(temp).map_err(|source| CoreError::io(temp, source))?);
-    digest(
-        &mut input,
-        |source| CoreError::io(temp, source),
-        |chunk| {
-            output
-                .write_all(chunk)
-                .map_err(|source| CoreError::io(candidate, source))
-        },
-    )?;
-    output
-        .sync_all()
-        .map_err(|source| CoreError::io(candidate, source))
 }
 
 fn stage_into_quarantine(
@@ -338,8 +312,8 @@ fn stage_into_quarantine(
     let sealed = seal_temp(temp, digest).and_then(|()| publish(dir, temp, name));
     match sealed {
         Ok(candidate) => {
-            set_read_only(&candidate, true)?;
             discard(temp);
+            set_read_only(&candidate, true)?;
             sync_dir(dir)?;
             Ok(candidate)
         }
@@ -781,8 +755,30 @@ mod tests {
         );
         let destination = quarantine_dir(&dir).join("ledger-tail.bin");
         assert_eq!(fs::read(&destination).expect("moved"), b"tail-bytes");
+        assert!(
+            fs::metadata(&destination)
+                .expect("meta")
+                .permissions()
+                .readonly()
+        );
         assert!(!source.exists());
         assert_eq!(hidden_temps(&quarantine_dir(&dir)), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_new_publishes_its_bytes_read_only() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("write-new");
+        let published = write_new(&dir, "manifest.json", b"fresh-bytes").expect("write new");
+        assert_eq!(fs::read(&published).expect("published"), b"fresh-bytes");
+        assert!(
+            fs::metadata(&published)
+                .expect("meta")
+                .permissions()
+                .readonly()
+        );
+        assert_eq!(hidden_temps(&dir), Vec::<String>::new());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -994,30 +990,6 @@ mod tests {
         let matching = dir.join("matching");
         fs::write(&matching, b"expected").expect("matching");
         assert_eq!(asset_fault(&matching, &expected), None);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_copy_publish_copies_independently_and_never_overwrites_a_squatter() {
-        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
-        let dir = scratch("copy-publish");
-        let temp = dir.join(".orphan.tif.4242.0.tmp");
-        fs::write(&temp, b"published bytes").expect("temp");
-        let candidate = dir.join("orphan.tif");
-        let published = copy_publish(&temp, &candidate)
-            .expect("copy publish")
-            .expect("candidate was free");
-        assert_eq!(published, candidate);
-        remove_file_clearing_readonly(&temp).expect("drop temp");
-        assert_eq!(
-            fs::read(&candidate).expect("published"),
-            b"published bytes",
-            "a copied publish must survive the temp going away"
-        );
-        let squatter = dir.join("squatter.tif");
-        fs::write(&squatter, b"resident").expect("squatter");
-        assert_eq!(copy_publish(&temp, &squatter).expect("squatted"), None);
-        assert_eq!(fs::read(&squatter).expect("squatter"), b"resident");
         let _ = fs::remove_dir_all(&dir);
     }
 

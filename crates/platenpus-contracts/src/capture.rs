@@ -327,17 +327,11 @@ impl CaptureRecord {
         if self.pass_index.is_some() == file_ingest {
             return Err(ContractError::FieldValueMismatch(Field::PassIndex));
         }
-        let transport_coherent = match file_ingest {
-            true => self
-                .device
-                .as_ref()
-                .is_none_or(|device| device.transport.is_file()),
-            false => self
-                .device
-                .as_ref()
-                .is_none_or(|device| !device.transport.is_file()),
-        };
-        if !transport_coherent {
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.transport.is_file() != file_ingest)
+        {
             return Err(ContractError::FieldValueMismatch(Field::DeviceTransport));
         }
         if file_ingest && self.requested_settings.is_some() {
