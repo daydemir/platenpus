@@ -44,8 +44,12 @@ impl Workspace {
         assert!(!success, "command should fail: {args:?}");
         let value = parse(&stderr);
         assert!(
-            value.get("error").and_then(Value::as_str).is_some(),
-            "stderr must be structured JSON: {stderr}"
+            value.get("error_kind").and_then(Value::as_str).is_some(),
+            "stderr must be structured JSON with error_kind: {stderr}"
+        );
+        assert!(
+            value.get("message").and_then(Value::as_str).is_some(),
+            "stderr must carry a message: {stderr}"
         );
         value
     }
@@ -178,7 +182,44 @@ fn unknown_subcommand_fails_with_structured_json() {
     let (success, _, stderr) = tool(&["definitely-not-a-command"]);
     assert!(!success);
     let value = parse(&stderr);
-    assert!(value.get("error").and_then(Value::as_str).is_some());
+    assert_eq!(value["error_kind"], "invalid_arguments");
+    assert!(value.get("message").and_then(Value::as_str).is_some());
+}
+
+#[test]
+fn typed_error_kinds_are_stable_for_machine_callers() {
+    let workspace = Workspace::new("error-kinds");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"payload");
+
+    let already = workspace.fails(&["init"]);
+    assert_eq!(already["error_kind"], "already_initialized");
+
+    let duplicate = workspace.ingest_args(&source, "cap_dup");
+    workspace.value(&duplicate);
+    let rejected = workspace.fails(&duplicate);
+    assert_eq!(rejected["error_kind"], "duplicate_record_id");
+
+    let transmittance = workspace.fails(&[
+        "density",
+        "--transmittance",
+        "0.5",
+        "--base-transmittance",
+        "0",
+    ]);
+    assert_eq!(transmittance["error_kind"], "contract");
+
+    let missing = workspace.fails(&workspace.ingest_args("no-such-file.tif", "cap_missing_source"));
+    assert_eq!(missing["error_kind"], "io");
+}
+
+#[test]
+fn not_initialized_is_reported_by_kind() {
+    let workspace = Workspace::new("uninitialized");
+    let status = workspace.fails(&["status"]);
+    assert_eq!(status["error_kind"], "not_initialized");
+    let verify = workspace.fails(&["verify"]);
+    assert_eq!(verify["error_kind"], "not_initialized");
 }
 
 #[test]
@@ -394,8 +435,9 @@ fn repair_manifest_quarantines_an_orphan_and_verify_then_succeeds() {
     let repaired = workspace.value(&["repair-manifest"]);
     assert_eq!(
         repaired["quarantined_assets"],
-        serde_json::json!(["raw/orphan_left_by_crash.tif"])
+        serde_json::json!(["quarantine/orphan_left_by_crash.tif"])
     );
+    assert_eq!(repaired["ledger_action"]["kind"], "none");
     assert!(!quarantined.exists());
     assert!(
         workspace

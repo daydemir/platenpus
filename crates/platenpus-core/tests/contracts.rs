@@ -1,105 +1,212 @@
-use platenpus_core::{ingest_file, verify};
-use platenpus_fixtures::{WorkedBox, ingest};
+use platenpus_contracts::{
+    AssertionRecord, ContractError, CostAndTime, EvaluationRunRecord, ExportIntentAndReceipt,
+    ItemGeometryRecord, RenderRepairRecord, Sha256Digest,
+};
+use platenpus_core::{LedgerRecord, append, entries, ingest_file, verify};
+use platenpus_fixtures::{WorkedBox, digest_of, ingest};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-fn record(boxed: &WorkedBox, id: &str) -> Value {
-    let entry = platenpus_core::entries(&boxed.root)
+fn raw(boxed: &WorkedBox, id: &str) -> String {
+    entries(&boxed.root)
         .expect("entries")
         .into_iter()
-        .find(|entry| {
-            entry
-                .parse()
-                .map(|record| record.id().as_str() == id)
-                .unwrap_or(false)
-        })
-        .expect("record present");
-    serde_json::from_str(entry.record.get()).expect("record json")
+        .find(|entry| entry.parse().is_ok_and(|record| record.id().as_str() == id))
+        .map(|entry| entry.record.get().to_owned())
+        .expect("record present")
+}
+
+fn value(boxed: &WorkedBox, id: &str) -> Value {
+    serde_json::from_str(&raw(boxed, id)).expect("record json")
+}
+
+fn typed<T: DeserializeOwned>(value: &Value) -> T {
+    serde_json::from_value(value.clone()).expect("typed record")
 }
 
 #[test]
-fn capture_and_geometry_match_their_frozen_contracts() {
-    let boxed = WorkedBox::seeded("shape");
-    let capture = record(&boxed, "cap_front_01");
-    assert_eq!(capture["schema_version"], "capture.v1");
-    assert_eq!(capture["batch_id"], "box_demo_003");
-    assert_eq!(capture["physical_side"], "front");
-    assert_eq!(capture["acquisition_kind"], "direct_os");
-    assert_eq!(capture["device"]["transport"], "ica");
-    assert_eq!(capture["dimensions_px"]["width"], 5100);
-    assert_eq!(capture["dimensions_px"]["exif_orientation"], 1);
-    assert_eq!(capture["effective_bit_depth"], 16);
-    assert_eq!(capture["transfer_function"], "linear");
-    assert_eq!(capture["channel_planes"][0]["role"], "rgb");
-    assert_eq!(capture["channel_planes"][0]["channel_order"], "rgb");
-    assert_eq!(capture["captured_at_utc"], "2026-12-08T10:01:12Z");
+fn every_archived_record_round_trips_byte_for_byte() {
+    let boxed = WorkedBox::seeded("roundtrip");
+    let archived = entries(&boxed.root).expect("entries");
+    assert_eq!(archived.len(), 16);
+    for entry in &archived {
+        let parsed = entry.parse().expect("parse");
+        let reserialized = parsed.to_raw().expect("raw");
+        assert_eq!(reserialized.get(), entry.record.get());
+        assert_eq!(
+            parsed,
+            LedgerRecord::from_json(entry.record.get()).expect("reparse")
+        );
+        assert_eq!(parsed.validate(), Ok(()));
+    }
+}
 
-    let geometry = record(&boxed, "geom_p2_rev2");
-    assert_eq!(geometry["schema_version"], "item_geometry.v1");
-    assert_eq!(geometry["review_state"], "user_adjusted");
-    assert_eq!(geometry["back_association"]["status"], "paired_confirmed");
-    assert_eq!(geometry["back_association"]["flip_model_used"], "manual");
+#[test]
+fn capture_rejects_non_finite_or_non_positive_requested_dpi() {
+    let boxed = WorkedBox::seeded("dpi");
+    let mut capture: Value = value(&boxed, "cap_front_01");
+
+    for dpi in [0.0, -1.0] {
+        capture["requested_settings"]["dpi"] = serde_json::json!(dpi);
+        let typed: platenpus_contracts::CaptureRecord = typed(&capture);
+        assert_eq!(
+            typed.validate(),
+            Err(ContractError::FieldValueMismatch("requested_settings.dpi")),
+            "dpi {dpi} must be rejected"
+        );
+    }
+
+    let mut record: platenpus_contracts::CaptureRecord = typed(&value(&boxed, "cap_front_01"));
+    if let Some(settings) = record.requested_settings.as_mut() {
+        settings.dpi = f64::NAN;
+    }
     assert_eq!(
-        geometry["back_association"]["preserved_in_archive"],
-        Value::Bool(true)
+        record.validate(),
+        Err(ContractError::FieldValueMismatch("requested_settings.dpi"))
     );
-    let p2 = geometry["front_region"]["polygon_px"].clone();
-    assert_eq!(p2[0], serde_json::json!([290.0, 310.0]));
-    assert_ne!(
-        p2,
-        record(&boxed, "geom_p1_rev1")["front_region"]["polygon_px"]
-    );
-    assert_ne!(
-        p2,
-        record(&boxed, "geom_p3_rev1")["front_region"]["polygon_px"]
-    );
-    let blank = record(&boxed, "geom_p3_rev1");
-    assert_eq!(blank["back_association"]["status"], "paired_blank");
+
+    let mut record: platenpus_contracts::CaptureRecord = typed(&value(&boxed, "cap_front_01"));
+    if let Some(settings) = record.requested_settings.as_mut() {
+        settings.exposure_ev = Some(f64::INFINITY);
+    }
     assert_eq!(
-        blank["back_association"]["blank_back_detected"],
-        Value::Bool(true)
+        record.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "requested_settings.exposure_ev"
+        ))
     );
 }
 
 #[test]
-fn assertions_render_and_receipts_match_their_frozen_contracts() {
-    let boxed = WorkedBox::seeded("shape2");
-    let date = record(&boxed, "asrt_p1_date_handwriting");
-    assert_eq!(date["schema_version"], "assertion.v1");
-    assert_eq!(date["field_name"], "exposure_date_edtf");
-    assert_eq!(date["value"]["kind"], "date");
-    assert_eq!(date["value"]["edtf"], "1986-22");
-    assert!(date["value"].get("precision").is_none());
-    assert_eq!(date["provenance"]["asserted_by"], "vlm_local");
-    let place = record(&boxed, "asrt_p1_place_bodrum");
-    assert_eq!(place["value"]["kind"], "place");
-    assert_eq!(place["value"]["lat"], 37.0344);
-    assert_eq!(place["value"]["uncertainty_radius_m"], 250.0);
-    let face = record(&boxed, "asrt_p2_face_rev3_assign");
-    assert_eq!(face["superseded_revision"], 2);
-    assert_eq!(face["value"]["local_person_id"], "person_ali");
+fn evaluation_rejects_non_finite_or_negative_cost() {
+    let boxed = WorkedBox::seeded("cost");
+    let mut run: EvaluationRunRecord = typed(&value(&boxed, "eval_crop_20261208_01"));
+    assert_eq!(run.validate(), Ok(()));
 
-    let render = record(&boxed, "ren_p1_rev1");
-    assert_eq!(render["schema_version"], "render_repair.v1");
-    assert_eq!(render["film_physics"]["density_formula"], "-log10(T / T_b)");
-    assert_eq!(render["operations"][1]["op"], "beer_lambert_fade");
+    run.cost_and_time = CostAndTime {
+        wall_seconds: -1.0,
+        council_tokens_cost_units: 0.0,
+    };
     assert_eq!(
-        render["ir_registration"]["bailout_reason"],
-        "no_ir_plane_on_reflective_print"
-    );
-    assert_eq!(
-        render["repair_safety"]["outside_mask_byte_identical"],
-        Value::Bool(true)
+        run.validate(),
+        Err(ContractError::FieldValueMismatch("cost_and_time"))
     );
 
-    let lost = record(&boxed, "exp_gp_p2_attempt1");
-    assert_eq!(lost["schema_version"], "export_receipt.v1");
-    assert_eq!(lost["destination"]["kind"], "google_photos");
-    assert_eq!(lost["status"], "uncertain_lost_ack");
-    assert_eq!(lost["field_outcomes"]["date"], "unobservable");
-    let reconciled = record(&boxed, "exp_gp_p2_attempt2_reconciled");
-    assert_eq!(reconciled["status"], "reconciled");
-    assert_eq!(reconciled["payload_sha256"], lost["payload_sha256"]);
-    assert_eq!(reconciled["remote_id"], "GP_MEDIA_ITEM_987654");
+    run.cost_and_time = CostAndTime {
+        wall_seconds: 1.0,
+        council_tokens_cost_units: f64::NAN,
+    };
+    assert_eq!(
+        run.validate(),
+        Err(ContractError::FieldValueMismatch("cost_and_time"))
+    );
+}
+
+#[test]
+fn geometry_rejects_a_non_finite_back_rotation() {
+    let boxed = WorkedBox::seeded("rotation");
+    let mut geometry: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
+    assert_eq!(geometry.validate(), Ok(()));
+
+    geometry.back_association.rotation_deg = Some(f64::NAN);
+    assert_eq!(
+        geometry.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "back_association.rotation_deg"
+        ))
+    );
+}
+
+#[test]
+fn assertion_rejects_degenerate_face_boxes() {
+    let boxed = WorkedBox::seeded("box");
+    let base: AssertionRecord = typed(&value(&boxed, "asrt_p2_face_rev1"));
+    assert_eq!(base.validate(), Ok(()));
+
+    for box_px in [
+        [10.0, 10.0, 10.0, 20.0],
+        [10.0, 10.0, 20.0, 10.0],
+        [0.0; 4],
+        [f64::NAN, 10.0, 20.0, 20.0],
+    ] {
+        let mut record = base.clone();
+        if let platenpus_contracts::AssertionValue::Person { box_px: slot, .. } = &mut record.value
+        {
+            *slot = box_px;
+        }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("box_px")),
+            "box {box_px:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn assertion_rejects_degenerate_evidence_regions() {
+    let boxed = WorkedBox::seeded("region");
+    let base: AssertionRecord = typed(&value(&boxed, "asrt_p1_date_handwriting"));
+    assert_eq!(base.validate(), Ok(()));
+
+    for region in [
+        [300.0, 1200.0, 300.0, 1500.0],
+        [300.0, 1200.0, 1600.0, 1200.0],
+        [f64::INFINITY, 1200.0, 1600.0, 1500.0],
+    ] {
+        let mut record = base.clone();
+        if let Some(evidence) = record.evidence.as_mut() {
+            evidence.region_px = Some(region);
+        }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("region_px")),
+            "region {region:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn export_rejects_blank_remote_ids() {
+    let boxed = WorkedBox::seeded("remote");
+    let base: ExportIntentAndReceipt = typed(&value(&boxed, "exp_gp_p2_attempt2_reconciled"));
+    assert_eq!(base.validate(), Ok(()));
+
+    for blank in ["", "   ", "\t"] {
+        let mut receipt = base.clone();
+        receipt.remote_id = Some(blank.to_owned());
+        assert_eq!(
+            receipt.validate(),
+            Err(ContractError::FieldValueMismatch("remote_id")),
+            "remote id {blank:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn render_references_its_ir_plane_digest() {
+    let boxed = WorkedBox::seeded("ir-digest");
+    let mut render: Value = value(&boxed, "ren_p1_rev1");
+    render["id"] = serde_json::json!("ren_p1_ir_rev2");
+    render["revision"] = serde_json::json!(2);
+    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(boxed.front_sha);
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&render.to_string()).expect("render"),
+    )
+    .expect("IR plane digest is declared");
+
+    let wrong = Sha256Digest::from_hex(&"d".repeat(64)).expect("digest");
+    render["id"] = serde_json::json!("ren_p1_ir_rev3");
+    render["revision"] = serde_json::json!(3);
+    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(wrong);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&render.to_string()).expect("render"),
+        ),
+        Err(platenpus_core::CoreError::CaptureDigestMismatch { .. })
+    ));
+    assert!(verify(&boxed.root).expect("verify").ok);
 }
 
 #[test]
@@ -122,7 +229,20 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
         receipt.record.channel_planes[0].original_filename,
         "incoming.tif"
     );
+    assert_eq!(receipt.record.channel_planes[0].sha256, digest_of(b"abc"));
     let report = verify(&boxed.root).expect("verify");
     assert!(report.ok);
     assert!(report.issues.is_empty());
+}
+
+#[test]
+fn render_records_survive_a_full_contract_round_trip() {
+    let boxed = WorkedBox::seeded("render-roundtrip");
+    let render: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
+    assert_eq!(render.validate(), Ok(()));
+    let text = serde_json::to_string(&render).expect("serialize");
+    assert_eq!(
+        serde_json::from_str::<RenderRepairRecord>(&text).expect("parse"),
+        render
+    );
 }

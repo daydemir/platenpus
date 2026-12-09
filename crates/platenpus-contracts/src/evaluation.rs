@@ -126,6 +126,17 @@ pub struct CostAndTime {
     pub council_tokens_cost_units: f64,
 }
 
+impl CostAndTime {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        let valid = |value: f64| value.is_finite() && value >= 0.0;
+        if valid(self.wall_seconds) && valid(self.council_tokens_cost_units) {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("cost_and_time"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationRunRecord {
@@ -171,6 +182,7 @@ impl EvaluationRunRecord {
         if let Some(host) = &self.host_environment {
             host.validate()?;
         }
+        self.cost_and_time.validate()?;
         for score in self.scores.per_stratum.iter().flatten().map(|(_, v)| v) {
             score.validate()?;
         }

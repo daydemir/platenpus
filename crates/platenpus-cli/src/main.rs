@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SideArg {
     Front,
@@ -68,7 +67,9 @@ enum Command {
     Verify,
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
-    #[command(about = "Rewrite manifest.json from a verified ledger hash chain")]
+    #[command(
+        about = "Recover a torn ledger tail, rebuild manifest.json and quarantine unreferenced raw files"
+    )]
     RepairManifest,
     #[command(about = "Compute relative optical density -log10(max(T, eps) / T_b)")]
     Density {
@@ -99,6 +100,17 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
+}
+
+impl CliError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Core(error) => error.kind(),
+            Self::Contract(_) => "contract",
+            Self::Json(_) => "json",
+            Self::VerificationFailed(_) => "verification_failed",
+        }
+    }
 }
 
 fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
@@ -161,17 +173,20 @@ fn main() -> ExitCode {
     match Cli::try_parse() {
         Ok(cli) => match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(error.to_string()),
+            Err(error) => fail(error.kind(), error.to_string()),
         },
         Err(error) if !error.use_stderr() => {
             let _ = error.print();
             ExitCode::SUCCESS
         }
-        Err(error) => fail(error.to_string()),
+        Err(error) => fail("invalid_arguments", error.to_string()),
     }
 }
 
-fn fail(message: String) -> ExitCode {
-    eprintln!("{}", serde_json::json!({ "error": message }));
+fn fail(kind: &str, message: String) -> ExitCode {
+    eprintln!(
+        "{}",
+        serde_json::json!({ "error_kind": kind, "message": message })
+    );
     ExitCode::FAILURE
 }

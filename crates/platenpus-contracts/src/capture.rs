@@ -179,6 +179,20 @@ pub struct RequestedSettings {
     pub exposure_ev: Option<f64>,
 }
 
+impl RequestedSettings {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if !(self.dpi.is_finite() && self.dpi > 0.0) {
+            return Err(ContractError::FieldValueMismatch("requested_settings.dpi"));
+        }
+        if self.exposure_ev.is_some_and(|value| !value.is_finite()) {
+            return Err(ContractError::FieldValueMismatch(
+                "requested_settings.exposure_ev",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActualSettings {
@@ -268,6 +282,9 @@ impl CaptureRecord {
         }
         if let Some(actual) = &self.actual_settings {
             actual.validate()?;
+        }
+        if let Some(requested) = &self.requested_settings {
+            requested.validate()?;
         }
         Ok(())
     }

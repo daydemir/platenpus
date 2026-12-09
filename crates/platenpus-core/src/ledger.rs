@@ -1,13 +1,16 @@
 use platenpus_contracts::{
-    AssertionRecord, CaptureRecord, Contract, ContractError, EvaluationRunRecord,
-    ExportIntentAndReceipt, ItemGeometryRecord, RecordId, RenderRepairRecord, Sha256Digest,
+    AssertionRecord, CaptureRecord, ChannelPlane, Contract, ContractError, EvaluationRunRecord,
+    ExportIntentAndReceipt, ItemGeometryRecord, RecordId, RelativeAssetPath, RenderRepairRecord,
+    Sha256Digest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::{CoreError, fsx};
+use fsx::LedgerLine;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LedgerRecord {
@@ -19,7 +22,7 @@ pub enum LedgerRecord {
     Evaluation(Box<EvaluationRunRecord>),
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SchemaProbe {
     schema_version: Contract,
 }
@@ -61,6 +64,13 @@ impl LedgerRecord {
         }
     }
 
+    pub fn channel_planes(&self) -> &[ChannelPlane] {
+        match self {
+            Self::Capture(record) => &record.channel_planes,
+            _ => &[],
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ContractError> {
         match self {
             Self::Capture(record) => record.validate(),
@@ -87,7 +97,11 @@ impl LedgerRecord {
             }
             Self::Render(render) => {
                 let reference = &render.immutable_original_ref;
-                vec![(&reference.capture_id, Some(&reference.rgb_sha256))]
+                let mut references = vec![(&reference.capture_id, Some(&reference.rgb_sha256))];
+                if let Some(ir) = &reference.ir_sha256 {
+                    references.push((&reference.capture_id, Some(ir)));
+                }
+                references
             }
             Self::Assertion(assertion) => assertion
                 .evidence
@@ -143,10 +157,11 @@ impl LedgerEntry {
         LedgerRecord::from_json(self.record.get())
     }
 
-    pub fn links_to(&self, expected_prev: Option<&Sha256Digest>) -> Result<bool, CoreError> {
-        Ok(self.prev_entry_sha256.as_ref() == expected_prev
-            && fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record))?
-                == self.entry_sha256)
+    pub fn self_hashed(&self) -> Result<bool, CoreError> {
+        Ok(
+            fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record))?
+                == self.entry_sha256,
+        )
     }
 }
 
@@ -162,20 +177,11 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 impl Default for ArchiveManifest {
     fn default() -> Self {
-        Self::of(&[])
+        Self::from_hashes(&[])
     }
 }
 
 impl ArchiveManifest {
-    pub fn of(entries: &[LedgerEntry]) -> Self {
-        Self::from_hashes(
-            &entries
-                .iter()
-                .map(|entry| entry.entry_sha256.clone())
-                .collect::<Vec<_>>(),
-        )
-    }
-
     pub fn from_hashes(hashes: &[Sha256Digest]) -> Self {
         Self {
             format_version: MANIFEST_FORMAT_VERSION,
@@ -265,14 +271,6 @@ pub enum LedgerDamage {
 }
 
 impl LedgerDamage {
-    pub fn line(&self) -> usize {
-        match self {
-            Self::TornTail { line, .. }
-            | Self::Unparseable { line, .. }
-            | Self::Unlinked { line } => *line,
-        }
-    }
-
     pub fn error(&self) -> CoreError {
         match self {
             Self::TornTail { line, byte_offset } => CoreError::TornLedgerTail {
@@ -294,7 +292,7 @@ pub struct Chain {
     pub manifest: ManifestState,
     pub terminated: bool,
     pub length: u64,
-    pub fragment: Option<(usize, u64)>,
+    pub fragment: Option<LedgerLine>,
 }
 
 impl Chain {
@@ -313,6 +311,19 @@ impl Chain {
         self.entries()
             .map(|entry| entry.entry_sha256.clone())
             .collect()
+    }
+
+    pub fn records(&self) -> Result<Vec<LedgerRecord>, CoreError> {
+        self.entries().map(LedgerEntry::parse).collect()
+    }
+
+    pub fn referenced_paths(&self) -> Result<BTreeSet<RelativeAssetPath>, CoreError> {
+        Ok(self
+            .records()?
+            .iter()
+            .flat_map(LedgerRecord::channel_planes)
+            .map(|plane| plane.path.clone())
+            .collect())
     }
 
     pub fn damage(&self) -> Vec<LedgerDamage> {
@@ -336,8 +347,11 @@ impl Chain {
             }
             damage.push(fault);
         }
-        if let Some((line, byte_offset)) = self.fragment {
-            damage.push(LedgerDamage::TornTail { line, byte_offset });
+        if let Some(tail) = &self.fragment {
+            damage.push(LedgerDamage::TornTail {
+                line: tail.number,
+                byte_offset: tail.byte_offset,
+            });
         } else if !self.terminated && !self.lines.is_empty() {
             damage.push(LedgerDamage::TornTail {
                 line: self.depth(),
@@ -365,11 +379,8 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
         anchored = matches!(chained.outcome, LineOutcome::Parsed(_));
         lines.push(chained);
     }
-    let mut fragment = text
-        .fragment
-        .as_ref()
-        .map(|tail| (tail.line, tail.byte_offset));
-    if let Some(tail) = text.fragment
+    let mut fragment = text.fragment;
+    if let Some(tail) = &fragment
         && let Ok(entry) = serde_json::from_slice::<LedgerEntry>(&tail.bytes)
     {
         let chained = chain_line(
@@ -400,7 +411,9 @@ fn chain_line(
 ) -> Result<ChainLine, CoreError> {
     match outcome {
         Ok(entry) => {
-            let linked = !anchored || entry.links_to(previous.as_ref())?;
+            let previous_matches =
+                !anchored || entry.prev_entry_sha256.as_ref() == previous.as_ref();
+            let linked = previous_matches && entry.self_hashed()?;
             *previous = Some(entry.entry_sha256.clone());
             Ok(ChainLine {
                 number,

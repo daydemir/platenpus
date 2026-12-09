@@ -81,7 +81,7 @@ pub enum ArchiveIssue {
         line: usize,
     },
     OrphanAsset {
-        path: String,
+        path: RelativeAssetPath,
     },
     RawDirUnreadable {
         detail: String,
@@ -119,108 +119,238 @@ enum RevisionScope {
     Assertion(LogicalItemId, FieldName, AssertionSubject),
     Render(LogicalItemId),
     Export(LogicalItemId, DestinationKind),
-    Evaluation(RecordId),
 }
 
 #[derive(Default)]
 struct ScopeTrace {
     revisions: Vec<u32>,
-    record_ids: Vec<RecordId>,
 }
 
 #[derive(Default)]
-struct Tracker {
-    issues: Vec<VerificationIssue>,
-    archive_issues: Vec<ArchiveIssue>,
+pub(crate) struct LogicalAudit {
     ids: BTreeSet<RecordId>,
     captures: BTreeMap<RecordId, BTreeSet<Sha256Digest>>,
-    references: BTreeSet<RelativeAssetPath>,
     items: BTreeSet<LogicalItemId>,
     scopes: BTreeMap<RevisionScope, ScopeTrace>,
     supersedes: Vec<(RecordId, RevisionScope, u32)>,
+    reconciled: BTreeSet<(LogicalItemId, DestinationKind)>,
     assets: usize,
 }
 
-impl Tracker {
-    fn fail(&mut self, record_id: &RecordId, kind: IssueKind) {
-        self.issues
-            .push(VerificationIssue::new(record_id.clone(), kind));
+impl LogicalAudit {
+    pub(crate) fn observe(&mut self, record: &LedgerRecord) -> Vec<VerificationIssue> {
+        let id = record.id().clone();
+        let mut issues = Vec::new();
+        if !self.ids.insert(id.clone()) {
+            issues.push(VerificationIssue::new(id.clone(), IssueKind::DuplicateId));
+        }
+        match record {
+            LedgerRecord::Capture(capture) => {
+                self.captures.insert(
+                    capture.id.clone(),
+                    capture
+                        .channel_planes
+                        .iter()
+                        .map(|plane| plane.sha256.clone())
+                        .collect(),
+                );
+                self.assets += capture.channel_planes.len();
+            }
+            LedgerRecord::Geometry(geometry) => {
+                self.observe_revision(
+                    &geometry.id,
+                    RevisionScope::Geometry(geometry.logical_item_id.clone()),
+                    geometry.revision.get(),
+                    &mut issues,
+                );
+                self.items.insert(geometry.logical_item_id.clone());
+            }
+            LedgerRecord::Assertion(assertion) => {
+                let scope = RevisionScope::Assertion(
+                    assertion.logical_item_id.clone(),
+                    assertion.field_name,
+                    assertion_subject(assertion),
+                );
+                self.observe_revision(
+                    &assertion.id,
+                    scope.clone(),
+                    assertion.revision.get(),
+                    &mut issues,
+                );
+                if let Some(previous) = assertion.superseded_revision {
+                    self.supersedes
+                        .push((assertion.id.clone(), scope, previous.get()));
+                }
+                self.items.insert(assertion.logical_item_id.clone());
+            }
+            LedgerRecord::Render(render) => {
+                self.observe_revision(
+                    &render.id,
+                    RevisionScope::Render(render.logical_item_id.clone()),
+                    render.revision.get(),
+                    &mut issues,
+                );
+                self.items.insert(render.logical_item_id.clone());
+            }
+            LedgerRecord::Export(receipt) => {
+                self.observe_revision(
+                    &receipt.id,
+                    RevisionScope::Export(
+                        receipt.logical_item_id.clone(),
+                        receipt.destination.kind,
+                    ),
+                    receipt.revision.get(),
+                    &mut issues,
+                );
+                self.items.insert(receipt.logical_item_id.clone());
+                if receipt.status == ReceiptStatus::Reconciled
+                    && !self
+                        .reconciled
+                        .insert((receipt.logical_item_id.clone(), receipt.destination.kind))
+                {
+                    issues.push(VerificationIssue::new(
+                        id.clone(),
+                        IssueKind::DuplicateReconciledExport {
+                            attempt_id: receipt.attempt_id.clone(),
+                        },
+                    ));
+                }
+            }
+            LedgerRecord::Evaluation(_) => {}
+        }
+        for (capture_id, digest) in record.capture_references() {
+            self.resolve(&id, capture_id, digest, &mut issues);
+        }
+        issues
     }
 
-    fn fail_line(&mut self, line: usize) {
-        self.archive_issues
-            .push(ArchiveIssue::UnparseableEntry { line });
-    }
-
-    fn track(&mut self, record_id: &RecordId, scope: RevisionScope, revision: u32) {
+    fn observe_revision(
+        &mut self,
+        id: &RecordId,
+        scope: RevisionScope,
+        revision: u32,
+        issues: &mut Vec<VerificationIssue>,
+    ) {
         let trace = self.scopes.entry(scope).or_default();
+        if trace.revisions.last().is_some_and(|last| *last >= revision) {
+            let mut revisions = trace.revisions.clone();
+            revisions.push(revision);
+            issues.push(VerificationIssue::new(
+                id.clone(),
+                IssueKind::NonMonotonicRevision { revisions },
+            ));
+        }
         trace.revisions.push(revision);
-        trace.record_ids.push(record_id.clone());
     }
 
     fn resolve(
         &mut self,
-        record_id: &RecordId,
+        id: &RecordId,
         capture_id: &RecordId,
         digest: Option<&Sha256Digest>,
+        issues: &mut Vec<VerificationIssue>,
     ) {
         match (self.captures.get(capture_id), digest) {
-            (None, _) => self.fail(
-                record_id,
+            (None, _) => issues.push(VerificationIssue::new(
+                id.clone(),
                 IssueKind::DanglingCapture {
                     capture_id: capture_id.clone(),
                 },
-            ),
-            (Some(found), Some(digest)) if !found.contains(digest) => self.fail(
-                record_id,
-                IssueKind::CaptureHashMismatch {
-                    capture_id: capture_id.clone(),
-                    found: digest.clone(),
-                },
-            ),
+            )),
+            (Some(found), Some(digest)) if !found.contains(digest) => {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::CaptureHashMismatch {
+                        capture_id: capture_id.clone(),
+                        found: digest.clone(),
+                    },
+                ));
+            }
             (Some(_), _) => {}
         }
+    }
+
+    pub(crate) fn dangling_supersedes(&self) -> Vec<VerificationIssue> {
+        self.supersedes
+            .iter()
+            .filter(|(_, scope, previous)| {
+                self.scopes
+                    .get(scope)
+                    .is_none_or(|trace| !trace.revisions.contains(previous))
+            })
+            .map(|(id, _, previous)| {
+                VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingSupersedes {
+                        previous: *previous,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn assets(&self) -> usize {
+        self.assets
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.items.len()
+    }
+}
+
+fn assertion_subject(record: &platenpus_contracts::AssertionRecord) -> AssertionSubject {
+    match (&record.value, &record.subject_key) {
+        (AssertionValue::Person { .. }, Some(key)) => AssertionSubject::Face(key.clone()),
+        _ => AssertionSubject::Item,
     }
 }
 
 pub(crate) fn verify(root: &Path, chain: &Chain) -> Result<VerificationReport, CoreError> {
-    let mut tracker = Tracker::default();
+    let mut audit = LogicalAudit::default();
+    let mut issues = Vec::new();
+    let mut archive_issues = Vec::new();
     let damage = chain.damage();
-    let chain_valid = damage.is_empty();
-    report_damage(&damage, &mut tracker);
-    check_manifest(chain, chain_valid, &mut tracker);
-    let records = parse_records(chain, &mut tracker);
+    report_damage(&damage, &mut archive_issues);
+    check_manifest(chain, damage.is_empty(), &mut archive_issues);
+    let records = parse_records(chain, &mut archive_issues);
     for record in &records {
-        check_record(root, record, &mut tracker);
+        if let Err(error) = record.validate() {
+            issues.push(VerificationIssue::new(
+                record.id().clone(),
+                IssueKind::InvalidContract(error),
+            ));
+        }
+        issues.extend(audit.observe(record));
+        check_assets(root, record, &mut issues);
     }
-    check_revisions(&mut tracker);
-    check_references(&records, &mut tracker);
-    check_export_duplicates(&records, &mut tracker);
-    let references = tracker.references.clone();
-    match orphans(root, &references) {
-        Ok(found) => tracker.archive_issues.extend(
+    issues.extend(audit.dangling_supersedes());
+    match chain
+        .referenced_paths()
+        .and_then(|references| orphans(root, &references))
+    {
+        Ok(found) => archive_issues.extend(
             found
                 .into_iter()
                 .map(|path| ArchiveIssue::OrphanAsset { path }),
         ),
-        Err(error) => tracker.archive_issues.push(ArchiveIssue::RawDirUnreadable {
+        Err(error) => archive_issues.push(ArchiveIssue::RawDirUnreadable {
             detail: error.to_string(),
         }),
     }
-    let ok = tracker.issues.is_empty() && tracker.archive_issues.is_empty();
+    let ok = issues.is_empty() && archive_issues.is_empty();
     Ok(VerificationReport {
         ok,
-        records_checked: chain.depth(),
-        assets_checked: tracker.assets,
-        logical_items_checked: tracker.items.len(),
-        archive_issues: tracker.archive_issues,
-        issues: tracker.issues,
+        records_checked: records.len(),
+        assets_checked: audit.assets(),
+        logical_items_checked: audit.item_count(),
+        archive_issues,
+        issues,
     })
 }
 
-fn report_damage(damage: &[LedgerDamage], tracker: &mut Tracker) {
+fn report_damage(damage: &[LedgerDamage], archive_issues: &mut Vec<ArchiveIssue>) {
     for item in damage {
-        tracker.archive_issues.push(match item {
+        archive_issues.push(match item {
             LedgerDamage::TornTail { line, byte_offset } => ArchiveIssue::TornLedgerTail {
                 line: *line,
                 byte_offset: *byte_offset,
@@ -233,27 +363,23 @@ fn report_damage(damage: &[LedgerDamage], tracker: &mut Tracker) {
     }
 }
 
-fn check_manifest(chain: &Chain, chain_valid: bool, tracker: &mut Tracker) {
+fn check_manifest(chain: &Chain, chain_valid: bool, archive_issues: &mut Vec<ArchiveIssue>) {
     let manifest = match &chain.manifest {
         ManifestState::Missing => {
-            tracker.archive_issues.push(ArchiveIssue::ManifestMissing);
+            archive_issues.push(ArchiveIssue::ManifestMissing);
             return;
         }
         ManifestState::Unreadable(detail) => {
-            tracker
-                .archive_issues
-                .push(ArchiveIssue::ManifestUnreadable {
-                    detail: detail.clone(),
-                });
+            archive_issues.push(ArchiveIssue::ManifestUnreadable {
+                detail: detail.clone(),
+            });
             return;
         }
         ManifestState::UnsupportedVersion { found, expected } => {
-            tracker
-                .archive_issues
-                .push(ArchiveIssue::ManifestVersionUnsupported {
-                    found: *found,
-                    expected: *expected,
-                });
+            archive_issues.push(ArchiveIssue::ManifestVersionUnsupported {
+                found: *found,
+                expected: *expected,
+            });
             return;
         }
         ManifestState::Parsed(manifest) => manifest,
@@ -262,15 +388,13 @@ fn check_manifest(chain: &Chain, chain_valid: bool, tracker: &mut Tracker) {
     match manifest.relation(&hashes) {
         ManifestRelation::Current => {}
         ManifestRelation::Behind if chain_valid => {
-            tracker
-                .archive_issues
-                .push(ArchiveIssue::ManifestBehindLedger {
-                    manifest_seq: manifest.record_count,
-                    ledger_seq: hashes.len(),
-                });
+            archive_issues.push(ArchiveIssue::ManifestBehindLedger {
+                manifest_seq: manifest.record_count,
+                ledger_seq: hashes.len(),
+            });
         }
         ManifestRelation::Behind | ManifestRelation::Mismatch => {
-            tracker.archive_issues.push(ArchiveIssue::ManifestMismatch {
+            archive_issues.push(ArchiveIssue::ManifestMismatch {
                 expected_head: manifest.head_entry_sha256.clone(),
                 found_head: hashes.last().cloned(),
                 expected_count: manifest.record_count,
@@ -280,14 +404,7 @@ fn check_manifest(chain: &Chain, chain_valid: bool, tracker: &mut Tracker) {
     }
 }
 
-fn assertion_subject(record: &platenpus_contracts::AssertionRecord) -> AssertionSubject {
-    match (&record.value, &record.subject_key) {
-        (AssertionValue::Person { .. }, Some(key)) => AssertionSubject::Face(key.clone()),
-        _ => AssertionSubject::Item,
-    }
-}
-
-fn parse_records(chain: &Chain, tracker: &mut Tracker) -> Vec<LedgerRecord> {
+fn parse_records(chain: &Chain, archive_issues: &mut Vec<ArchiveIssue>) -> Vec<LedgerRecord> {
     let mut records = Vec::with_capacity(chain.depth());
     for line in &chain.lines {
         let LineOutcome::Parsed(entry) = &line.outcome else {
@@ -295,165 +412,45 @@ fn parse_records(chain: &Chain, tracker: &mut Tracker) -> Vec<LedgerRecord> {
         };
         match entry.parse() {
             Ok(record) => records.push(record),
-            Err(_) => tracker.fail_line(line.number),
+            Err(_) => archive_issues.push(ArchiveIssue::UnparseableEntry { line: line.number }),
         }
     }
     records
 }
 
-fn check_record(root: &Path, record: &LedgerRecord, tracker: &mut Tracker) {
-    let id = record.id().clone();
-    if let Err(error) = record.validate() {
-        tracker.fail(&id, IssueKind::InvalidContract(error));
-    }
-    if !tracker.ids.insert(id.clone()) {
-        tracker.fail(&id, IssueKind::DuplicateId);
-    }
-    match record {
-        LedgerRecord::Capture(capture) => {
-            let digests = capture
-                .channel_planes
-                .iter()
-                .map(|plane| plane.sha256.clone())
-                .collect();
-            tracker.captures.insert(capture.id.clone(), digests);
-            for plane in &capture.channel_planes {
-                tracker.assets += 1;
-                tracker.references.insert(plane.path.clone());
-                check_asset(root, &capture.id, plane, tracker);
-            }
-        }
-        LedgerRecord::Geometry(geometry) => {
-            tracker.track(
-                &geometry.id,
-                RevisionScope::Geometry(geometry.logical_item_id.clone()),
-                geometry.revision.get(),
-            );
-            tracker.items.insert(geometry.logical_item_id.clone());
-        }
-        LedgerRecord::Assertion(assertion) => {
-            let scope = RevisionScope::Assertion(
-                assertion.logical_item_id.clone(),
-                assertion.field_name,
-                assertion_subject(assertion),
-            );
-            tracker.track(&assertion.id, scope.clone(), assertion.revision.get());
-            if let Some(previous) = assertion.superseded_revision {
-                tracker
-                    .supersedes
-                    .push((assertion.id.clone(), scope, previous.get()));
-            }
-            tracker.items.insert(assertion.logical_item_id.clone());
-        }
-        LedgerRecord::Render(render) => {
-            tracker.track(
-                &render.id,
-                RevisionScope::Render(render.logical_item_id.clone()),
-                render.revision.get(),
-            );
-            tracker.items.insert(render.logical_item_id.clone());
-        }
-        LedgerRecord::Export(receipt) => {
-            tracker.track(
-                &receipt.id,
-                RevisionScope::Export(receipt.logical_item_id.clone(), receipt.destination.kind),
-                receipt.revision.get(),
-            );
-            tracker.items.insert(receipt.logical_item_id.clone());
-        }
-        LedgerRecord::Evaluation(evaluation) => {
-            tracker.track(
-                &evaluation.id,
-                RevisionScope::Evaluation(evaluation.id.clone()),
-                evaluation.revision.get(),
-            );
+fn check_assets(root: &Path, record: &LedgerRecord, issues: &mut Vec<VerificationIssue>) {
+    let capture_id = record.id().clone();
+    for plane in record.channel_planes() {
+        if let Some(kind) = asset_issue(root, plane) {
+            issues.push(VerificationIssue::new(capture_id.clone(), kind));
         }
     }
 }
 
-fn check_asset(root: &Path, capture_id: &RecordId, plane: &ChannelPlane, tracker: &mut Tracker) {
+fn asset_issue(root: &Path, plane: &ChannelPlane) -> Option<IssueKind> {
     let candidate = fsx::archive_root(root).join(plane.path.as_str());
-    let kind = match fsx::hash_file(&candidate) {
-        Ok(actual) if actual == plane.sha256 => return,
-        Ok(found) => IssueKind::AssetHashMismatch {
+    match fsx::hash_file(&candidate) {
+        Ok(actual) if actual == plane.sha256 => None,
+        Ok(found) => Some(IssueKind::AssetHashMismatch {
             path: plane.path.clone(),
             found,
-        },
+        }),
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            IssueKind::AssetMissing {
+            Some(IssueKind::AssetMissing {
                 path: plane.path.clone(),
-            }
+            })
         }
-        Err(error) => IssueKind::AssetUnreadable {
+        Err(error) => Some(IssueKind::AssetUnreadable {
             path: plane.path.clone(),
             detail: error.to_string(),
-        },
-    };
-    tracker.fail(capture_id, kind);
-}
-
-fn check_revisions(tracker: &mut Tracker) {
-    let mut non_monotonic: Vec<(RecordId, IssueKind)> = Vec::new();
-    for trace in tracker.scopes.values() {
-        if trace.revisions.windows(2).any(|pair| pair[1] <= pair[0])
-            && let (Some(record_id), revisions) = (trace.record_ids.last(), trace.revisions.clone())
-        {
-            non_monotonic.push((
-                record_id.clone(),
-                IssueKind::NonMonotonicRevision { revisions },
-            ));
-        }
-    }
-    for (record_id, kind) in non_monotonic {
-        tracker.fail(&record_id, kind);
-    }
-    let supersedes = std::mem::take(&mut tracker.supersedes);
-    let dangling: Vec<(RecordId, u32)> = supersedes
-        .into_iter()
-        .filter(|(_, scope, previous)| {
-            tracker
-                .scopes
-                .get(scope)
-                .is_none_or(|trace| !trace.revisions.contains(previous))
-        })
-        .map(|(record_id, _, previous)| (record_id, previous))
-        .collect();
-    for (record_id, previous) in dangling {
-        tracker.fail(&record_id, IssueKind::DanglingSupersedes { previous });
-    }
-}
-
-fn check_references(records: &[LedgerRecord], tracker: &mut Tracker) {
-    for record in records {
-        for (capture_id, digest) in record.capture_references() {
-            tracker.resolve(record.id(), capture_id, digest);
-        }
-    }
-}
-
-fn check_export_duplicates(records: &[LedgerRecord], tracker: &mut Tracker) {
-    let mut reconciled: BTreeSet<(LogicalItemId, DestinationKind)> = BTreeSet::new();
-    for record in records {
-        let LedgerRecord::Export(receipt) = record else {
-            continue;
-        };
-        if receipt.status == ReceiptStatus::Reconciled
-            && !reconciled.insert((receipt.logical_item_id.clone(), receipt.destination.kind))
-        {
-            tracker.fail(
-                &receipt.id,
-                IssueKind::DuplicateReconciledExport {
-                    attempt_id: receipt.attempt_id.clone(),
-                },
-            );
-        }
+        }),
     }
 }
 
 pub(crate) fn orphans(
     root: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-) -> Result<Vec<String>, CoreError> {
+) -> Result<Vec<RelativeAssetPath>, CoreError> {
     let raw = fsx::raw_dir(root);
     let listing = match std::fs::read_dir(&raw) {
         Ok(listing) => listing,
@@ -463,29 +460,16 @@ pub(crate) fn orphans(
     let mut found = Vec::new();
     for entry in listing {
         let entry = entry.map_err(|source| CoreError::io(&raw, source))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let relative = format!("{}/{name}", fsx::RAW_DIR);
-        if !references.iter().any(|path| path.as_str() == relative) {
-            found.push(relative);
+        let path = RelativeAssetPath::new(format!(
+            "{}/{}",
+            fsx::RAW_DIR,
+            fsx::file_name_str(&entry.path())?
+        ))
+        .map_err(CoreError::Contract)?;
+        if !references.contains(&path) {
+            found.push(path);
         }
     }
     found.sort_unstable();
     Ok(found)
-}
-
-pub(crate) fn referenced_paths(chain: &Chain) -> BTreeSet<RelativeAssetPath> {
-    chain
-        .entries()
-        .filter_map(|entry| match entry.parse() {
-            Ok(LedgerRecord::Capture(capture)) => Some(capture),
-            _ => None,
-        })
-        .flat_map(|capture| {
-            capture
-                .channel_planes
-                .into_iter()
-                .map(|plane| plane.path)
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }

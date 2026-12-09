@@ -218,6 +218,11 @@ impl BackAssociation {
         if self.capture_id.is_some() != self.capture_sha256.is_some() {
             return Err(ContractError::FieldValueMismatch("capture_sha256"));
         }
+        if self.rotation_deg.is_some_and(|value| !value.is_finite()) {
+            return Err(ContractError::FieldValueMismatch(
+                "back_association.rotation_deg",
+            ));
+        }
         match self.pair_confidence {
             Some(confidence) if !(0.0..=1.0).contains(&confidence) => {
                 Err(ContractError::FieldValueMismatch("pair_confidence"))

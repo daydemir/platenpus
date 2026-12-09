@@ -86,6 +86,12 @@ pub fn raw_asset_path(
         .map_err(CoreError::Contract)
 }
 
+pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| CoreError::NonUtf8Path(path.to_path_buf()))
+}
+
 pub struct ArchiveLock {
     file: File,
 }
@@ -125,12 +131,70 @@ pub fn sync_dir(_path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn suffixed(name: &str, index: usize) -> String {
+    if index == 0 {
+        return name.to_owned();
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .map_or(name, |stem| stem);
+    match path.extension().and_then(|value| value.to_str()) {
+        Some(extension) => format!("{stem}-{index}.{extension}"),
+        None => format!("{stem}-{index}"),
+    }
+}
+
+pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
+    ensure_dir(dir)?;
+    let mut index = 0;
+    loop {
+        let candidate = dir.join(suffixed(name, index));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|source| CoreError::io(&candidate, source));
+                if let Err(error) = written {
+                    discard(&candidate);
+                    return Err(error);
+                }
+                sync_dir(dir)?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(source) => return Err(CoreError::io(&candidate, source)),
+        }
+    }
+}
+
+pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
+    ensure_dir(dir)?;
+    let name = file_name_str(source)?.to_owned();
+    let mut index = 0;
+    loop {
+        let candidate = dir.join(suffixed(&name, index));
+        match fs::hard_link(source, &candidate) {
+            Ok(()) => {
+                fs::remove_file(source).map_err(|error| CoreError::io(source, error))?;
+                sync_dir(dir)?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => return Err(CoreError::io(source, error)),
+        }
+    }
+}
+
 fn temp_path(path: &Path) -> Result<PathBuf, CoreError> {
     let parent = parent_of(path)?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| CoreError::NonUtf8Path(path.to_path_buf()))?;
+    let name = file_name_str(path)?;
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     Ok(parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id())))
 }
@@ -258,6 +322,12 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
     fs::read(path).map_err(|source| CoreError::io(path, source))
 }
 
+pub fn read_tail(path: &Path, offset: u64) -> Result<Vec<u8>, CoreError> {
+    let bytes = read_bytes(path)?;
+    let start = usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
+    Ok(bytes[start..].to_vec())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerLine {
     pub number: usize,
@@ -265,17 +335,10 @@ pub struct LedgerLine {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LedgerFragment {
-    pub line: usize,
-    pub byte_offset: u64,
-    pub bytes: Vec<u8>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LedgerText {
     pub lines: Vec<LedgerLine>,
-    pub fragment: Option<LedgerFragment>,
+    pub fragment: Option<LedgerLine>,
     pub terminated: bool,
     pub length: u64,
 }
@@ -300,8 +363,8 @@ pub fn read_ledger_text(path: &Path) -> Result<LedgerText, CoreError> {
         cursor = end + 1;
     }
     if cursor < bytes.len() {
-        ledger.fragment = Some(LedgerFragment {
-            line: ledger.lines.len() + 1,
+        ledger.fragment = Some(LedgerLine {
+            number: ledger.lines.len() + 1,
             byte_offset: offset,
             bytes: bytes[cursor..].to_vec(),
         });
@@ -319,19 +382,8 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     write_atomic(path, &bytes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Requirement {
-    Ledger,
-    Manifest,
-}
-
-pub fn require(root: &Path, requirement: Requirement) -> Result<(), CoreError> {
-    let initialized = ledger_path(root).is_file()
-        && match requirement {
-            Requirement::Ledger => true,
-            Requirement::Manifest => manifest_path(root).is_file(),
-        };
-    match initialized {
+pub fn require(root: &Path) -> Result<(), CoreError> {
+    match ledger_path(root).is_file() {
         true => Ok(()),
         false => Err(CoreError::NotInitialized(root.to_path_buf())),
     }

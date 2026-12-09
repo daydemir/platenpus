@@ -135,7 +135,12 @@ impl ExportIntentAndReceipt {
             (ReceiptStatus::Reconciled | ReceiptStatus::Succeeded, _, None) => {
                 Err(ContractError::FieldValueMismatch("remote_id"))
             }
-            _ => Ok(()),
+            _ => match &self.remote_id {
+                Some(id) if id.trim().is_empty() => {
+                    Err(ContractError::FieldValueMismatch("remote_id"))
+                }
+                _ => Ok(()),
+            },
         }
     }
 }

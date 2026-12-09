@@ -84,6 +84,23 @@ fn finite_lon(lon: f64) -> bool {
     lon.is_finite() && (-180.0..=180.0).contains(&lon)
 }
 
+fn positive_rect([x0, y0, x1, y1]: [f64; 4]) -> bool {
+    [x0, y0, x1, y1].iter().all(|value| value.is_finite()) && x1 > x0 && y1 > y0
+}
+
+fn valid_rect(rect: Option<[f64; 4]>) -> bool {
+    rect.is_none_or(positive_rect)
+}
+
+fn valid_box_px(value: &AssertionValue) -> bool {
+    match value {
+        AssertionValue::Person { box_px, .. } => positive_rect(*box_px),
+        AssertionValue::Date { .. }
+        | AssertionValue::Place { .. }
+        | AssertionValue::Text { .. } => true,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
@@ -130,6 +147,14 @@ impl AssertionRecord {
             return Err(ContractError::FieldValueMismatch("confidence"));
         }
         self.field_name.accepts(&self.value)?;
+        if !valid_box_px(&self.value) {
+            return Err(ContractError::FieldValueMismatch("box_px"));
+        }
+        if let Some(evidence) = &self.evidence
+            && !valid_rect(evidence.region_px)
+        {
+            return Err(ContractError::FieldValueMismatch("region_px"));
+        }
         match (self.subject_kind, &self.subject_key) {
             (SubjectKind::FaceRegion, Some(_)) => {}
             (SubjectKind::FaceRegion, None) => {
@@ -153,8 +178,8 @@ impl FieldName {
         let ok = match (self, value) {
             (
                 Self::ExposureDateEdtf | Self::LabProcessingDateEdtf,
-                AssertionValue::Date { edtf, human_label },
-            ) => !edtf.as_str().is_empty() && !human_label.trim().is_empty(),
+                AssertionValue::Date { human_label, .. },
+            ) => !human_label.trim().is_empty(),
             (
                 Self::DepictedPlace,
                 AssertionValue::Place {
@@ -244,7 +269,7 @@ mod tests {
                 AssertionValue::Person {
                     local_person_id: PersonId::new("person_ali").unwrap(),
                     display_name: "Ali".to_owned(),
-                    box_px: [0.0; 4],
+                    box_px: [10.0, 10.0, 20.0, 20.0],
                     coordinate_space: CoordinateSpace::CanonicalOriented,
                 },
             ),
