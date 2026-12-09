@@ -4,20 +4,18 @@ use platenpus_contracts::{
     RenderRepairRecord,
 };
 use platenpus_core::{
-    CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, records,
-    verify,
+    CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, verify,
 };
 use platenpus_fixtures::{
     WorkedBox, asset_path, capture_with, captured, digest_of, hardware_capture, ingest,
-    record_value,
+    ledger_records, record_value,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 fn value(boxed: &WorkedBox, id: &str) -> Value {
     record_value(
-        &records(&boxed.root)
-            .expect("records")
+        &ledger_records(&boxed.root)
             .into_iter()
             .find(|record| record.id().as_str() == id)
             .expect("record present"),
@@ -44,7 +42,7 @@ fn every_archived_record_round_trips_byte_for_byte() {
     let boxed = WorkedBox::seeded("roundtrip");
     let archived = entries(&boxed.root).expect("entries");
     assert_eq!(archived.len(), 17);
-    let stored = records(&boxed.root).expect("records");
+    let stored = ledger_records(&boxed.root);
     for (entry, record) in archived.iter().zip(&stored) {
         assert_eq!(
             record.to_raw().expect("raw").get(),

@@ -7,6 +7,7 @@ use platenpus_fixtures::{
     record_value, remove_asset, render_record, sandbox, seal_into_root, tamper,
 };
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -83,10 +84,10 @@ impl Workspace {
     fn staged_count(&self) -> usize {
         ["profiles", "preview", "export_spool"]
             .into_iter()
-            .map(|name| {
-                std::fs::read_dir(self.archive().join(name))
-                    .map(|listing| listing.count())
-                    .unwrap_or(0)
+            .map(|name| match std::fs::read_dir(self.archive().join(name)) {
+                Ok(listing) => listing.count(),
+                Err(error) if error.kind() == ErrorKind::NotFound => 0,
+                Err(error) => panic!("staging directory {name} is unreadable: {error}"),
             })
             .sum()
     }
@@ -127,12 +128,17 @@ impl Workspace {
         self.value(&self.ingest_args(&self.scan("incoming", name, bytes), capture_id))
     }
 
-    fn entries(&self) -> Vec<LedgerEntry> {
-        platenpus_core::entries(&self.root).expect("entries")
-    }
-
     fn head(&self) -> Sha256Digest {
-        self.entries().last().expect("head").entry_sha256().clone()
+        let log = self.value(&["log"]);
+        let text = log
+            .as_array()
+            .expect("log entries")
+            .last()
+            .expect("head entry")["entry_sha256"]
+            .as_str()
+            .expect("entry sha")
+            .to_owned();
+        Sha256Digest::parse(text).expect("head digest")
     }
 
     fn assert_ok(&self) {
@@ -550,7 +556,8 @@ fn a_tampered_asset_and_ledger_both_fail_verification() {
     bytes.push(0);
     tamper(&asset, &bytes);
     let report = workspace.verify_fail();
-    assert_eq!(report["issues"][0]["kind"]["kind"], "asset_hash_mismatch");
+    assert_eq!(report["issues"][0]["kind"]["kind"], "asset");
+    assert_eq!(report["issues"][0]["kind"]["fault"], "hash_mismatch");
 
     let text = std::fs::read_to_string(workspace.ledger()).expect("ledger");
     std::fs::write(
@@ -761,12 +768,10 @@ fn an_unterminated_tail_with_a_one_behind_manifest_repairs_end_to_end() {
     workspace.init();
     workspace.ingest("a.tif", b"behind-tail-a", "cap_behind_a");
     let second = workspace.ingest("b.tif", b"behind-tail-b", "cap_behind_b");
-    let first_head = workspace
-        .entries()
-        .first()
-        .expect("first")
-        .entry_sha256()
-        .clone();
+    let first_head = workspace.value(&["log"])[0]["entry_sha256"]
+        .as_str()
+        .expect("first head")
+        .to_owned();
     let before = std::fs::read(workspace.ledger()).expect("ledger");
     let stripped = before.strip_suffix(b"\n").expect("terminated ledger");
     std::fs::write(workspace.ledger(), stripped).expect("strip newline");
@@ -1191,5 +1196,71 @@ fn a_stored_asset_conflict_reports_its_path_and_fault() {
         refused["asset_issue"]["path"],
         receipt["record"]["channel_planes"][0]["path"]
     );
-    assert_eq!(refused["asset_issue"]["fault"]["kind"], "hash_mismatch");
+    assert_eq!(refused["asset_issue"]["fault"], "hash_mismatch");
+    let message = refused["message"].as_str().expect("message");
+    assert!(
+        message.contains("hash mismatch"),
+        "asset faults read as human text: {message}"
+    );
+    assert!(
+        !message.contains("AssetIssue {") && !message.contains("AssetFault {"),
+        "asset faults must never leak Rust Debug: {message}"
+    );
+}
+
+#[test]
+fn a_stored_asset_that_is_not_a_regular_file_reads_as_human_text() {
+    let workspace = Workspace::new("asset-not-regular");
+    workspace.init();
+    let receipt = workspace.ingest("scan.tif", b"asset-shape-payload", "cap_asset_shape");
+    let stored = workspace.archive().join(
+        receipt["record"]["channel_planes"][0]["path"]
+            .as_str()
+            .expect("path"),
+    );
+    remove_asset(&stored);
+    std::fs::create_dir(&stored).expect("directory in place of asset");
+    let refused = workspace.fails_with(
+        &workspace.ingest_args(
+            &workspace.scan("incoming", "scan.tif", b"asset-shape-payload"),
+            "cap_asset_shape_retry",
+        ),
+        "asset",
+    );
+    assert_eq!(refused["asset_issue"]["fault"], "not_regular_file");
+    let message = refused["message"].as_str().expect("message");
+    assert!(
+        message.contains("not a regular file"),
+        "asset faults read as human text: {message}"
+    );
+    assert!(
+        !message.contains("AssetIssue {"),
+        "asset faults must never leak Rust Debug: {message}"
+    );
+}
+
+#[test]
+fn log_prints_every_verified_ledger_entry() {
+    let workspace = Workspace::new("log");
+    workspace.init();
+    assert_eq!(workspace.value(&["log"]), json!([]));
+    workspace.ingest("a.tif", b"log-payload-a", "cap_log_a");
+    let second = workspace.ingest("b.tif", b"log-payload-b", "cap_log_b");
+    let log = workspace.value(&["log"]);
+    let entries = log.as_array().expect("log entries");
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert!(entry["prev_entry_sha256"].is_null() || entry["prev_entry_sha256"].is_string());
+        assert!(
+            entry["entry_sha256"]
+                .as_str()
+                .expect("entry sha")
+                .starts_with("sha256:")
+        );
+        assert!(entry["record"]["schema_version"].is_string());
+    }
+    assert_eq!(entries[1]["entry_sha256"], second["entry_sha256"]);
+    assert_eq!(entries[1]["record"], second["record"]);
+    assert_eq!(entries[0]["record"]["id"], "cap_log_a");
+    assert_eq!(entries[0]["prev_entry_sha256"], Value::Null);
 }

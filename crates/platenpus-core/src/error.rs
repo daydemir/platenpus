@@ -1,8 +1,7 @@
-use platenpus_contracts::{ContractError, RelativeAssetPath};
+use platenpus_contracts::{ContractError, RelativeAssetPath, Sha256Digest};
 use serde::Serialize;
 use std::path::PathBuf;
 
-use crate::fsx::AssetConflict;
 use crate::verify::{ArchiveIssue, VerificationIssue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -24,32 +23,67 @@ pub enum ErrorKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AssetFault {
-    Missing,
-    NotRegularFile,
-    Unreadable,
-    HashMismatch,
+#[serde(rename_all = "snake_case")]
+pub enum IoErrorKind {
+    NotFound,
+    PermissionDenied,
+    Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AssetIssue {
-    pub path: RelativeAssetPath,
-    pub fault: AssetFault,
-}
-
-impl AssetIssue {
-    pub fn of(path: RelativeAssetPath, conflict: AssetConflict) -> Self {
-        Self {
-            path,
-            fault: match conflict {
-                AssetConflict::Missing => AssetFault::Missing,
-                AssetConflict::NotRegularFile => AssetFault::NotRegularFile,
-                AssetConflict::Unreadable { .. } => AssetFault::Unreadable,
-                AssetConflict::HashMismatch { .. } => AssetFault::HashMismatch,
-            },
+impl IoErrorKind {
+    pub const fn of(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Other,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableCause {
+    #[error("io ({0})")]
+    Io(IoErrorKind),
+    #[error("invalid json")]
+    InvalidJson,
+}
+
+impl UnreadableCause {
+    pub fn of(error: &std::io::Error) -> Self {
+        Self::Io(IoErrorKind::of(error.kind()))
+    }
+}
+
+impl std::fmt::Display for IoErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "not found",
+            Self::PermissionDenied => "permission denied",
+            Self::Other => "other",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "fault", rename_all = "snake_case")]
+pub enum AssetFault {
+    #[error("missing")]
+    Missing,
+    #[error("not a regular file")]
+    NotRegularFile,
+    #[error("unreadable ({cause})")]
+    Unreadable { cause: UnreadableCause },
+    #[error("hash mismatch (found {found})")]
+    HashMismatch { found: Sha256Digest },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{path}: {fault}")]
+pub struct AssetIssue {
+    pub path: RelativeAssetPath,
+    #[serde(flatten)]
+    pub fault: AssetFault,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +100,7 @@ pub enum CoreError {
     Archive(ArchiveIssue),
     #[error("record would break a verified archive invariant: {0}")]
     Invariant(VerificationIssue),
-    #[error("stored asset {0:?}")]
+    #[error("stored asset {0}")]
     Asset(AssetIssue),
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),

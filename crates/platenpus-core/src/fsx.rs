@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
-use crate::error::AssetIssue;
+use crate::error::{AssetFault, AssetIssue, UnreadableCause};
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const QUARANTINE_DIR: &str = "quarantine";
@@ -86,25 +86,28 @@ pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
     digest(&mut reader, std::convert::identity, |_: &[u8]| Ok(()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssetConflict {
-    Missing,
-    NotRegularFile,
-    Unreadable { kind: std::io::ErrorKind },
-    HashMismatch { found: Sha256Digest },
-}
-
-pub fn asset_conflict(path: &Path, expected: &Sha256Digest) -> Option<AssetConflict> {
+pub fn asset_fault(path: &Path, expected: &Sha256Digest) -> Option<AssetFault> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => Some(AssetConflict::NotRegularFile),
+        Ok(meta) if !meta.file_type().is_file() => Some(AssetFault::NotRegularFile),
         Ok(_) => match hash_file(path) {
             Ok(found) if found == *expected => None,
-            Ok(found) => Some(AssetConflict::HashMismatch { found }),
-            Err(error) => Some(AssetConflict::Unreadable { kind: error.kind() }),
+            Ok(found) => Some(AssetFault::HashMismatch { found }),
+            Err(error) => Some(AssetFault::Unreadable {
+                cause: UnreadableCause::of(&error),
+            }),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(AssetConflict::Missing),
-        Err(error) => Some(AssetConflict::Unreadable { kind: error.kind() }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(AssetFault::Missing),
+        Err(error) => Some(AssetFault::Unreadable {
+            cause: UnreadableCause::of(&error),
+        }),
     }
+}
+
+fn asset_error(relative: &RelativeAssetPath, fault: AssetFault) -> CoreError {
+    CoreError::Asset(AssetIssue {
+        path: relative.clone(),
+        fault,
+    })
 }
 
 fn seal(
@@ -113,8 +116,8 @@ fn seal(
     read_only: bool,
     relative: &RelativeAssetPath,
 ) -> Result<(), CoreError> {
-    match asset_conflict(path, expected) {
-        Some(conflict) => Err(CoreError::Asset(AssetIssue::of(relative.clone(), conflict))),
+    match asset_fault(path, expected) {
+        Some(fault) => Err(asset_error(relative, fault)),
         None if read_only => set_read_only(path),
         None => Ok(()),
     }
@@ -148,7 +151,7 @@ pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
 }
 
 pub struct ArchiveLock {
-    file: Option<File>,
+    _file: File,
 }
 
 impl ArchiveLock {
@@ -163,7 +166,7 @@ impl ArchiveLock {
             .open(&path)
             .map_err(|source| CoreError::io(&path, source))?;
         file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { file: Some(file) })
+        Ok(Self { _file: file })
     }
 
     pub fn acquire(root: &Path) -> Result<Self, CoreError> {
@@ -178,29 +181,19 @@ impl ArchiveLock {
                 _ => CoreError::io(&path, source),
             })?;
         file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { file: Some(file) })
+        Ok(Self { _file: file })
     }
 
-    pub fn shared(root: &Path) -> Result<Self, CoreError> {
+    pub fn shared(root: &Path) -> Result<Option<Self>, CoreError> {
         let path = lock_path(root);
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self { file: None });
-            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(CoreError::io(&path, source)),
         };
         file.lock_shared()
             .map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { file: Some(file) })
-    }
-}
-
-impl Drop for ArchiveLock {
-    fn drop(&mut self) {
-        if let Some(file) = &self.file {
-            let _ = file.unlock();
-        }
+        Ok(Some(Self { _file: file }))
     }
 }
 
@@ -303,27 +296,22 @@ pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreErr
 }
 
 pub fn remove_file_clearing_readonly(path: &Path) -> Result<(), CoreError> {
+    #[cfg(windows)]
     clear_read_only(path)?;
     fs::remove_file(path).map_err(|error| CoreError::io(path, error))
 }
 
+#[cfg(windows)]
 fn clear_read_only(path: &Path) -> Result<(), CoreError> {
-    #[cfg(unix)]
-    {
-        let _ = path;
-        Ok(())
+    let mut permissions = fs::metadata(path)
+        .map_err(|error| CoreError::io(path, error))?
+        .permissions();
+    if !permissions.readonly() {
+        return Ok(());
     }
-    #[cfg(not(unix))]
-    {
-        let mut permissions = fs::metadata(path)
-            .map_err(|error| CoreError::io(path, error))?
-            .permissions();
-        if !permissions.readonly() {
-            return Ok(());
-        }
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
-    }
+    let writable = !permissions.readonly();
+    permissions.set_readonly(writable);
+    fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
 }
 
 fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
@@ -393,17 +381,14 @@ impl StagedBytes {
     }
 
     pub fn install(mut self) -> Result<(), CoreError> {
-        match asset_conflict(&self.destination, &self.digest) {
+        match asset_fault(&self.destination, &self.digest) {
             None => {
                 remove_file_clearing_readonly(&self.temp)?;
                 self.installed = true;
                 Ok(())
             }
-            Some(AssetConflict::Missing) => self.seal_into_place(),
-            Some(conflict) => Err(CoreError::Asset(AssetIssue::of(
-                self.relative.clone(),
-                conflict,
-            ))),
+            Some(AssetFault::Missing) => self.seal_into_place(),
+            Some(fault) => Err(asset_error(&self.relative, fault)),
         }
     }
 
@@ -772,7 +757,7 @@ mod tests {
         assert!(matches!(
             staged.install(),
             Err(CoreError::Asset(AssetIssue {
-                fault: AssetFault::HashMismatch,
+                fault: AssetFault::HashMismatch { .. },
                 ..
             }))
         ));
@@ -781,31 +766,28 @@ mod tests {
     }
 
     #[test]
-    fn asset_conflict_names_every_squatter_shape() {
-        let dir = scratch("conflict-shapes");
+    fn asset_fault_names_every_squatter_shape() {
+        let dir = scratch("fault-shapes");
         let expected = hash_bytes(b"expected");
         let missing = dir.join("missing");
-        assert_eq!(
-            asset_conflict(&missing, &expected),
-            Some(AssetConflict::Missing)
-        );
+        assert_eq!(asset_fault(&missing, &expected), Some(AssetFault::Missing));
         let directory = dir.join("directory");
         fs::create_dir_all(&directory).expect("directory");
         assert_eq!(
-            asset_conflict(&directory, &expected),
-            Some(AssetConflict::NotRegularFile)
+            asset_fault(&directory, &expected),
+            Some(AssetFault::NotRegularFile)
         );
         let mismatched = dir.join("mismatched");
         fs::write(&mismatched, b"other").expect("mismatched");
         assert_eq!(
-            asset_conflict(&mismatched, &expected),
-            Some(AssetConflict::HashMismatch {
+            asset_fault(&mismatched, &expected),
+            Some(AssetFault::HashMismatch {
                 found: hash_bytes(b"other"),
             })
         );
         let matching = dir.join("matching");
         fs::write(&matching, b"expected").expect("matching");
-        assert_eq!(asset_conflict(&matching, &expected), None);
+        assert_eq!(asset_fault(&matching, &expected), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

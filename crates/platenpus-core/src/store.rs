@@ -82,13 +82,13 @@ pub struct RepairReceipt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LedgerState {
+enum LedgerState {
     Present,
     MissingInArchive,
     Absent,
 }
 
-pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
+fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
     if fsx::ledger_path(root).is_file() {
         return Ok(LedgerState::Present);
     }
@@ -98,7 +98,7 @@ pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
     }
 }
 
-pub fn require(root: &Path) -> Result<(), CoreError> {
+fn require(root: &Path) -> Result<(), CoreError> {
     match ledger_state(root)? {
         LedgerState::Present => Ok(()),
         LedgerState::MissingInArchive => Err(CoreError::Archive(ArchiveIssue::LedgerMissing)),
@@ -184,12 +184,6 @@ pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
     require(root)?;
     preflighted(root).map(|chain| chain.entries().cloned().collect())
-}
-
-pub fn records(root: &Path) -> Result<Vec<LedgerRecord>, CoreError> {
-    let _lock = fsx::ArchiveLock::shared(root)?;
-    require(root)?;
-    preflighted(root).map(|chain| chain.records().into_iter().cloned().collect())
 }
 
 fn preflighted(root: &Path) -> Result<Chain, CoreError> {

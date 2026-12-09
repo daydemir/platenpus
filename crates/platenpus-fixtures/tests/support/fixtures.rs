@@ -5,6 +5,7 @@ use platenpus_core::{
     ArchiveManifest, Attachment, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt,
     SidecarDir, append, ingest_file, init,
 };
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,7 +111,7 @@ impl WorkedBox {
     }
 
     pub fn records(&self) -> Vec<LedgerRecord> {
-        platenpus_core::records(&self.root).expect("records")
+        ledger_records(&self.root)
     }
 
     pub fn entries(&self) -> Vec<LedgerEntry> {
@@ -509,6 +510,27 @@ pub fn archive_kinds(
     report.archive_issues.iter().collect()
 }
 
+pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> LedgerEntry {
+    let entry_sha256 = entry_hash(&prev_entry_sha256, &record);
+    serde_json::from_value(serde_json::json!({
+        "prev_entry_sha256": prev_entry_sha256,
+        "entry_sha256": entry_sha256,
+        "record": record,
+    }))
+    .expect("forged ledger entry")
+}
+
+fn entry_hash(previous: &Option<Sha256Digest>, record: &RawValue) -> Sha256Digest {
+    let prior = previous.as_ref().map(Sha256Digest::as_str).unwrap_or("");
+    let body = record.get();
+    let mut buffer = Vec::with_capacity(prior.len() + body.len() + 16);
+    buffer.extend_from_slice(&(prior.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(prior.as_bytes());
+    buffer.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(body.as_bytes());
+    digest_of(&buffer)
+}
+
 pub fn rewrite_ledger(root: &Path, transform: impl FnOnce(Vec<String>) -> Vec<String>) {
     let ledger = root.join("archive/ledger.jsonl");
     let text = std::fs::read_to_string(&ledger).expect("ledger");
@@ -542,6 +564,14 @@ pub fn known_anchor(root: &Path) -> Sha256Digest {
         .expect("anchor")
 }
 
+pub fn ledger_records(root: &Path) -> Vec<LedgerRecord> {
+    platenpus_core::entries(root)
+        .expect("entries")
+        .iter()
+        .map(|entry| LedgerRecord::from_json(entry.record_raw().get()).expect("record"))
+        .collect()
+}
+
 pub fn record_value(record: &LedgerRecord) -> serde_json::Value {
     serde_json::from_str(record.to_raw().expect("raw").get()).expect("json")
 }
@@ -572,9 +602,10 @@ pub fn clear_readonly(path: &Path) {
     }
     #[cfg(not(unix))]
     {
-        let mut writable = permissions;
-        writable.set_readonly(false);
-        std::fs::set_permissions(path, writable).expect("clear readonly");
+        let mut cleared = permissions;
+        let writable = !cleared.readonly();
+        cleared.set_readonly(writable);
+        std::fs::set_permissions(path, cleared).expect("clear readonly");
     }
 }
 

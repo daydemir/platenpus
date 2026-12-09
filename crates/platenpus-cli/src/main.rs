@@ -7,7 +7,7 @@ use platenpus_contracts::{
 };
 use platenpus_core::{
     Attachment, CoreError, ErrorDetail, ErrorKind, IngestRequest, LedgerRecord, SidecarDir, append,
-    ingest_file, init, repair_manifest, status, verify,
+    entries, ingest_file, init, repair_manifest, status, verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -75,6 +75,8 @@ enum Command {
     },
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
+    #[command(about = "Print every verified ledger entry")]
+    Log,
     #[command(
         about = "Recover a torn ledger tail, rebuild manifest.json and quarantine unreferenced archive files"
     )]
@@ -191,6 +193,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init => emit(&init(root)?),
         Command::Status => emit(&status(root)?),
+        Command::Log => emit(&entries(root)?),
         Command::RepairManifest { anchor } => emit(&repair_manifest(root, anchor)?),
         Command::Verify { anchor } => {
             let report = verify(root, anchor)?;

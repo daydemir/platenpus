@@ -3,17 +3,20 @@ use platenpus_contracts::{
     ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
-    ArchiveIssue, Attachment, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair,
-    SidecarDir, VerificationIssue, VerificationReport, append, entries, ingest_file, init, records,
-    repair_manifest, status, verify,
+    ArchiveIssue, AssetFault, Attachment, CoreError, IssueKind, LedgerEntry, LedgerRecord,
+    LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append, entries, ingest_file,
+    init, repair_manifest, status, verify,
 };
+#[cfg(unix)]
+use platenpus_fixtures::set_mode;
 use platenpus_fixtures::{
     Fact, WorkedBox, archive_kinds, assertion_record, asset_path, capture_value, captured,
     digest_of, evaluation_record, export_record, geometry, geometry_record, ingest, kinds,
-    known_anchor, record_value, remove_asset, render_record, rewrite_ledger, sandbox, set_mode,
-    stored_manifest, tamper, write_manifest,
+    known_anchor, ledger_records, record_value, remove_asset, render_record, rewrite_ledger,
+    sandbox, stored_manifest, tamper, write_manifest,
 };
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::Path;
 
 const SEEDED: usize = 17;
 
@@ -181,9 +184,11 @@ fn every_failing_asset_kind_is_reported_apart() {
     tamper(&asset, &bytes);
     assert_eq!(
         kinds(&report(&tampered.root)),
-        [&IssueKind::AssetHashMismatch {
+        [&IssueKind::Asset {
             path: path(&asset_path(&tampered.back_sha)),
-            found: digest_of(&bytes),
+            fault: AssetFault::HashMismatch {
+                found: digest_of(&bytes),
+            },
         }]
     );
 
@@ -191,8 +196,9 @@ fn every_failing_asset_kind_is_reported_apart() {
     remove_asset(&missing.raw(&missing.front_sha));
     assert_eq!(
         kinds(&report(&missing.root)),
-        [&IssueKind::AssetMissing {
+        [&IssueKind::Asset {
             path: path(&asset_path(&missing.front_sha)),
+            fault: AssetFault::Missing,
         }]
     );
 
@@ -201,18 +207,20 @@ fn every_failing_asset_kind_is_reported_apart() {
     remove_asset(&in_place);
     std::fs::create_dir(&in_place).expect("directory in place of asset");
     let found = report(&not_regular.root);
-    assert!(
-        found
-            .issues
-            .iter()
-            .any(|issue| matches!(issue.kind, IssueKind::AssetNotRegularFile { .. }))
-    );
-    assert!(
-        !found
-            .issues
-            .iter()
-            .any(|issue| matches!(issue.kind, IssueKind::AssetMissing { .. }))
-    );
+    assert!(found.issues.iter().any(|issue| matches!(
+        issue.kind,
+        IssueKind::Asset {
+            fault: AssetFault::NotRegularFile,
+            ..
+        }
+    )));
+    assert!(!found.issues.iter().any(|issue| matches!(
+        issue.kind,
+        IssueKind::Asset {
+            fault: AssetFault::Missing,
+            ..
+        }
+    )));
 }
 
 #[cfg(unix)]
@@ -223,18 +231,20 @@ fn an_unreadable_regular_asset_is_reported_as_unreadable() {
     set_mode(&asset, 0o000);
     let found = boxed.report();
     set_mode(&asset, 0o444);
-    assert!(
-        found
-            .issues
-            .iter()
-            .any(|issue| matches!(issue.kind, IssueKind::AssetUnreadable { .. }))
-    );
-    assert!(
-        !found
-            .issues
-            .iter()
-            .any(|issue| matches!(issue.kind, IssueKind::AssetNotRegularFile { .. }))
-    );
+    assert!(found.issues.iter().any(|issue| matches!(
+        issue.kind,
+        IssueKind::Asset {
+            fault: AssetFault::Unreadable { .. },
+            ..
+        }
+    )));
+    assert!(!found.issues.iter().any(|issue| matches!(
+        issue.kind,
+        IssueKind::Asset {
+            fault: AssetFault::NotRegularFile,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -480,9 +490,11 @@ fn every_tampered_sidecar_is_caught_by_its_recorded_digest() {
     );
     assert_eq!(
         kinds(&preview.report()),
-        [&IssueKind::AssetHashMismatch {
+        [&IssueKind::Asset {
             path: path(&preview.preview_path),
-            found: digest_of(b"tampered-preview-bytes"),
+            fault: AssetFault::HashMismatch {
+                found: digest_of(b"tampered-preview-bytes"),
+            },
         }]
     );
 }
@@ -510,8 +522,9 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .into_iter()
             .map(|(record, relative)| VerificationIssue::new(
                 id(record),
-                IssueKind::AssetMissing {
+                IssueKind::Asset {
                     path: path(&relative),
+                    fault: AssetFault::Missing,
                 },
             ))
             .collect::<Vec<_>>()
@@ -526,8 +539,9 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .into_iter()
             .map(|record| VerificationIssue::new(
                 id(record),
-                IssueKind::AssetMissing {
+                IssueKind::Asset {
                     path: path(&payload.payload_path),
+                    fault: AssetFault::Missing,
                 },
             ))
             .collect::<Vec<_>>()
@@ -540,8 +554,10 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
     assert_eq!(mismatched.len(), 2);
     for kind in mismatched {
         assert!(
-            matches!(kind, IssueKind::AssetHashMismatch { path, .. }
-                if path.as_str() == hash.payload_path),
+            matches!(kind, IssueKind::Asset {
+                path,
+                fault: AssetFault::HashMismatch { .. },
+            } if path.as_str() == hash.payload_path),
             "{kind:?}"
         );
     }
@@ -743,18 +759,18 @@ fn a_damaged_archive_refuses_an_attached_append_before_any_byte_is_written() {
 fn staging_snapshot(root: &Path) -> Vec<(String, u64)> {
     let mut found = Vec::new();
     for name in ["raw", "profiles", "preview", "export_spool"] {
-        let Ok(listing) = std::fs::read_dir(root.join("archive").join(name)) else {
-            continue;
+        let listing = match std::fs::read_dir(root.join("archive").join(name)) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => panic!("staging directory {name} is unreadable: {error}"),
         };
         for entry in listing.flatten() {
             let path = entry.path();
             let file = path
                 .file_name()
                 .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let bytes = std::fs::metadata(&path)
-                .map(|meta| meta.len())
-                .unwrap_or_default();
+                .expect("staged entry name");
+            let bytes = std::fs::metadata(&path).expect("staged metadata").len();
             found.push((format!("{name}/{file}"), bytes));
         }
     }
@@ -1057,7 +1073,10 @@ fn a_settled_capture_retry_rejects_a_deleted_raw_file() {
             )
         ),
         Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::AssetMissing { .. },
+            kind: IssueKind::Asset {
+                fault: AssetFault::Missing,
+                ..
+            },
             ..
         }))
     ));
@@ -1069,16 +1088,24 @@ fn corrupt_existing_asset_bytes_are_refused() {
     let asset_digest = digest_of(b"payload");
     let asset = boxed.root.join("archive").join(asset_path(&asset_digest));
     std::fs::write(&asset, b"tampered-bytes").expect("tamper");
+    let refused = ingest_file(
+        &boxed.root,
+        ingest(&boxed.root, "payload.tif", b"payload", "cap_corrupt"),
+    );
     assert!(matches!(
-        ingest_file(
-            &boxed.root,
-            ingest(&boxed.root, "payload.tif", b"payload", "cap_corrupt")
-        ),
+        refused,
         Err(CoreError::Asset(platenpus_core::AssetIssue {
-            fault: platenpus_core::AssetFault::HashMismatch,
+            fault: platenpus_core::AssetFault::HashMismatch { .. },
             ..
         }))
     ));
+    let message = refused
+        .expect_err("a squatted asset is refused")
+        .to_string();
+    assert!(
+        message.contains("hash mismatch") && !message.contains("AssetIssue {"),
+        "asset failures read as human text: {message}"
+    );
     let found = boxed.report();
     assert_eq!(
         archive_kinds(&found),
@@ -1454,8 +1481,7 @@ fn append_never_admits_an_unmeasured_capture() {
 fn append_rejects_dangling_render_and_assertion_revisions_before_writing() {
     let boxed = WorkedBox::seeded("append-dangling-revs");
     let mut render = record_value(
-        &records(&boxed.root)
-            .expect("records")
+        &ledger_records(&boxed.root)
             .into_iter()
             .find(|record| matches!(record, LedgerRecord::Render(_)))
             .expect("render"),
@@ -1784,7 +1810,10 @@ fn a_behind_manifest_with_a_missing_asset_is_refused_before_any_mutation() {
     assert!(matches!(
         boxed.repair(),
         Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::AssetMissing { .. },
+            kind: IssueKind::Asset {
+                fault: AssetFault::Missing,
+                ..
+            },
             ..
         }))
     ));
@@ -1807,7 +1836,10 @@ fn a_behind_manifest_with_a_corrupt_asset_is_refused_before_any_mutation() {
     assert!(matches!(
         boxed.repair(),
         Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::AssetHashMismatch { .. },
+            kind: IssueKind::Asset {
+                fault: AssetFault::HashMismatch { .. },
+                ..
+            },
             ..
         }))
     ));
@@ -1936,8 +1968,7 @@ fn settled_export_uniqueness_spans_succeeded_and_reconciled() {
 fn a_render_referencing_a_missing_geometry_revision_is_reported() {
     let boxed = WorkedBox::seeded("render-dangling-geom");
     let mut render = record_value(
-        &records(&boxed.root)
-            .expect("records")
+        &ledger_records(&boxed.root)
             .into_iter()
             .find(|record| matches!(record, LedgerRecord::Render(_)))
             .expect("render"),
@@ -2500,8 +2531,9 @@ fn a_symlinked_raw_asset_is_rejected_as_not_a_regular_file() {
 
     assert_eq!(
         kinds(&boxed.report()),
-        [&IssueKind::AssetNotRegularFile {
+        [&IssueKind::Asset {
             path: path(&asset_path(&boxed.front_sha)),
+            fault: AssetFault::NotRegularFile,
         }]
     );
     assert_eq!(std::fs::read(&external).expect("external copy"), bytes);
@@ -2579,7 +2611,7 @@ fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
         r#"{"schema_version":"future.v9"}"#.to_owned(),
     ))
     .expect("raw payload");
-    let entry = LedgerEntry::seal_raw(hashes.last().cloned(), payload);
+    let entry = platenpus_fixtures::seal_raw(hashes.last().cloned(), payload);
     let mut text = std::fs::read(boxed.ledger()).expect("ledger");
     text.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
     text.push(b'\n');
@@ -2756,8 +2788,10 @@ fn a_sidecar_in_the_wrong_directory_is_refused_by_append_and_verify() {
     );
 }
 
-struct ReadOnly(PathBuf, Option<PathBuf>);
+#[cfg(unix)]
+struct ReadOnly(std::path::PathBuf, Option<std::path::PathBuf>);
 
+#[cfg(unix)]
 impl ReadOnly {
     fn seal(boxed: &WorkedBox) -> Self {
         let archive = boxed.root.join("archive");
@@ -2768,6 +2802,7 @@ impl ReadOnly {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReadOnly {
     fn drop(&mut self) {
         set_mode(&self.0, 0o755);
@@ -3130,7 +3165,7 @@ fn an_undecodable_linked_entry_never_counts_as_an_anchor() {
         .entries()
         .last()
         .map(|entry| entry.entry_sha256().clone());
-    let entry = LedgerEntry::seal_raw(
+    let entry = platenpus_fixtures::seal_raw(
         previous,
         serde_json::value::RawValue::from_string(future).expect("raw"),
     );

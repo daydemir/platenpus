@@ -9,7 +9,8 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::path::Path;
 
-use crate::verify::{ArchiveIssue, UnreadableCause};
+use crate::error::UnreadableCause;
+use crate::verify::ArchiveIssue;
 use crate::{CoreError, fsx};
 use fsx::LedgerLine;
 
@@ -257,15 +258,12 @@ impl LedgerEntry {
         prev_entry_sha256: Option<Sha256Digest>,
         record: LedgerRecord,
     ) -> Result<Self, CoreError> {
-        Ok(Self::seal_raw(prev_entry_sha256, record.to_raw()?))
-    }
-
-    pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> Self {
-        Self {
+        let record = record.to_raw()?;
+        Ok(Self {
             entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &record)),
             prev_entry_sha256,
             record: JsonRecord::new(record),
-        }
+        })
     }
 
     pub fn prev_entry_sha256(&self) -> Option<&Sha256Digest> {

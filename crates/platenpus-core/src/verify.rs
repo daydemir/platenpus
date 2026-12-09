@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::error::{AssetFault, UnreadableCause};
 use crate::ledger::{CaptureReference, Chain, ReferenceCheck};
 use crate::{LedgerRecord, fsx};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -21,37 +22,6 @@ impl std::fmt::Display for VerificationIssue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IoErrorKind {
-    NotFound,
-    PermissionDenied,
-    Other,
-}
-
-impl IoErrorKind {
-    pub const fn of(kind: std::io::ErrorKind) -> Self {
-        match kind {
-            std::io::ErrorKind::NotFound => Self::NotFound,
-            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnreadableCause {
-    Io(IoErrorKind),
-    InvalidJson,
-}
-
-impl UnreadableCause {
-    pub fn of(error: &std::io::Error) -> Self {
-        Self::Io(IoErrorKind::of(error.kind()))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueKind {
@@ -59,22 +29,14 @@ pub enum IssueKind {
     DuplicateId,
     #[error("invalid contract: {0}")]
     InvalidContract(#[from] platenpus_contracts::ContractError),
-    #[error("asset missing: {path}")]
-    AssetMissing { path: RelativeAssetPath },
-    #[error("asset unreadable: {path}: {cause:?}")]
-    AssetUnreadable {
+    #[error("stored asset {path}: {fault}")]
+    Asset {
         path: RelativeAssetPath,
-        cause: UnreadableCause,
+        #[serde(flatten)]
+        fault: AssetFault,
     },
     #[error("capture bytes were never measured before append: {capture_id}")]
     UnmeasuredCaptureAppend { capture_id: RecordId },
-    #[error("asset hash mismatch: {path}: {found}")]
-    AssetHashMismatch {
-        path: RelativeAssetPath,
-        found: Sha256Digest,
-    },
-    #[error("asset is not a regular file: {path}")]
-    AssetNotRegularFile { path: RelativeAssetPath },
     #[error("non-monotonic revision: {revisions:?}")]
     NonMonotonicRevision { revisions: Vec<Revision> },
     #[error("dangling superseded revision: {}", previous.get())]
@@ -100,8 +62,6 @@ pub enum IssueKind {
     NonContentAddressedAsset { path: RelativeAssetPath },
     #[error("attachment is not referenced by the appended record: {path}")]
     UnreferencedAttachment { path: RelativeAssetPath },
-    #[error("referenced asset was not staged with its declared bytes: {path}")]
-    MissingAttachment { path: RelativeAssetPath },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -109,7 +69,7 @@ pub enum IssueKind {
 pub enum ArchiveIssue {
     #[error("manifest.json is missing")]
     ManifestMissing,
-    #[error("manifest.json is unreadable: {cause:?}")]
+    #[error("manifest.json is unreadable: {cause}")]
     ManifestUnreadable { cause: UnreadableCause },
     #[error("manifest format version {found} is unsupported, expected {expected}")]
     ManifestVersionUnsupported { found: u32, expected: u32 },
@@ -147,7 +107,7 @@ pub enum ArchiveIssue {
     UnexpectedDirectory { path: RelativeAssetPath },
     #[error("archive entry name is not portable: {path_lossy}")]
     NonPortableEntry { path_lossy: String },
-    #[error("archive directory is unreadable: {cause:?}")]
+    #[error("archive directory is unreadable: {cause}")]
     ArchiveUnreadable { cause: UnreadableCause },
 }
 
@@ -741,7 +701,6 @@ pub(crate) fn asset_issues(
             .any(|(staged_path, staged_sha)| *staged_path == path && *staged_sha == sha256);
         match staged_now {
             true => verified += 1,
-            false if !staged.is_empty() => issues.push(IssueKind::MissingAttachment { path }),
             false => match digest_issue(root, &path, &sha256) {
                 None => verified += 1,
                 Some(kind) => issues.push(kind),
@@ -751,28 +710,16 @@ pub(crate) fn asset_issues(
     (verified, issues)
 }
 
-pub(crate) fn issue_of(path: &RelativeAssetPath, conflict: fsx::AssetConflict) -> IssueKind {
-    match conflict {
-        fsx::AssetConflict::Missing => IssueKind::AssetMissing { path: path.clone() },
-        fsx::AssetConflict::NotRegularFile => IssueKind::AssetNotRegularFile { path: path.clone() },
-        fsx::AssetConflict::Unreadable { kind } => IssueKind::AssetUnreadable {
-            path: path.clone(),
-            cause: UnreadableCause::Io(IoErrorKind::of(kind)),
-        },
-        fsx::AssetConflict::HashMismatch { found } => IssueKind::AssetHashMismatch {
-            path: path.clone(),
-            found,
-        },
-    }
-}
-
 fn digest_issue(
     root: &Path,
     path: &RelativeAssetPath,
     expected: &Sha256Digest,
 ) -> Option<IssueKind> {
     let candidate = fsx::archive_root(root).join(path.as_str());
-    fsx::asset_conflict(&candidate, expected).map(|conflict| issue_of(path, conflict))
+    fsx::asset_fault(&candidate, expected).map(|fault| IssueKind::Asset {
+        path: path.clone(),
+        fault,
+    })
 }
 
 pub(crate) fn stray_assets(
@@ -780,33 +727,28 @@ pub(crate) fn stray_assets(
     references: &BTreeSet<RelativeAssetPath>,
 ) -> std::io::Result<Vec<ArchiveIssue>> {
     let archive = fsx::archive_root(root);
-    let mut issues = Vec::new();
-    walk_archive(&archive, &archive, references, &mut issues)?;
-    issues.sort_by(|left, right| {
-        stray_rank(left)
-            .cmp(&stray_rank(right))
-            .then_with(|| stray_path(left).cmp(stray_path(right)))
-    });
-    Ok(issues)
+    let mut strays = Vec::new();
+    walk_archive(&archive, &archive, references, &mut strays)?;
+    strays.sort();
+    Ok(strays.into_iter().map(ArchiveIssue::from).collect())
 }
 
-fn stray_rank(issue: &ArchiveIssue) -> u8 {
-    match issue {
-        ArchiveIssue::OrphanAsset { .. } => 0,
-        ArchiveIssue::UnexpectedDirectory { .. } => 1,
-        ArchiveIssue::UnexpectedEntry { .. } => 2,
-        ArchiveIssue::NonPortableEntry { .. } => 3,
-        _ => 4,
-    }
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Stray {
+    Orphan(RelativeAssetPath),
+    Directory(RelativeAssetPath),
+    Entry(RelativeAssetPath),
+    NonPortable(String),
 }
 
-fn stray_path(issue: &ArchiveIssue) -> &str {
-    match issue {
-        ArchiveIssue::OrphanAsset { path }
-        | ArchiveIssue::UnexpectedDirectory { path }
-        | ArchiveIssue::UnexpectedEntry { path } => path.as_str(),
-        ArchiveIssue::NonPortableEntry { path_lossy } => path_lossy,
-        _ => "",
+impl From<Stray> for ArchiveIssue {
+    fn from(stray: Stray) -> Self {
+        match stray {
+            Stray::Orphan(path) => Self::OrphanAsset { path },
+            Stray::Directory(path) => Self::UnexpectedDirectory { path },
+            Stray::Entry(path) => Self::UnexpectedEntry { path },
+            Stray::NonPortable(path_lossy) => Self::NonPortableEntry { path_lossy },
+        }
     }
 }
 
@@ -814,7 +756,7 @@ fn walk_archive(
     archive: &Path,
     directory: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-    issues: &mut Vec<ArchiveIssue>,
+    strays: &mut Vec<Stray>,
 ) -> std::io::Result<()> {
     let listing = match std::fs::read_dir(directory) {
         Ok(listing) => listing,
@@ -827,7 +769,7 @@ fn walk_archive(
         let relative = match relative_path(archive, &path) {
             Ok(relative) => relative,
             Err(lossy) => {
-                issues.push(ArchiveIssue::NonPortableEntry { path_lossy: lossy });
+                strays.push(Stray::NonPortable(lossy));
                 continue;
             }
         };
@@ -837,15 +779,15 @@ fn walk_archive(
                 continue;
             }
             if classify_directory(&relative) {
-                issues.push(ArchiveIssue::UnexpectedDirectory { path: relative });
+                strays.push(Stray::Directory(relative));
             } else {
-                walk_archive(archive, &path, references, issues)?;
+                walk_archive(archive, &path, references, strays)?;
             }
         } else if !file_type.is_file() {
-            issues.push(ArchiveIssue::UnexpectedEntry { path: relative });
+            strays.push(Stray::Entry(relative));
         } else if !references.contains(&relative) && !fsx::BOOKKEEPING.contains(&relative.as_str())
         {
-            issues.push(ArchiveIssue::OrphanAsset { path: relative });
+            strays.push(Stray::Orphan(relative));
         }
     }
     Ok(())
