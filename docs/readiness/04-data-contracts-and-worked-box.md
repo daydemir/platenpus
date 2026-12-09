@@ -124,13 +124,13 @@ Produced by: Tier 1–3 drivers & File Ingest → Consumed by: `climb-crop`, `cl
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["role", "channel_order", "path", "sha256", "original_raw_sha256"],
+        "required": ["role", "channel_order", "path", "original_filename", "sha256"],
         "properties": {
           "role": { "enum": ["rgb", "gray", "ir", "raw_original"] },
           "channel_order": { "type": "string" },
           "path": { "type": "string" },
-          "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-          "original_raw_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          "original_filename": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
         }
       }
     },
@@ -182,7 +182,7 @@ Produced by: `climb-crop` (Auto-split & Flip-pair) → Consumed by: `climb-color
     },
     "back_association": {
       "type": "object",
-      "required": ["status", "blank_back_detected", "preserved_in_archive"],
+      "required": ["status", "blank_back_detected"],
       "properties": {
         "status": {
           "enum": ["paired_auto", "paired_confirmed", "paired_blank", "unmatched", "ambiguous", "none_captured"],
@@ -195,7 +195,6 @@ Produced by: `climb-crop` (Auto-split & Flip-pair) → Consumed by: `climb-color
         "pair_confidence": { "type": ["number", "null"] },
         "flip_model_used": { "enum": ["duplex", "sheet_horizontal", "sheet_vertical", "individual_in_place", "manual", "none"] },
         "blank_back_detected": { "type": "boolean" },
-        "preserved_in_archive": { "const": true },
         "candidate_alternatives": { "type": "array", "items": { "type": "object" } }
       }
     },
@@ -269,12 +268,11 @@ Produced by: `climb-color` & `climb-restore` → Consumed by: `climb-design`, `c
     },
     "repair_safety": {
       "type": "object",
-      "required": ["candidate_mask_sha256", "actual_changed_mask_sha256", "changed_fraction", "outside_mask_byte_identical"],
+      "required": ["candidate_mask_sha256", "actual_changed_mask_sha256", "changed_fraction"],
       "properties": {
         "candidate_mask_sha256": { "type": ["string", "null"] },
         "actual_changed_mask_sha256": { "type": ["string", "null"] },
-        "changed_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
-        "outside_mask_byte_identical": { "const": true, "description": "Compile-time verified: no pixel outside the declared repair mask may change." },
+        "changed_fraction": { "type": "number", "minimum": 0, "maximum": 1, "description": "Any value above zero requires an actual_changed_mask_sha256." },
         "user_protected_regions_px": { "type": "array" },
         "user_overrides": { "type": "array" }
       }
@@ -510,9 +508,9 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       {
         "role": "rgb",
         "channel_order": "RGB",
-        "path": "archive/raw/cap_front_01.tif",
-        "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-        "original_raw_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        "path": "archive/raw/1111111111111111111111111111111111111111111111111111111111111111",
+        "original_filename": "cap_front_01.tif",
+        "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
       }
     ],
     "completion_state": "completed",
@@ -542,9 +540,9 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       {
         "role": "rgb",
         "channel_order": "RGB",
-        "path": "archive/raw/cap_back_01.tif",
-        "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-        "original_raw_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        "path": "archive/raw/2222222222222222222222222222222222222222222222222222222222222222",
+        "original_filename": "cap_back_01.tif",
+        "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
       }
     ],
     "completion_state": "completed",
@@ -577,7 +575,6 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "pair_confidence": 0.99,
       "flip_model_used": "sheet_horizontal",
       "blank_back_detected": false,
-      "preserved_in_archive": true,
       "candidate_alternatives": []
     },
     "review_state": "confirmed"
@@ -609,7 +606,6 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "pair_confidence": 0.42,
       "flip_model_used": "sheet_horizontal",
       "blank_back_detected": false,
-      "preserved_in_archive": true,
       "candidate_alternatives": [{ "capture_id": "cap_back_01", "reason": "centroid_shift_gt_25mm_after_flip" }]
     },
     "review_state": "suggested"
@@ -641,7 +637,6 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "pair_confidence": 1.0,
       "flip_model_used": "manual",
       "blank_back_detected": false,
-      "preserved_in_archive": true,
       "candidate_alternatives": []
     },
     "review_state": "user_adjusted"
@@ -673,7 +668,6 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "pair_confidence": 0.98,
       "flip_model_used": "sheet_horizontal",
       "blank_back_detected": true,
-      "preserved_in_archive": true,
       "candidate_alternatives": []
     },
     "review_state": "confirmed"
@@ -708,7 +702,6 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
       "candidate_mask_sha256": null,
       "actual_changed_mask_sha256": null,
       "changed_fraction": 1.0,
-      "outside_mask_byte_identical": true,
       "user_protected_regions_px": [],
       "user_overrides": []
     },
@@ -869,7 +862,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
 
 > **Traceability Guarantee:** From the records above, any independent auditor can reconstruct:
 > - Original immutable front & back captures (`cap_front_01`, `cap_back_01`),
-> - Exact manual recovery of `P2`'s shifted back (`geom_p2_rev1 -> geom_p2_rev2`) while preserving `P3`'s blank back (`preserved_in_archive: true`),
+> - Exact manual recovery of `P2`'s shifted back (`geom_p2_rev1 -> geom_p2_rev2`) while preserving `P3`'s blank back (`capture_id` present, `blank_back_detected: true`),
 > - Why `P1` retains seasonal EDTF `1986-22` alongside the September lab print stamp without overwriting either,
 > - Why `P2`'s face was reassigned cleanly from `Mehmet` to `Ali` (`rev 1 -> 2 -> 3`), and
 > - How `P2`'s lost Google Photos acknowledgment recovered using identical retained bytes (`sha256:6666...`) without duplicating `P1` or `P3`.

@@ -24,7 +24,7 @@ pub use capture::{
 };
 pub use density::relative_optical_density;
 pub use digest::Sha256Digest;
-pub use edtf::{EdtfDate, EdtfPrecision, Season};
+pub use edtf::{EdtfDate, EdtfPrecision};
 pub use evaluation::{
     ClimbName, CorpusSplit, CostAndTime, Decision, EvalGateResult, EvalStratumScore,
     EvaluationRunRecord, GateName, HostEnvironment, SampleUnit, Scores,
@@ -36,13 +36,13 @@ pub use export::{
 };
 pub use geometry::{
     AffineMatrix, BackAssociation, BackStatus, CandidateAlternative, CoordinateSpace, FlipModel,
-    FrontRegion, ItemGeometryRecord, ItemKind, OutputDimensions, PointPx, PreservedInArchive,
-    RetainedBorderIntent, ReviewState, polygon,
+    FrontRegion, ItemGeometryRecord, ItemKind, OutputDimensions, PointPx, RetainedBorderIntent,
+    ReviewState,
 };
 pub use render::{
-    ByteIdenticalOutsideMask, ColorimetricIntent, DensityFormula, FilmPhysics,
-    ImmutableOriginalRef, IrBailoutReason, IrRegistration, Operation, OutputArtifacts, Polarity,
-    RenderRepairRecord, RepairSafety, StockMedium, UserOverrideKind, WorkingSpace,
+    ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
+    IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,
+    StockMedium, UserOverrideKind, WorkingSpace,
 };
 pub(crate) use scalar::require_text;
 pub use scalar::{

@@ -177,36 +177,12 @@ impl IrRegistration {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum ByteIdenticalOutsideMask {
-    #[default]
-    Verified,
-}
-
-impl Serialize for ByteIdenticalOutsideMask {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-}
-
-impl<'de> Deserialize<'de> for ByteIdenticalOutsideMask {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match bool::deserialize(deserializer)? {
-            true => Ok(Self::Verified),
-            false => Err(serde::de::Error::custom(
-                "outside_mask_byte_identical must be true",
-            )),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairSafety {
     pub candidate_mask_sha256: Option<Sha256Digest>,
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
     pub changed_fraction: f64,
-    pub outside_mask_byte_identical: ByteIdenticalOutsideMask,
     pub user_protected_regions_px: Vec<[u32; 4]>,
     pub user_overrides: Vec<UserOverrideKind>,
 }
@@ -216,8 +192,26 @@ impl RepairSafety {
         if !(0.0..=1.0).contains(&self.changed_fraction) {
             return Err(ContractError::FieldValueMismatch("changed_fraction"));
         }
+        if self.changed_fraction > 0.0 && self.actual_changed_mask_sha256.is_none() {
+            return Err(ContractError::FieldValueMismatch(
+                "actual_changed_mask_sha256",
+            ));
+        }
+        if self
+            .user_protected_regions_px
+            .iter()
+            .any(|region| !region_is_positive(*region))
+        {
+            return Err(ContractError::FieldValueMismatch(
+                "user_protected_regions_px",
+            ));
+        }
         Ok(())
     }
+}
+
+fn region_is_positive([x0, y0, x1, y1]: [u32; 4]) -> bool {
+    x1 > x0 && y1 > y0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +326,6 @@ mod tests {
                 candidate_mask_sha256: None,
                 actual_changed_mask_sha256: None,
                 changed_fraction: 0.0,
-                outside_mask_byte_identical: ByteIdenticalOutsideMask::Verified,
                 user_protected_regions_px: Vec::new(),
                 user_overrides: Vec::new(),
             },
@@ -365,21 +358,46 @@ mod tests {
         assert_eq!(record.validate(), Ok(()));
     }
 
-    #[test]
-    fn repair_outside_the_mask_can_never_claim_a_difference() {
-        let safety = RepairSafety {
+    fn safety() -> RepairSafety {
+        RepairSafety {
             candidate_mask_sha256: None,
             actual_changed_mask_sha256: None,
             changed_fraction: 0.0,
-            outside_mask_byte_identical: ByteIdenticalOutsideMask::Verified,
             user_protected_regions_px: Vec::new(),
             user_overrides: Vec::new(),
-        };
-        assert_eq!(safety.validate(), Ok(()));
-        let text = serde_json::to_string(&safety).unwrap();
-        assert!(text.contains("\"outside_mask_byte_identical\":true"));
-        let broken = text.replace(":true", ":false");
-        assert!(serde_json::from_str::<RepairSafety>(&broken).is_err());
+        }
+    }
+
+    #[test]
+    fn a_changed_fraction_can_never_lack_its_measured_mask() {
+        let mut changed = safety();
+        changed.changed_fraction = 0.25;
+        assert_eq!(
+            changed.validate(),
+            Err(ContractError::FieldValueMismatch(
+                "actual_changed_mask_sha256"
+            ))
+        );
+        changed.actual_changed_mask_sha256 = Some(Sha256Digest::from_hex(&"6".repeat(64)).unwrap());
+        assert_eq!(changed.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_protected_region_can_never_be_degenerate() {
+        for region in [[0, 0, 0, 10], [0, 0, 10, 0], [5, 5, 4, 9]] {
+            let mut broken = safety();
+            broken.user_protected_regions_px = vec![region];
+            assert_eq!(
+                broken.validate(),
+                Err(ContractError::FieldValueMismatch(
+                    "user_protected_regions_px"
+                )),
+                "{region:?}"
+            );
+        }
+        let mut valid = safety();
+        valid.user_protected_regions_px = vec![[0, 0, 10, 10]];
+        assert_eq!(valid.validate(), Ok(()));
     }
 
     #[test]

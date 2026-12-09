@@ -49,27 +49,27 @@ pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
 
 pub fn hash_file(path: &Path) -> Result<Sha256Digest, CoreError> {
     let file = File::open(path).map_err(|source| CoreError::io(path, source))?;
-    hash_copy(&mut BufReader::new(file), None, path)
+    hash_copy(&mut BufReader::new(file), path, None)
 }
 
 fn hash_copy(
     reader: &mut impl Read,
-    mut sink: Option<&mut File>,
-    path: &Path,
+    source: &Path,
+    mut sink: Option<(&mut File, &Path)>,
 ) -> Result<Sha256Digest, CoreError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK];
     loop {
         let read = reader
             .read(&mut buffer)
-            .map_err(|source| CoreError::io(path, source))?;
+            .map_err(|error| CoreError::io(source, error))?;
         if read == 0 {
             return Ok(Sha256Digest::from_bytes(hasher.finalize().into()));
         }
         hasher.update(&buffer[..read]);
-        if let Some(sink) = sink.as_deref_mut() {
-            sink.write_all(&buffer[..read])
-                .map_err(|source| CoreError::io(path, source))?;
+        if let Some((file, destination)) = sink.as_mut() {
+            file.write_all(&buffer[..read])
+                .map_err(|error| CoreError::io(*destination, error))?;
         }
     }
 }
@@ -83,12 +83,8 @@ pub fn ensure_root(root: &Path) -> Result<(), CoreError> {
     ensure_dir(&raw_dir(root))
 }
 
-pub fn raw_asset_path(
-    digest: &Sha256Digest,
-    extension: &str,
-) -> Result<RelativeAssetPath, CoreError> {
-    RelativeAssetPath::new(format!("{RAW_DIR}/{}.{extension}", digest.hex()))
-        .map_err(CoreError::Contract)
+pub fn raw_asset_path(digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
+    RelativeAssetPath::new(format!("{RAW_DIR}/{}", digest.hex())).map_err(CoreError::Contract)
 }
 
 pub fn file_name_str(path: &Path) -> Result<&str, CoreError> {
@@ -279,7 +275,11 @@ fn stream_verified(
     digest: &Sha256Digest,
 ) -> Result<(), CoreError> {
     let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
-    let found = hash_copy(&mut BufReader::new(input), Some(&mut output), source)?;
+    let found = hash_copy(
+        &mut BufReader::new(input),
+        source,
+        Some((&mut output, temp)),
+    )?;
     output
         .sync_all()
         .map_err(|error| CoreError::io(temp, error))?;

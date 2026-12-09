@@ -12,7 +12,7 @@ fn raw(boxed: &WorkedBox, id: &str) -> String {
         .expect("entries")
         .into_iter()
         .find(|entry| entry.parse().is_ok_and(|record| record.id().as_str() == id))
-        .map(|entry| entry.record.get().to_owned())
+        .map(|entry| entry.record_raw().get().to_owned())
         .expect("record present")
 }
 
@@ -32,10 +32,10 @@ fn every_archived_record_round_trips_byte_for_byte() {
     for entry in &archived {
         let parsed = entry.parse().expect("parse");
         let reserialized = parsed.to_raw().expect("raw");
-        assert_eq!(reserialized.get(), entry.record.get());
+        assert_eq!(reserialized.get(), entry.record_raw().get());
         assert_eq!(
             parsed,
-            LedgerRecord::from_json(entry.record.get()).expect("reparse")
+            LedgerRecord::from_json(entry.record_raw().get()).expect("reparse")
         );
         assert_eq!(parsed.validate(), Ok(()));
     }
@@ -214,14 +214,12 @@ fn render_references_its_ir_plane_digest() {
             "path": platenpus_fixtures::asset_path(&boxed.front_sha),
             "original_filename": "cap_front_01.tif",
             "sha256": boxed.front_sha,
-            "original_raw_sha256": boxed.front_sha,
         }, {
             "role": "ir",
-            "channel_order": "ir",
+            "channel_order": "gray",
             "path": platenpus_fixtures::asset_path(&ir_sha),
             "original_filename": "cap_front_ir_01.tif",
             "sha256": ir_sha,
-            "original_raw_sha256": ir_sha,
         }],
         "completion_state": "completed",
         "captured_at_utc": "2026-12-08T10:05:00Z",
@@ -411,4 +409,202 @@ fn append_and_verify_reject_non_finite_levels_before_writing() {
     ));
     assert_eq!(entries(&boxed.root).expect("entries").len(), before);
     assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+fn capture_of(boxed: &WorkedBox, id: &str) -> platenpus_contracts::CaptureRecord {
+    typed(&value(boxed, id))
+}
+
+#[test]
+fn a_declared_ir_plane_must_agree_with_every_actual_settings_claim() {
+    let boxed = WorkedBox::seeded("ir-claim");
+    let base = capture_of(&boxed, "cap_front_01");
+    assert_eq!(base.validate(), Ok(()));
+
+    let mut declared = base.clone();
+    declared
+        .channel_planes
+        .push(platenpus_contracts::ChannelPlane {
+            role: platenpus_contracts::PlaneRole::Ir,
+            channel_order: platenpus_contracts::ChannelOrder::Gray,
+            path: RelativeAssetPath::new("raw/ir-plane").expect("path"),
+            original_filename: "ir-plane".to_owned(),
+            sha256: digest_of(b"ir-plane"),
+        });
+    assert_eq!(
+        declared.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "actual_settings.has_ir_plane"
+        ))
+    );
+    if let Some(actual) = declared.actual_settings.as_mut() {
+        actual.has_ir_plane = true;
+        actual.ir_verified_non_synthetic = true;
+    }
+    assert_eq!(declared.validate(), Ok(()));
+
+    let mut unmeasured = base;
+    if let Some(actual) = unmeasured.actual_settings.as_mut() {
+        actual.has_ir_plane = true;
+    }
+    assert_eq!(
+        unmeasured.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "actual_settings.has_ir_plane"
+        ))
+    );
+}
+
+#[test]
+fn a_plane_role_must_agree_with_its_channel_order() {
+    let boxed = WorkedBox::seeded("plane-order");
+    for (role, channel_order) in [
+        (
+            platenpus_contracts::PlaneRole::Ir,
+            platenpus_contracts::ChannelOrder::Rgb,
+        ),
+        (
+            platenpus_contracts::PlaneRole::Gray,
+            platenpus_contracts::ChannelOrder::Bgr,
+        ),
+        (
+            platenpus_contracts::PlaneRole::Rgb,
+            platenpus_contracts::ChannelOrder::Gray,
+        ),
+    ] {
+        let mut plane = capture_of(&boxed, "cap_front_01").channel_planes[0].clone();
+        plane.role = role;
+        plane.channel_order = channel_order;
+        assert_eq!(
+            plane.validate(),
+            Err(ContractError::FieldValueMismatch("channel_order")),
+            "{role:?}/{channel_order:?}"
+        );
+    }
+    let mut raw = capture_of(&boxed, "cap_front_01").channel_planes[0].clone();
+    raw.role = platenpus_contracts::PlaneRole::RawOriginal;
+    raw.channel_order = platenpus_contracts::ChannelOrder::Unknown;
+    assert_eq!(raw.validate(), Ok(()));
+}
+
+#[test]
+fn empty_level_references_are_rejected() {
+    let boxed = WorkedBox::seeded("empty-levels");
+    let base = capture_of(&boxed, "cap_front_01");
+    assert_eq!(base.validate(), Ok(()));
+    for (field, mutate) in [
+        (
+            "black_level_ref",
+            (|record: &mut platenpus_contracts::CaptureRecord| {
+                record.black_level_ref = Some(Vec::new());
+            }) as fn(&mut platenpus_contracts::CaptureRecord),
+        ),
+        (
+            "white_level_ref",
+            |record: &mut platenpus_contracts::CaptureRecord| {
+                record.white_level_ref = Some(Vec::new());
+            },
+        ),
+    ] {
+        let mut record = base.clone();
+        mutate(&mut record);
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::EmptyField(field)),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn a_back_without_a_capture_can_never_carry_back_geometry() {
+    let boxed = WorkedBox::seeded("back-geometry");
+    let mut geometry: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
+    assert_eq!(geometry.validate(), Ok(()));
+    geometry.back_association.capture_id = None;
+    geometry.back_association.capture_sha256 = None;
+    geometry.back_association.status = platenpus_contracts::BackStatus::NoneCaptured;
+    assert_eq!(
+        geometry.validate(),
+        Err(ContractError::FieldValueMismatch("capture_id"))
+    );
+
+    let mut blank_candidate: ItemGeometryRecord = typed(&value(&boxed, "geom_p1_rev1"));
+    blank_candidate.back_association.candidate_alternatives =
+        vec![platenpus_contracts::CandidateAlternative {
+            capture_id: platenpus_contracts::RecordId::new("cap_alt").expect("id"),
+            reason: "  ".to_owned(),
+        }];
+    assert_eq!(
+        blank_candidate.validate(),
+        Err(ContractError::EmptyField("candidate_alternatives.reason"))
+    );
+}
+
+#[test]
+fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
+    let boxed = WorkedBox::seeded("repair-safety");
+    let mut render: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
+    assert_eq!(render.validate(), Ok(()));
+    render.repair_safety.changed_fraction = 0.5;
+    assert_eq!(
+        render.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "actual_changed_mask_sha256"
+        ))
+    );
+    render.repair_safety.actual_changed_mask_sha256 = Some(digest_of(b"changed-mask"));
+    assert_eq!(render.validate(), Ok(()));
+    render.repair_safety.user_protected_regions_px = vec![[10, 10, 10, 20]];
+    assert_eq!(
+        render.validate(),
+        Err(ContractError::FieldValueMismatch(
+            "user_protected_regions_px"
+        ))
+    );
+}
+
+#[test]
+fn provenance_evidence_and_iptc_hierarchy_can_never_be_blank() {
+    let boxed = WorkedBox::seeded("blank-provenance");
+    let mut model: AssertionRecord = typed(&value(&boxed, "asrt_p1_date_labstamp"));
+    model.provenance.model_id = Some("   ".to_owned());
+    assert_eq!(
+        model.validate(),
+        Err(ContractError::EmptyField("provenance.model_id"))
+    );
+
+    let mut evidence: AssertionRecord = typed(&value(&boxed, "asrt_p1_date_labstamp"));
+    if let Some(found) = evidence.evidence.as_mut() {
+        found.literal_transcription = Some(String::new());
+    }
+    assert_eq!(
+        evidence.validate(),
+        Err(ContractError::EmptyField("evidence.literal_transcription"))
+    );
+
+    let mut place: AssertionRecord = typed(&value(&boxed, "asrt_p1_place_bodrum"));
+    if let platenpus_contracts::AssertionValue::Place { iptc_hierarchy, .. } = &mut place.value {
+        iptc_hierarchy[1].clear();
+    }
+    assert_eq!(
+        place.validate(),
+        Err(ContractError::EmptyField("iptc_hierarchy"))
+    );
+}
+
+#[test]
+fn a_zero_memory_host_and_blank_version_are_rejected_at_parse_time() {
+    let boxed = WorkedBox::seeded("host-memory");
+    let mut host: Value = value(&boxed, "eval_crop_20261208_01");
+    host["host_environment"]["memory_bytes"] = serde_json::json!(0);
+    assert!(serde_json::from_value::<EvaluationRunRecord>(host.clone()).is_err());
+
+    host["host_environment"]["memory_bytes"] = serde_json::json!(1024);
+    host["host_environment"]["os_version"] = serde_json::json!("   ");
+    let record: EvaluationRunRecord = serde_json::from_value(host).expect("record");
+    assert_eq!(
+        record.validate(),
+        Err(ContractError::EmptyField("host_environment.os_version"))
+    );
 }

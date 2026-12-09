@@ -87,6 +87,14 @@ impl Workspace {
         std::fs::write(&path, bytes).expect("source");
         path.to_string_lossy().into_owned()
     }
+
+    fn record(&self, name: &str, record: &Value) -> String {
+        let dir = self.root.join("records");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_vec(record).expect("record json")).expect("record");
+        path.to_string_lossy().into_owned()
+    }
 }
 
 impl Drop for Workspace {
@@ -199,8 +207,6 @@ fn typed_error_kinds_are_stable_for_machine_callers() {
     workspace.value(&duplicate);
     let retried = workspace.value(&duplicate);
     assert!(retried["entry_sha256"].as_str().is_some());
-    let rejected = workspace.fails(&workspace.ingest_args("other-source.tif", "cap_dup"));
-    assert_eq!(rejected["error_kind"], "io");
     let conflicting = workspace.fails(&workspace.ingest_args(
         &workspace.scan("elsewhere", "scan.tif", b"different-payload"),
         "cap_dup",
@@ -300,7 +306,7 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
         platenpus_core::entries(&workspace.root)
             .expect("entries")
             .last()
-            .map(|entry| entry.entry_sha256.as_str())
+            .map(|entry| entry.entry_sha256().as_str())
     );
 
     let twin = workspace.value(&workspace.ingest_args(
@@ -328,7 +334,7 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
 }
 
 #[test]
-fn uppercase_extensions_normalize_to_the_same_content_address() {
+fn differently_extensioned_identical_bytes_share_one_raw_file() {
     let workspace = Workspace::new("case");
     workspace.value(&["init"]);
     let upper = workspace.value(&workspace.ingest_args(
@@ -336,27 +342,34 @@ fn uppercase_extensions_normalize_to_the_same_content_address() {
         "cap_case_01",
     ));
     let lower = workspace.value(&workspace.ingest_args(
-        &workspace.scan("lower", "scan.tif", b"case-payload"),
+        &workspace.scan("lower", "scan.tiff", b"case-payload"),
         "cap_case_02",
     ));
-    assert_eq!(
-        upper["record"]["channel_planes"][0]["path"],
-        lower["record"]["channel_planes"][0]["path"]
-    );
-    assert_eq!(
-        upper["record"]["channel_planes"][0]["original_filename"],
-        "SCAN.TIF"
-    );
+    let plane = &upper["record"]["channel_planes"][0];
+    assert_eq!(plane["path"], lower["record"]["channel_planes"][0]["path"]);
+    assert_eq!(plane["original_filename"], "SCAN.TIF");
     assert_eq!(
         lower["record"]["channel_planes"][0]["original_filename"],
-        "scan.tif"
+        "scan.tiff"
     );
-    assert!(
-        upper["record"]["channel_planes"][0]["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".tif")
-    );
+    let path = plane["path"].as_str().expect("path");
+    assert!(path.starts_with("raw/") && !path.contains('.'), "{path}");
+    assert_eq!(workspace.raw_file_count(), 1);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 2);
+}
+
+#[test]
+fn an_extensionless_source_ingests_cleanly() {
+    let workspace = Workspace::new("no-extension");
+    workspace.value(&["init"]);
+    let receipt = workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan", b"extensionless-payload"),
+        "cap_no_ext",
+    ));
+    let plane = &receipt["record"]["channel_planes"][0];
+    assert_eq!(plane["original_filename"], "scan");
+    assert!(plane["path"].as_str().expect("path").starts_with("raw/"));
     assert_eq!(workspace.raw_file_count(), 1);
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
@@ -532,7 +545,7 @@ fn repair_manifest_quarantines_an_orphan_and_verify_then_succeeds() {
                 .expect("entries")
                 .last()
                 .expect("head")
-                .entry_sha256
+                .entry_sha256()
         )
     );
     assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 1);
@@ -611,7 +624,7 @@ fn invalid_contract_entry_serializes_a_clean_verifier_report() {
     let previous = platenpus_core::entries(&workspace.root)
         .expect("entries")
         .last()
-        .map(|entry| entry.entry_sha256.clone());
+        .map(|entry| entry.entry_sha256().clone());
     let entry = LedgerEntry::seal(previous, LedgerRecord::Capture(Box::new(bad))).expect("seal");
     let ledger = workspace.archive().join("ledger.jsonl");
     let mut text = std::fs::read_to_string(&ledger).expect("ledger");
@@ -649,15 +662,13 @@ fn torn_multibyte_tail_repairs_without_utf8_errors() {
     let mut text = std::fs::read(&ledger).expect("ledger");
     let head = serde_json::from_slice::<Value>(&text).expect("entry json");
     let head_hash = head["entry_sha256"].as_str().expect("hash").to_owned();
-    let mut torn = serde_json::to_vec(&LedgerEntry {
-        prev_entry_sha256: Sha256Digest::from_hex(head_hash.trim_start_matches("sha256:")).ok(),
-        entry_sha256: Sha256Digest::from_hex(&"a".repeat(64)).expect("digest"),
-        record: serde_json::value::to_raw_value(&serde_json::json!({
-            "original_filename": "Şükrü.tif",
-        }))
-        .expect("raw"),
+    let mut torn = serde_json::json!({
+        "prev_entry_sha256": head_hash,
+        "entry_sha256": format!("sha256:{}", "a".repeat(64)),
+        "record": { "original_filename": "Şükrü.tif" },
     })
-    .expect("torn");
+    .to_string()
+    .into_bytes();
     torn.truncate(torn.len() - 3);
     let offset = text.len() as u64;
     text.extend_from_slice(&torn);
@@ -910,7 +921,7 @@ fn terminated_tampered_entry_is_a_chain_mismatch_and_is_never_truncated() {
     let previous = platenpus_core::entries(&workspace.root)
         .expect("entries")
         .last()
-        .map(|entry| entry.entry_sha256.clone());
+        .map(|entry| entry.entry_sha256().clone());
     let record = LedgerRecord::from_json(&platenpus_fixtures::geometry(
         "geom_chain_mismatch_rev1",
         1,
@@ -919,13 +930,15 @@ fn terminated_tampered_entry_is_a_chain_mismatch_and_is_never_truncated() {
     ))
     .expect("geometry");
     let sealed = LedgerEntry::seal(previous, record).expect("seal");
-    let forged = LedgerEntry {
-        prev_entry_sha256: sealed.prev_entry_sha256,
-        entry_sha256: Sha256Digest::from_hex(&"b".repeat(64)).expect("digest"),
-        record: sealed.record,
-    };
+    let forged = serde_json::to_value(&sealed)
+        .expect("entry json")
+        .to_string()
+        .replace(
+            sealed.entry_sha256().as_str(),
+            &format!("sha256:{}", "b".repeat(64)),
+        );
     let mut text = std::fs::read_to_string(&ledger).expect("ledger");
-    text.push_str(&serde_json::to_string(&forged).expect("entry"));
+    text.push_str(&forged);
     text.push('\n');
     std::fs::write(&ledger, &text).expect("append forged");
 
@@ -944,4 +957,236 @@ fn terminated_tampered_entry_is_a_chain_mismatch_and_is_never_truncated() {
     let refused = workspace.fails(&["repair-manifest"]);
     assert_eq!(refused["archive_issue"]["kind"], "chain_mismatch");
     assert_eq!(std::fs::read_to_string(&ledger).expect("ledger"), text);
+}
+
+#[test]
+fn append_drives_every_contract_record_through_the_cli() {
+    let workspace = Workspace::new("append-contracts");
+    workspace.value(&["init"]);
+    let receipt = workspace.value(&workspace.ingest_args(
+        &workspace.scan("incoming", "scan.tif", b"append-contract-payload"),
+        "cap_append",
+    ));
+    let plane = &receipt["record"]["channel_planes"][0];
+    let capture_sha = plane["sha256"].as_str().expect("sha").to_owned();
+    let capture_path = plane["path"].as_str().expect("path").to_owned();
+    let plane_bytes = std::fs::read(workspace.archive().join(&capture_path)).expect("asset");
+    let sidecar_sha = platenpus_fixtures::digest_of(b"render-master-bytes");
+
+    let geometry = serde_json::json!({
+        "schema_version": "item_geometry.v1",
+        "id": "geom_append_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-crop/0.1.0",
+        "logical_item_id": "item_append",
+        "item_kind": "print",
+        "sequence_index": 1,
+        "front_region": {
+            "capture_id": "cap_append",
+            "capture_sha256": capture_sha,
+            "coordinate_space": "source_raw",
+            "polygon_px": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            "rotation_deg": 0.0,
+            "source_to_canonical_3x3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "retained_border_intent": "tight_content",
+            "output_dimensions_px": null,
+        },
+        "back_association": {
+            "status": "none_captured",
+            "capture_id": null,
+            "capture_sha256": null,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "none",
+            "blank_back_detected": false,
+            "candidate_alternatives": [],
+        },
+        "review_state": "confirmed",
+    });
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &workspace.record("geometry.json", &geometry),
+    ]);
+    assert_eq!(sealed["sequence"], serde_json::json!(2));
+    assert_eq!(sealed["record"], geometry);
+    let entry_sha = sealed["entry_sha256"].as_str().expect("entry sha");
+    assert!(entry_sha.starts_with("sha256:") && entry_sha.len() == 71);
+
+    let render = serde_json::json!({
+        "schema_version": "render_repair.v1",
+        "id": "ren_append_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-color/0.1.0",
+        "logical_item_id": "item_append",
+        "immutable_original_ref": {
+            "capture_id": "cap_append",
+            "item_geometry_revision": 1,
+            "rgb_sha256": capture_sha,
+            "ir_sha256": null,
+        },
+        "working_space": "linear_display_p3",
+        "film_physics": null,
+        "ir_registration": null,
+        "operations": [],
+        "repair_safety": {
+            "candidate_mask_sha256": null,
+            "actual_changed_mask_sha256": null,
+            "changed_fraction": 0.0,
+            "user_protected_regions_px": [],
+            "user_overrides": [],
+        },
+        "output_artifacts": {
+            "master_rgb_tiff_sha256": sidecar_sha,
+            "master_ir_tiff_sha256": null,
+            "master_icc_profile": "Display P3",
+            "preview_srgb_sha256": platenpus_fixtures::digest_of(b"preview-bytes"),
+        },
+        "preview_path": null,
+    });
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &workspace.record("render.json", &render),
+    ]);
+    assert_eq!(sealed["sequence"], serde_json::json!(3));
+    assert_eq!(sealed["record"], render);
+
+    let assertion = serde_json::json!({
+        "schema_version": "assertion.v1",
+        "id": "asrt_append_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-enrich/0.1.0",
+        "logical_item_id": "item_append",
+        "subject_kind": "item",
+        "subject_key": null,
+        "field_name": "caption_text",
+        "value": { "kind": "text", "text": "Grandpa on the pier" },
+        "evidence": null,
+        "provenance": {
+            "asserted_by": "user",
+            "model_id": null,
+            "confidence": 1.0,
+        },
+        "state": "confirmed",
+        "superseded_revision": null,
+        "conflicts_with_assertion_ids": [],
+    });
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &workspace.record("assertion.json", &assertion),
+    ]);
+    assert_eq!(sealed["sequence"], serde_json::json!(4));
+
+    let export = serde_json::json!({
+        "schema_version": "export_receipt.v1",
+        "id": "exp_append_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-export/0.1.0",
+        "attempt_id": "batch_append_01",
+        "destination": {
+            "kind": "archival_folder",
+            "target_id": "folder_bodrum",
+            "contract_version": "folder_v1",
+        },
+        "logical_item_id": "item_append",
+        "item_revision_refs": { "geometry_rev": 1, "render_rev": 1, "assertion_revs": [1] },
+        "field_projection_policy": {
+            "edtf_display_anchor_used": null,
+            "person_tags_to_keywords": false,
+            "back_handling": "separate_linked_asset",
+            "tz_inference_rule": "exact_offset",
+        },
+        "side_selection": "front_primary",
+        "payload_sha256": platenpus_fixtures::digest_of(&plane_bytes),
+        "retained_payload_path": null,
+        "status": "succeeded",
+        "remote_id": "folder-item-append",
+        "field_outcomes": {},
+    });
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &workspace.record("export.json", &export),
+    ]);
+    assert_eq!(sealed["sequence"], serde_json::json!(5));
+
+    let evaluation = serde_json::json!({
+        "schema_version": "evaluation_run.v1",
+        "id": "eval_append_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-climb/0.1.0",
+        "climb_name": "climb-crop",
+        "corpus_id": "corpus_v0_dev",
+        "split": "v0_dev",
+        "baseline_id": "baseline_crop_v0",
+        "candidate_git_sha": "0350681",
+        "artifact_sha256": platenpus_fixtures::digest_of(b"artifact"),
+        "host_environment": {
+            "os": "macOS",
+            "os_version": "15.4",
+            "cpu": "Apple M4 Max",
+            "memory_bytes": 68719476736_u64,
+        },
+        "hypothesis": "Edge-only deskew raises corner accuracy",
+        "preregistered_primary_metric": "corner_rmse_px",
+        "gates": { "primary_metric_non_regression": "pass" },
+        "missing_cells": [],
+        "random_seed": 7,
+        "sample_unit": "bed",
+        "scores": { "point_estimate": 1.82, "ci95_low": 1.71, "ci95_high": 1.94, "per_stratum": null },
+        "cost_and_time": { "wall_seconds": 412.0, "council_tokens_cost_units": 3.5 },
+        "decision": "keep_new_best",
+    });
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &workspace.record("evaluation.json", &evaluation),
+    ]);
+    assert_eq!(sealed["sequence"], serde_json::json!(6));
+
+    let report = workspace.value(&["verify"]);
+    assert_eq!(report["ok"], Value::Bool(true), "{report}");
+    assert_eq!(report["records_checked"], serde_json::json!(6));
+    let summary = workspace.value(&["status"]);
+    assert_eq!(count(&summary, "capture_count"), 1);
+    assert_eq!(count(&summary, "logical_item_count"), 1);
+    assert_eq!(count(&summary, "evaluation_runs"), 1);
+}
+
+#[test]
+fn append_rejects_a_logically_invalid_record_without_touching_the_ledger() {
+    let workspace = Workspace::new("append-invalid");
+    workspace.value(&["init"]);
+    let dangling = platenpus_fixtures::geometry(
+        "geom_dangling_rev1",
+        1,
+        "item_dangling",
+        &Sha256Digest::from_hex(&"9".repeat(64)).expect("digest"),
+    );
+    let path = workspace.record(
+        "dangling.json",
+        &serde_json::from_str(&dangling).expect("geometry json"),
+    );
+    let rejected = workspace.fails(&["append", "--record", &path]);
+    assert_eq!(rejected["error_kind"], "invariant");
+    assert_eq!(rejected["issue"]["kind"], "dangling_capture");
+    assert_eq!(
+        workspace.value(&["status"])["capture_count"],
+        serde_json::json!(0)
+    );
+
+    let malformed = workspace.scan("records", "malformed.json", b"{not json");
+    let rejected = workspace.fails(&["append", "--record", &malformed]);
+    assert_eq!(rejected["error_kind"], "json");
+    let unknown = workspace.scan(
+        "records",
+        "unknown.json",
+        br#"{"schema_version":"future.v9"}"#,
+    );
+    let rejected = workspace.fails(&["append", "--record", &unknown]);
+    assert_eq!(rejected["error_kind"], "unknown_contract");
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }

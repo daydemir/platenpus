@@ -585,7 +585,7 @@
             <tr>
               <td><code>item_geometry.v1</code></td>
               <td>Crop &amp; Pair &rarr; Processing, Enrich, Design</td>
-              <td>Source-space polygons, 3&times;3 transform, <code>retained_border_intent</code> (content vs print border vs Polaroid mount vs rebate), sequence index, explicit <code>ambiguous</code>/<code>unmatched</code> state, <code>preserved_in_archive: true</code> even for blank backs.</td>
+              <td>Source-space polygons, 3&times;3 transform, <code>retained_border_intent</code> (content vs print border vs Polaroid mount vs rebate), sequence index, explicit <code>ambiguous</code>/<code>unmatched</code> state, and a captured <code>capture_id</code> on every back, blank ones included.</td>
             </tr>
             <tr>
               <td><code>render_repair.v1</code></td>
@@ -625,7 +625,7 @@
   │     ├── Face cluster rev=1 ("Mehmet", conf=0.64, suggested) -&gt; rev=2 (rejected) -&gt; rev=3 ("Ali", confirmed)
   │     └── Export GP attempt1 -&gt; status="uncertain_lost_ack" (payload sha256:6666... retained)
   │           -&gt; attempt2 idempotent retry using identical payload -&gt; status="reconciled", remote_id="GP_MEDIA_ITEM_987654"
-  └── P3: geom_p3_rev1 Polaroid mount preserved; back_association.status="paired_blank" (preserved_in_archive=true)</pre>
+  └── P3: geom_p3_rev1 Polaroid mount preserved; back_association.status="paired_blank" (capture_id present, blank_back_detected=true)</pre>
       </details>
     </section>
 

@@ -27,7 +27,7 @@ fn derived_manifest(root: &Path) -> ArchiveManifest {
     let hashes: Vec<Sha256Digest> = entries(root)
         .expect("entries")
         .iter()
-        .map(|entry| entry.entry_sha256.clone())
+        .map(|entry| entry.entry_sha256().clone())
         .collect();
     ArchiveManifest::from_hashes(&hashes)
 }
@@ -62,7 +62,7 @@ fn seal_malformed(root: &Path, text: &str) {
     let previous = entries(root)
         .expect("entries")
         .last()
-        .map(|e| e.entry_sha256.clone());
+        .map(|e| e.entry_sha256().clone());
     let record = LedgerRecord::from_json(text).expect("record");
     let entry = LedgerEntry::seal(previous, record).expect("seal");
     append_raw_line(root, &entry);
@@ -426,16 +426,18 @@ fn tampered_terminated_entry_beyond_the_manifest_head_is_a_chain_mismatch() {
         entries(&boxed.root)
             .expect("entries")
             .last()
-            .map(|entry| entry.entry_sha256.clone()),
+            .map(|entry| entry.entry_sha256().clone()),
         LedgerRecord::from_json(&record).expect("record"),
     )
     .expect("seal");
-    let forged = LedgerEntry {
-        prev_entry_sha256: sealed.prev_entry_sha256.clone(),
-        entry_sha256: Sha256Digest::from_hex(&"a".repeat(64)).expect("digest"),
-        record: sealed.record.clone(),
-    };
-    let mut tail = serde_json::to_vec(&forged).expect("json");
+    let forged = serde_json::to_value(&sealed)
+        .expect("entry json")
+        .to_string()
+        .replace(
+            sealed.entry_sha256().as_str(),
+            &format!("sha256:{}", "a".repeat(64)),
+        );
+    let mut tail = forged.into_bytes();
     tail.push(b'\n');
     let mut text = before.clone();
     text.extend_from_slice(&tail);
@@ -598,7 +600,7 @@ fn swapped_ledger_lines_break_the_chain() {
 fn validly_chained_invalid_contract_is_not_a_chain_mismatch() {
     let boxed = WorkedBox::seeded("invalid-contract");
     let sealed = entries(&boxed.root).expect("entries");
-    let previous = sealed.last().expect("tail").entry_sha256.clone();
+    let previous = sealed.last().expect("tail").entry_sha256().clone();
     let text = serde_json::json!({
         "schema_version": "capture.v1",
         "id": "cap_empty_planes",
@@ -929,7 +931,7 @@ fn manifest_behind_ledger_is_repairable() {
     let first_head = entries(&boxed.root)
         .expect("entries")
         .first()
-        .map(|entry| entry.entry_sha256.clone());
+        .map(|entry| entry.entry_sha256().clone());
     write_manifest(&boxed.root, 1, first_head.as_ref(), 1);
     let report = verify(&boxed.root, None).expect("verify");
     assert!(!report.ok);
@@ -954,7 +956,7 @@ fn known_anchor(root: &Path) -> Sha256Digest {
     entries(root)
         .expect("entries")
         .last()
-        .map(|entry| entry.entry_sha256.clone())
+        .map(|entry| entry.entry_sha256().clone())
         .expect("anchor")
 }
 
@@ -1403,7 +1405,7 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
     );
     assert_eq!(
         first.record.channel_planes[0].path.as_str(),
-        "raw/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.tif"
+        "raw/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(first.record.channel_planes[0].original_filename, "scan.tif");
     let twin = ingest_file(
@@ -1557,7 +1559,7 @@ fn manifest_write_failure_keeps_the_committed_asset_and_is_repairable() {
     .expect("idempotent retry after repair");
     assert_eq!(settled.sequence, 18);
     let entry_sha256 = entries(&boxed.root).expect("entries")[17]
-        .entry_sha256
+        .entry_sha256()
         .clone();
     assert_eq!(settled.entry_sha256, entry_sha256);
 
@@ -1681,7 +1683,6 @@ fn append_rejects_a_capture_whose_asset_is_missing_on_disk() {
     capture["channel_planes"][0]["path"] = serde_json::json!("raw/never-written.tif");
     let digest = Sha256Digest::from_hex(&"b".repeat(64)).expect("digest");
     capture["channel_planes"][0]["sha256"] = serde_json::json!(digest);
-    capture["channel_planes"][0]["original_raw_sha256"] = serde_json::json!(digest);
     assert!(matches!(
         append(
             &boxed.root,
@@ -1699,7 +1700,6 @@ fn append_rejects_a_capture_whose_asset_hash_is_wrong_on_disk() {
     let mut capture = capture_json(&boxed, "cap_wrong_01");
     let digest = Sha256Digest::from_hex(&"c".repeat(64)).expect("digest");
     capture["channel_planes"][0]["sha256"] = serde_json::json!(digest);
-    capture["channel_planes"][0]["original_raw_sha256"] = serde_json::json!(digest);
     assert!(matches!(
         append(
             &boxed.root,
@@ -1941,7 +1941,6 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
             "pair_confidence": 1.0,
             "flip_model_used": "manual",
             "blank_back_detected": false,
-            "preserved_in_archive": true,
             "candidate_alternatives": [],
         },
         "review_state": "confirmed",
@@ -1971,7 +1970,6 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
             "candidate_mask_sha256": null,
             "actual_changed_mask_sha256": null,
             "changed_fraction": 0.0,
-            "outside_mask_byte_identical": true,
             "user_protected_regions_px": [],
             "user_overrides": [],
         },
@@ -2120,7 +2118,7 @@ fn behind_manifest_refuses_mid_ledger_corruption_without_touching_bytes() {
     let head = entries(&boxed.root)
         .expect("entries")
         .first()
-        .map(|entry| entry.entry_sha256.clone());
+        .map(|entry| entry.entry_sha256().clone());
     write_manifest(&boxed.root, 1, head.as_ref(), 1);
     rewrite_ledger(&boxed.root, |mut lines| {
         assert_eq!(lines.len(), 17);
@@ -2160,7 +2158,7 @@ fn manifest_two_behind_never_truncates_valid_committed_entries() {
     let before: Vec<Sha256Digest> = entries(&boxed.root)
         .expect("entries")
         .iter()
-        .map(|entry| entry.entry_sha256.clone())
+        .map(|entry| entry.entry_sha256().clone())
         .collect();
     let head_15 = before.get(14).cloned();
     write_manifest(&boxed.root, 1, head_15.as_ref(), 15);
@@ -2184,7 +2182,7 @@ fn manifest_two_behind_never_truncates_valid_committed_entries() {
         entries(&boxed.root)
             .expect("entries")
             .iter()
-            .map(|entry| entry.entry_sha256.clone())
+            .map(|entry| entry.entry_sha256().clone())
             .collect::<Vec<_>>(),
         before
     );
@@ -2243,7 +2241,7 @@ fn anchored_verify_catches_a_rollback_with_a_rewritten_manifest() {
     let head = entries(&boxed.root)
         .expect("entries")
         .last()
-        .map(|entry| entry.entry_sha256.clone())
+        .map(|entry| entry.entry_sha256().clone())
         .expect("head");
     rewrite_ledger(&boxed.root, |mut lines| {
         lines.pop();
@@ -2600,4 +2598,113 @@ fn append_rejects_a_capture_whose_icc_sidecar_hash_is_wrong_on_disk() {
         Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
     ));
     assert_eq!(entries(&boxed.root).expect("entries").len(), 17);
+}
+
+#[test]
+fn identical_bytes_with_different_extensions_deduplicate_to_one_raw_file() {
+    let boxed = WorkedBox::seeded("dedup-extensions");
+    let a = ingest_capture(&boxed, "a.tif", b"same-bytes-two-names", "cap_ext_a");
+    let b = ingest_capture(&boxed, "b.tiff", b"same-bytes-two-names", "cap_ext_b");
+    assert_eq!(
+        a.record.channel_planes[0].path,
+        b.record.channel_planes[0].path
+    );
+    assert_eq!(a.record.channel_planes[0].original_filename, "a.tif");
+    assert_eq!(b.record.channel_planes[0].original_filename, "b.tiff");
+    let path = a.record.channel_planes[0].path.as_str();
+    assert!(path.starts_with("raw/") && !path.contains('.'), "{path}");
+    assert_eq!(
+        std::fs::read_dir(boxed.root.join("archive/raw"))
+            .expect("raw")
+            .count(),
+        3
+    );
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn an_extensionless_source_ingests_into_a_digest_only_path() {
+    let boxed = WorkedBox::seeded("ingest-extensionless");
+    let receipt = ingest_capture(&boxed, "scan", b"no-extension-bytes", "cap_no_extension");
+    assert_eq!(receipt.record.channel_planes[0].original_filename, "scan");
+    assert_eq!(
+        receipt.record.channel_planes[0].path.as_str(),
+        format!("raw/{}", digest_of(b"no-extension-bytes").hex())
+    );
+    assert!(verify(&boxed.root, None).expect("verify").ok);
+}
+
+#[test]
+fn logical_invalidity_in_an_existing_ledger_fails_status_append_and_audited_fast() {
+    let boxed = WorkedBox::seeded("audited-invalid");
+    seal_malformed(
+        &boxed.root,
+        &platenpus_fixtures::geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha),
+    );
+    assert!(matches!(
+        status(&boxed.root),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&platenpus_fixtures::geometry(
+                "geom_after_invalid_rev1",
+                1,
+                "item_after_invalid",
+                &boxed.front_sha,
+            ))
+            .expect("geometry")
+        ),
+        Err(CoreError::Invariant(IssueKind::DuplicateId))
+    ));
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::DuplicateId),
+        "{report:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_ledger_write_failure_after_staging_leaves_a_quarantinable_orphan() {
+    let boxed = WorkedBox::seeded("fault-injection");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let payload = b"fault-injected-payload";
+    let digest = digest_of(payload);
+    let before = std::fs::read(&ledger).expect("ledger");
+    set_mode(&ledger, 0o444);
+    let failed = ingest_file(
+        &boxed.root,
+        ingest(&boxed.root, "fault.tif", payload, "cap_fault"),
+    );
+    set_mode(&ledger, 0o644);
+    assert!(failed.is_err(), "read-only ledger must refuse the append");
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), before);
+
+    let orphan = format!("raw/{}", digest.hex());
+    assert!(boxed.root.join("archive").join(&orphan).is_file());
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::OrphanAsset {
+            path: platenpus_contracts::RelativeAssetPath::new(&orphan).expect("path"),
+        }]
+    );
+
+    let repaired = repair_manifest(&boxed.root, None).expect("repair");
+    assert_eq!(
+        repaired.quarantined_assets,
+        [
+            platenpus_contracts::RelativeAssetPath::new(format!("quarantine/{}", digest.hex()))
+                .expect("path")
+        ]
+    );
+    assert!(!boxed.root.join("archive").join(&orphan).exists());
+    assert!(verify(&boxed.root, None).expect("verify").ok);
 }

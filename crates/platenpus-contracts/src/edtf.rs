@@ -3,28 +3,6 @@ use serde::{Deserialize, Serialize};
 use crate::ContractError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Season {
-    Spring,
-    Summer,
-    Autumn,
-    Winter,
-}
-
-impl TryFrom<u8> for Season {
-    type Error = ContractError;
-
-    fn try_from(code: u8) -> Result<Self, Self::Error> {
-        match code {
-            21 => Ok(Self::Spring),
-            22 => Ok(Self::Summer),
-            23 => Ok(Self::Autumn),
-            24 => Ok(Self::Winter),
-            other => Err(ContractError::InvalidEdtf(other.to_string())),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EdtfPrecision {
     #[serde(rename = "day")]
     Day,
@@ -47,8 +25,6 @@ pub enum EdtfPrecision {
 pub struct EdtfDate {
     literal: String,
     precision: EdtfPrecision,
-    year: u16,
-    season: Option<Season>,
 }
 
 const MONTH_DAYS: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -62,6 +38,13 @@ fn fixed_digits(text: &str, width: usize) -> Result<u16, ContractError> {
         return Err(invalid(text));
     }
     text.parse::<u16>().map_err(|_| invalid(text))
+}
+
+fn season_code(text: &str) -> Result<(), ContractError> {
+    match fixed_digits(text, 2) {
+        Ok(21..=24) => Ok(()),
+        _ => Err(invalid(text)),
+    }
 }
 
 fn month_no(text: &str) -> Result<u8, ContractError> {
@@ -91,29 +74,24 @@ impl EdtfDate {
     pub fn parse(text: impl AsRef<str>) -> Result<Self, ContractError> {
         let literal = text.as_ref().to_owned();
         let value = literal.as_str();
-        let build = |precision, year, season| Self {
+        let build = |precision| Self {
             literal: literal.clone(),
             precision,
-            year,
-            season,
         };
         if let Some(rest) = value.strip_suffix('X') {
-            let decade = fixed_digits(rest, 3)?
+            fixed_digits(rest, 3)?
                 .checked_mul(10)
                 .ok_or_else(|| invalid(value))?;
-            return Ok(build(EdtfPrecision::Decade, decade, None));
+            return Ok(build(EdtfPrecision::Decade));
         }
         if let Some(rest) = value.strip_suffix('~') {
             let Some((year, month)) = rest.split_once('-') else {
-                return Ok(build(
-                    EdtfPrecision::CircaYear,
-                    fixed_digits(rest, 4)?,
-                    None,
-                ));
+                fixed_digits(rest, 4)?;
+                return Ok(build(EdtfPrecision::CircaYear));
             };
-            let year = fixed_digits(year, 4)?;
+            fixed_digits(year, 4)?;
             month_no(month)?;
-            return Ok(build(EdtfPrecision::CircaMonth, year, None));
+            return Ok(build(EdtfPrecision::CircaMonth));
         }
         let (year, rest) = match value.split_once('-') {
             Some((_, "")) => return Err(invalid(value)),
@@ -122,14 +100,14 @@ impl EdtfDate {
         };
         let year = fixed_digits(year, 4)?;
         match rest {
-            "" => Ok(build(EdtfPrecision::Year, year, None)),
+            "" => Ok(build(EdtfPrecision::Year)),
             season if season.len() == 2 && season.starts_with('2') => {
-                let season = Season::try_from(fixed_digits(season, 2)? as u8)?;
-                Ok(build(EdtfPrecision::Season, year, Some(season)))
+                season_code(season)?;
+                Ok(build(EdtfPrecision::Season))
             }
             month if month.len() == 2 => {
                 month_no(month)?;
-                Ok(build(EdtfPrecision::Month, year, None))
+                Ok(build(EdtfPrecision::Month))
             }
             day => {
                 let (month, day) = day.split_once('-').ok_or_else(|| invalid(value))?;
@@ -138,7 +116,7 @@ impl EdtfDate {
                 if !day_valid(year, month, day) {
                     return Err(invalid(value));
                 }
-                Ok(build(EdtfPrecision::Day, year, None))
+                Ok(build(EdtfPrecision::Day))
             }
         }
     }
@@ -149,14 +127,6 @@ impl EdtfDate {
 
     pub const fn precision(&self) -> EdtfPrecision {
         self.precision
-    }
-
-    pub const fn year(&self) -> u16 {
-        self.year
-    }
-
-    pub const fn season(&self) -> Option<Season> {
-        self.season
     }
 }
 
@@ -211,11 +181,13 @@ mod tests {
     #[test]
     fn keeps_calendar_shape() {
         assert_eq!(
-            EdtfDate::parse("1986-22").map(|d| d.season()),
-            Ok(Some(Season::Summer))
+            EdtfDate::parse("1986-22").map(|d| d.precision()),
+            Ok(EdtfPrecision::Season)
         );
-        assert_eq!(EdtfDate::parse("1986-22").map(|d| d.year()), Ok(1986));
-        assert_eq!(EdtfDate::parse("198X").map(|d| d.year()), Ok(1980));
+        assert_eq!(
+            EdtfDate::parse("198X").map(|d| d.as_str().to_owned()),
+            Ok("198X".to_owned())
+        );
         assert_eq!(
             EdtfDate::parse("1986~").map(|d| d.as_str().to_owned()),
             Ok("1986~".to_owned())
@@ -247,7 +219,10 @@ mod tests {
         let json = serde_json::to_string(&EdtfDate::parse("1986-22").ok());
         assert_eq!(json.ok(), Some("\"1986-22\"".to_owned()));
         let parsed = serde_json::from_str::<EdtfDate>("\"1986-22\"");
-        assert_eq!(parsed.map(|d| d.year()).ok(), Some(1986));
+        assert_eq!(
+            parsed.map(|d| d.as_str().to_owned()).ok(),
+            Some("1986-22".to_owned())
+        );
         assert!(serde_json::from_str::<EdtfDate>("\"1986-xx\"").is_err());
         assert!(serde_json::from_str::<EdtfDate>("\"1986-02-30\"").is_err());
     }

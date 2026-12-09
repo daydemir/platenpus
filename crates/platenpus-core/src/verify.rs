@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::ledger::{CaptureReference, Chain, LineOutcome};
+use crate::ledger::{CaptureReference, Chain};
 use crate::{CoreError, LedgerRecord, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -544,7 +544,7 @@ pub(crate) fn verify(
     {
         archive_issues.push(ArchiveIssue::AnchorMissing { anchor });
     }
-    let records = parse_records(chain, &mut archive_issues);
+    let records = chain.records();
     for record in &records {
         if let Err(error) = record.validate() {
             issues.push(VerificationIssue::new(
@@ -556,7 +556,7 @@ pub(crate) fn verify(
         check_assets(root, record, &mut issues);
     }
     issues.extend(audit.final_issues());
-    match orphans(root, &referenced_paths(&records)) {
+    match orphans(root, &referenced_paths(records.iter().copied())) {
         Ok(found) => archive_issues.extend(
             found
                 .into_iter()
@@ -577,8 +577,10 @@ pub(crate) fn verify(
     })
 }
 
-pub(crate) fn referenced_paths(records: &[LedgerRecord]) -> BTreeSet<RelativeAssetPath> {
-    records.iter().flat_map(record_paths).collect()
+pub(crate) fn referenced_paths<'a>(
+    records: impl IntoIterator<Item = &'a LedgerRecord>,
+) -> BTreeSet<RelativeAssetPath> {
+    records.into_iter().flat_map(record_paths).collect()
 }
 
 fn record_paths(record: &LedgerRecord) -> Vec<RelativeAssetPath> {
@@ -599,20 +601,6 @@ fn record_paths(record: &LedgerRecord) -> Vec<RelativeAssetPath> {
         LedgerRecord::Geometry(_) | LedgerRecord::Assertion(_) | LedgerRecord::Evaluation(_) => {}
     }
     paths
-}
-
-fn parse_records(chain: &Chain, archive_issues: &mut Vec<ArchiveIssue>) -> Vec<LedgerRecord> {
-    let mut records = Vec::with_capacity(chain.depth());
-    for line in &chain.lines {
-        let LineOutcome::Parsed(entry) = &line.outcome else {
-            continue;
-        };
-        match entry.parse() {
-            Ok(record) => records.push(record),
-            Err(_) => archive_issues.push(ArchiveIssue::UnparseableEntry { line: line.number }),
-        }
-    }
-    records
 }
 
 fn check_assets(root: &Path, record: &LedgerRecord, issues: &mut Vec<VerificationIssue>) {

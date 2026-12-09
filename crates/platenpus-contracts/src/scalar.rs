@@ -33,6 +33,8 @@ pub enum ContractError {
     InvalidGitSha,
     #[error("schema version mismatch: expected {expected:?}, found {found:?}")]
     SchemaMismatch { expected: Contract, found: Contract },
+    #[error("unknown schema version: {0}")]
+    UnknownSchemaVersion(String),
     #[error("value does not match field {0}")]
     FieldValueMismatch(&'static str),
 }
@@ -208,6 +210,22 @@ impl Contract {
             expected,
             found: self,
         })
+    }
+}
+
+impl std::str::FromStr for Contract {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "capture.v1" => Ok(Self::CaptureV1),
+            "item_geometry.v1" => Ok(Self::ItemGeometryV1),
+            "render_repair.v1" => Ok(Self::RenderRepairV1),
+            "assertion.v1" => Ok(Self::AssertionV1),
+            "export_receipt.v1" => Ok(Self::ExportReceiptV1),
+            "evaluation_run.v1" => Ok(Self::EvaluationRunV1),
+            other => Err(ContractError::UnknownSchemaVersion(other.to_owned())),
+        }
     }
 }
 

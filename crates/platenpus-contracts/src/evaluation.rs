@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use crate::{
     BaselineId, Contract, ContractError, CorpusId, GitSha, MetricName, ProducerVersion, RecordId,
-    Revision, Sha256Digest,
+    Revision, Sha256Digest, require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,15 +99,14 @@ pub struct HostEnvironment {
     pub os: String,
     pub os_version: String,
     pub cpu: String,
-    pub memory_bytes: u64,
+    pub memory_bytes: NonZeroU64,
 }
 
 impl HostEnvironment {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.os.trim().is_empty() || self.cpu.trim().is_empty() {
-            return Err(ContractError::EmptyField("host_environment"));
-        }
-        Ok(())
+        require_text(&self.os, "host_environment.os")?;
+        require_text(&self.os_version, "host_environment.os_version")?;
+        require_text(&self.cpu, "host_environment.cpu")
     }
 }
 

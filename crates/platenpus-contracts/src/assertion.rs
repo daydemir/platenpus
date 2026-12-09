@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Contract, ContractError, CoordinateSpace, EdtfDate, LogicalItemId, PersonId, ProducerVersion,
-    RecordId, Revision,
+    RecordId, Revision, require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -145,14 +145,20 @@ impl AssertionRecord {
         if !(0.0..=1.0).contains(&self.provenance.confidence) {
             return Err(ContractError::FieldValueMismatch("confidence"));
         }
+        if let Some(model_id) = &self.provenance.model_id {
+            require_text(model_id, "provenance.model_id")?;
+        }
         self.field_name.accepts(&self.value)?;
         if !valid_box_px(&self.value) {
             return Err(ContractError::FieldValueMismatch("box_px"));
         }
-        if let Some(evidence) = &self.evidence
-            && !valid_rect(evidence.region_px)
-        {
-            return Err(ContractError::FieldValueMismatch("region_px"));
+        if let Some(evidence) = &self.evidence {
+            if let Some(transcription) = &evidence.literal_transcription {
+                require_text(transcription, "evidence.literal_transcription")?;
+            }
+            if !valid_rect(evidence.region_px) {
+                return Err(ContractError::FieldValueMismatch("region_px"));
+            }
         }
         let required = self.field_name.subject_kind();
         if self.subject_kind != required {
@@ -191,6 +197,11 @@ impl FieldName {
 
 impl FieldName {
     fn accepts(self, value: &AssertionValue) -> Result<(), ContractError> {
+        if let AssertionValue::Place { iptc_hierarchy, .. } = value {
+            for level in iptc_hierarchy {
+                require_text(level, "iptc_hierarchy")?;
+            }
+        }
         let ok = match (self, value) {
             (
                 Self::ExposureDateEdtf | Self::LabProcessingDateEdtf,

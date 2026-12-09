@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 
 use crate::{
     Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, Revision, Sha256Digest,
+    require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -12,29 +13,6 @@ pub enum ItemKind {
     FilmFrame,
     Slide,
     OrphanBack,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum PreservedInArchive {
-    #[default]
-    True,
-}
-
-impl Serialize for PreservedInArchive {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-}
-
-impl<'de> Deserialize<'de> for PreservedInArchive {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match bool::deserialize(deserializer)? {
-            true => Ok(Self::True),
-            false => Err(serde::de::Error::custom(
-                "preserved_in_archive must be true",
-            )),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -81,8 +59,10 @@ pub enum FlipModel {
 #[serde(try_from = "[f64; 2]", into = "[f64; 2]")]
 pub struct PointPx([f64; 2]);
 
-impl PointPx {
-    pub fn from_pair([x, y]: [f64; 2]) -> Result<Self, ContractError> {
+impl TryFrom<[f64; 2]> for PointPx {
+    type Error = ContractError;
+
+    fn try_from([x, y]: [f64; 2]) -> Result<Self, Self::Error> {
         if !x.is_finite() || !y.is_finite() {
             return Err(ContractError::FieldValueMismatch("polygon_px"));
         }
@@ -90,22 +70,10 @@ impl PointPx {
     }
 }
 
-impl TryFrom<[f64; 2]> for PointPx {
-    type Error = ContractError;
-
-    fn try_from(value: [f64; 2]) -> Result<Self, Self::Error> {
-        Self::from_pair(value)
-    }
-}
-
 impl From<PointPx> for [f64; 2] {
     fn from(value: PointPx) -> Self {
         value.0
     }
-}
-
-pub fn polygon(points: [[f64; 2]; 4]) -> Result<Vec<PointPx>, ContractError> {
-    points.into_iter().map(PointPx::from_pair).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -118,10 +86,6 @@ impl AffineMatrix {
             return Err(ContractError::FieldValueMismatch("source_to_canonical_3x3"));
         }
         Ok(Self(values))
-    }
-
-    pub const fn values(self) -> [f64; 9] {
-        self.0
     }
 }
 
@@ -181,8 +145,11 @@ pub struct FrontRegion {
 
 impl FrontRegion {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.polygon_px.len() < 4 || !self.rotation_deg.is_finite() {
+        if self.polygon_px.len() < 4 {
             return Err(ContractError::FieldValueMismatch("polygon_px"));
+        }
+        if !self.rotation_deg.is_finite() {
+            return Err(ContractError::FieldValueMismatch("rotation_deg"));
         }
         Ok(())
     }
@@ -206,15 +173,10 @@ pub struct BackAssociation {
     pub pair_confidence: Option<f64>,
     pub flip_model_used: FlipModel,
     pub blank_back_detected: bool,
-    pub preserved_in_archive: PreservedInArchive,
     pub candidate_alternatives: Vec<CandidateAlternative>,
 }
 
 impl BackAssociation {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        self.validate_for(ItemKind::Print)
-    }
-
     fn validate_for(&self, kind: ItemKind) -> Result<(), ContractError> {
         if self.blank_back_detected != (self.status == BackStatus::PairedBlank) {
             return Err(ContractError::FieldValueMismatch("blank_back_detected"));
@@ -252,10 +214,21 @@ impl BackAssociation {
         }
         match self.pair_confidence {
             Some(confidence) if !(0.0..=1.0).contains(&confidence) => {
-                Err(ContractError::FieldValueMismatch("pair_confidence"))
+                return Err(ContractError::FieldValueMismatch("pair_confidence"));
             }
-            _ => Ok(()),
+            _ => {}
         }
+        if self.capture_id.is_none()
+            && (self.polygon_px.is_some()
+                || self.rotation_deg.is_some()
+                || self.pair_confidence.is_some())
+        {
+            return Err(ContractError::FieldValueMismatch("capture_id"));
+        }
+        for alternative in &self.candidate_alternatives {
+            require_text(&alternative.reason, "candidate_alternatives.reason")?;
+        }
+        Ok(())
     }
 }
 
@@ -293,22 +266,94 @@ impl ItemGeometryRecord {
 mod tests {
     use super::*;
 
+    fn corners() -> Vec<PointPx> {
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+            .into_iter()
+            .map(PointPx::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("corners")
+    }
+
+    fn front() -> FrontRegion {
+        FrontRegion {
+            capture_id: RecordId::new("cap_unit").expect("id"),
+            capture_sha256: Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+            coordinate_space: CoordinateSpace::SourceRaw,
+            polygon_px: corners(),
+            rotation_deg: 0.0,
+            source_to_canonical_3x3: AffineMatrix::new([
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            ])
+            .expect("matrix"),
+            retained_border_intent: RetainedBorderIntent::TightContent,
+            output_dimensions_px: None,
+        }
+    }
+
+    fn association(status: &str) -> BackAssociation {
+        serde_json::from_value(serde_json::json!({
+            "status": status,
+            "capture_id": null,
+            "capture_sha256": null,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "none",
+            "blank_back_detected": false,
+            "candidate_alternatives": [],
+        }))
+        .expect("association")
+    }
+
+    fn captured(status: &str) -> BackAssociation {
+        let mut back = association(status);
+        back.capture_id = Some(RecordId::new("cap_back_orphan").expect("id"));
+        back.capture_sha256 = Some(Sha256Digest::from_hex(&"2".repeat(64)).expect("digest"));
+        back
+    }
+
+    fn orphan(item_kind: ItemKind, back: BackAssociation) -> ItemGeometryRecord {
+        ItemGeometryRecord {
+            schema_version: ItemGeometryRecord::SCHEMA,
+            id: RecordId::new("geom_unit").expect("id"),
+            revision: Revision::new(1).expect("revision"),
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+            logical_item_id: LogicalItemId::new("item_unit").expect("item"),
+            item_kind,
+            sequence_index: 1,
+            front_region: None,
+            back_association: back,
+            review_state: ReviewState::Confirmed,
+        }
+    }
+
     #[test]
     fn non_finite_geometry_can_never_deserialize() {
         assert!(
-            serde_json::from_str::<PointPx>(&serde_json::to_string(&[f64::INFINITY, 1.0]).unwrap())
-                .is_err()
+            serde_json::from_str::<PointPx>(
+                &serde_json::to_string(&[f64::INFINITY, 1.0]).expect("json")
+            )
+            .is_err()
         );
         let mut matrix = [0.0; 9];
         matrix[4] = f64::NAN;
         assert!(
-            serde_json::from_str::<AffineMatrix>(&serde_json::to_string(&matrix).unwrap()).is_err()
+            serde_json::from_str::<AffineMatrix>(&serde_json::to_string(&matrix).expect("json"))
+                .is_err()
         );
-        let mut points = [[0.0, 0.0]; 4];
-        points[2] = [f64::NAN, 4.0];
         assert_eq!(
-            polygon(points),
+            PointPx::try_from([f64::NAN, 4.0]),
             Err(ContractError::FieldValueMismatch("polygon_px"))
+        );
+    }
+
+    #[test]
+    fn non_finite_front_rotation_names_rotation_deg() {
+        let mut region = front();
+        region.rotation_deg = f64::NAN;
+        assert_eq!(
+            region.validate(),
+            Err(ContractError::FieldValueMismatch("rotation_deg"))
         );
     }
 
@@ -323,17 +368,16 @@ mod tests {
             "pair_confidence": null,
             "flip_model_used": "none",
             "blank_back_detected": true,
-            "preserved_in_archive": true,
             "candidate_alternatives": [],
         });
         let paired: BackAssociation = serde_json::from_value(blank.clone()).expect("paired blank");
-        assert_eq!(paired.validate(), Ok(()));
+        assert_eq!(paired.validate_for(ItemKind::Print), Ok(()));
         let mut inconsistent = blank;
         inconsistent["blank_back_detected"] = serde_json::Value::Bool(false);
         let undetected: BackAssociation =
             serde_json::from_value(inconsistent).expect("undetected blank");
         assert_eq!(
-            undetected.validate(),
+            undetected.validate_for(ItemKind::Print),
             Err(ContractError::FieldValueMismatch("blank_back_detected"))
         );
     }
@@ -349,17 +393,16 @@ mod tests {
             "pair_confidence": null,
             "flip_model_used": "manual",
             "blank_back_detected": false,
-            "preserved_in_archive": true,
             "candidate_alternatives": [],
         });
         let valid: BackAssociation = serde_json::from_value(paired.clone()).expect("paired");
-        assert_eq!(valid.validate(), Ok(()));
+        assert_eq!(valid.validate_for(ItemKind::Print), Ok(()));
 
         let mut unpaired = paired.clone();
         unpaired["status"] = serde_json::json!("unmatched");
         let unpaired: BackAssociation = serde_json::from_value(unpaired).expect("unmatched");
         assert_eq!(
-            unpaired.validate(),
+            unpaired.validate_for(ItemKind::Print),
             Err(ContractError::FieldValueMismatch("capture_id"))
         );
 
@@ -368,7 +411,7 @@ mod tests {
         missing["capture_sha256"] = serde_json::Value::Null;
         let missing: BackAssociation = serde_json::from_value(missing).expect("missing");
         assert_eq!(
-            missing.validate(),
+            missing.validate_for(ItemKind::Print),
             Err(ContractError::FieldValueMismatch("capture_id"))
         );
     }
@@ -381,60 +424,51 @@ mod tests {
         );
     }
 
-    fn association(status: &str) -> BackAssociation {
-        serde_json::from_value(serde_json::json!({
-            "status": status,
-            "capture_id": null,
-            "capture_sha256": null,
-            "polygon_px": null,
-            "rotation_deg": null,
-            "pair_confidence": null,
-            "flip_model_used": "none",
-            "blank_back_detected": false,
-            "preserved_in_archive": true,
-            "candidate_alternatives": [],
-        }))
-        .expect("association")
+    #[test]
+    fn an_unpaired_back_can_never_carry_back_geometry() {
+        for mutate in [
+            (|back: &mut BackAssociation| back.polygon_px = Some(corners()))
+                as fn(&mut BackAssociation),
+            |back: &mut BackAssociation| back.rotation_deg = Some(1.0),
+            |back: &mut BackAssociation| back.pair_confidence = Some(0.5),
+        ] {
+            let mut back = association("none_captured");
+            mutate(&mut back);
+            assert_eq!(
+                back.validate_for(ItemKind::Print),
+                Err(ContractError::FieldValueMismatch("capture_id"))
+            );
+        }
     }
 
-    fn captured(status: &str) -> BackAssociation {
-        let mut back = association(status);
-        back.capture_id = Some(RecordId::new("cap_back_orphan").unwrap());
-        back.capture_sha256 = Some(Sha256Digest::from_hex(&"2".repeat(64)).unwrap());
-        back
-    }
-
-    fn orphan(item_kind: ItemKind, back: BackAssociation) -> ItemGeometryRecord {
-        ItemGeometryRecord {
-            schema_version: ItemGeometryRecord::SCHEMA,
-            id: RecordId::new("geom_unit").unwrap(),
-            revision: Revision::new(1).unwrap(),
-            producer_version: ProducerVersion::new("test/1").unwrap(),
-            logical_item_id: LogicalItemId::new("item_unit").unwrap(),
-            item_kind,
-            sequence_index: 1,
-            front_region: None,
-            back_association: back,
-            review_state: ReviewState::Confirmed,
+    #[test]
+    fn a_candidate_alternative_must_carry_a_reason() {
+        for reason in ["", "  "] {
+            let mut back = captured("paired_confirmed");
+            back.candidate_alternatives = vec![CandidateAlternative {
+                capture_id: RecordId::new("cap_alt").expect("id"),
+                reason: reason.to_owned(),
+            }];
+            assert_eq!(
+                back.validate_for(ItemKind::Print),
+                Err(ContractError::EmptyField("candidate_alternatives.reason")),
+                "{reason:?}"
+            );
         }
     }
 
     #[test]
     fn a_back_polygon_can_never_have_fewer_than_four_corners() {
-        let mut back = association("unmatched");
-        back.polygon_px = Some(vec![
-            PointPx::from_pair([0.0, 0.0]).unwrap(),
-            PointPx::from_pair([1.0, 0.0]).unwrap(),
-            PointPx::from_pair([1.0, 1.0]).unwrap(),
-        ]);
+        let mut back = captured("paired_confirmed");
+        back.polygon_px = Some(corners().into_iter().take(3).collect());
         assert_eq!(
-            back.validate(),
+            back.validate_for(ItemKind::Print),
             Err(ContractError::FieldValueMismatch(
                 "back_association.polygon_px"
             ))
         );
-        back.polygon_px = Some(polygon([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap());
-        assert_eq!(back.validate(), Ok(()));
+        back.polygon_px = Some(corners());
+        assert_eq!(back.validate_for(ItemKind::Print), Ok(()));
     }
 
     #[test]
@@ -462,19 +496,7 @@ mod tests {
             );
         }
         let mut with_front = orphan(ItemKind::OrphanBack, captured("unmatched"));
-        with_front.front_region = Some(FrontRegion {
-            capture_id: RecordId::new("cap_unit").unwrap(),
-            capture_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
-            coordinate_space: CoordinateSpace::SourceRaw,
-            polygon_px: polygon([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap(),
-            rotation_deg: 0.0,
-            source_to_canonical_3x3: AffineMatrix::new([
-                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-            ])
-            .unwrap(),
-            retained_border_intent: RetainedBorderIntent::TightContent,
-            output_dimensions_px: None,
-        });
+        with_front.front_region = Some(front());
         assert_eq!(
             with_front.validate(),
             Err(ContractError::FieldValueMismatch("item_kind"))
@@ -484,19 +506,7 @@ mod tests {
     #[test]
     fn a_non_orphan_item_must_pair_exactly_when_it_has_a_capture() {
         let mut unpaired = orphan(ItemKind::Print, captured("unmatched"));
-        unpaired.front_region = Some(FrontRegion {
-            capture_id: RecordId::new("cap_unit").unwrap(),
-            capture_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
-            coordinate_space: CoordinateSpace::SourceRaw,
-            polygon_px: polygon([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap(),
-            rotation_deg: 0.0,
-            source_to_canonical_3x3: AffineMatrix::new([
-                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-            ])
-            .unwrap(),
-            retained_border_intent: RetainedBorderIntent::TightContent,
-            output_dimensions_px: None,
-        });
+        unpaired.front_region = Some(front());
         assert_eq!(
             unpaired.validate(),
             Err(ContractError::FieldValueMismatch("capture_id"))

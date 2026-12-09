@@ -258,12 +258,21 @@ pub struct ChannelPlane {
     pub path: RelativeAssetPath,
     pub original_filename: String,
     pub sha256: Sha256Digest,
-    pub original_raw_sha256: Sha256Digest,
 }
 
 impl ChannelPlane {
     pub fn validate(&self) -> Result<(), ContractError> {
-        require_text(&self.original_filename, "channel_planes.original_filename")
+        require_text(&self.original_filename, "channel_planes.original_filename")?;
+        let channel_order_matches = match self.role {
+            PlaneRole::Rgb => self.channel_order == ChannelOrder::Rgb,
+            PlaneRole::Gray | PlaneRole::Ir => self.channel_order == ChannelOrder::Gray,
+            PlaneRole::RawOriginal => true,
+        };
+        if channel_order_matches {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("channel_order"))
+        }
     }
 }
 
@@ -333,11 +342,8 @@ impl CaptureRecord {
             .channel_planes
             .iter()
             .any(|plane| plane.role == PlaneRole::Ir);
-        if self
-            .actual_settings
-            .as_ref()
-            .is_some_and(|actual| actual.has_ir_plane)
-            && !declares_ir_plane
+        if let Some(actual) = &self.actual_settings
+            && actual.has_ir_plane != declares_ir_plane
         {
             return Err(ContractError::FieldValueMismatch(
                 "actual_settings.has_ir_plane",
@@ -349,15 +355,24 @@ impl CaptureRecord {
         {
             return Err(ContractError::FieldValueMismatch("effective_bit_depth"));
         }
+        if let (Some(actual), Some(container)) = (&self.actual_settings, self.container_bit_depth)
+            && actual.bit_depth_per_channel.bits() > container.bits()
+        {
+            return Err(ContractError::FieldValueMismatch(
+                "actual_settings.bit_depth_per_channel",
+            ));
+        }
         for (field, levels) in [
             ("black_level_ref", &self.black_level_ref),
             ("white_level_ref", &self.white_level_ref),
         ] {
-            if levels
-                .as_ref()
-                .is_some_and(|values| !values.iter().all(|value| value.is_finite()))
-            {
-                return Err(ContractError::FieldValueMismatch(field));
+            if let Some(values) = levels {
+                if values.is_empty() {
+                    return Err(ContractError::EmptyField(field));
+                }
+                if !values.iter().all(|value| value.is_finite()) {
+                    return Err(ContractError::FieldValueMismatch(field));
+                }
             }
         }
         Ok(())
@@ -420,7 +435,6 @@ mod tests {
                 path: RelativeAssetPath::new("raw/a.tif").unwrap(),
                 original_filename: "a.tif".to_owned(),
                 sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
-                original_raw_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
             }],
             completion_state: CompletionState::Completed,
             captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").unwrap(),
@@ -479,11 +493,10 @@ mod tests {
         );
         record.channel_planes.push(ChannelPlane {
             role: PlaneRole::Ir,
-            channel_order: ChannelOrder::Ir,
+            channel_order: ChannelOrder::Gray,
             path: RelativeAssetPath::new("raw/ir.tif").unwrap(),
             original_filename: "ir.tif".to_owned(),
             sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
-            original_raw_sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
         });
         assert_eq!(record.validate(), Ok(()));
     }
@@ -498,6 +511,15 @@ mod tests {
             Err(ContractError::FieldValueMismatch("effective_bit_depth"))
         );
         record.effective_bit_depth = Some(BitDepth::Bit8);
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(
+                "actual_settings.bit_depth_per_channel"
+            ))
+        );
+        if let Some(actual) = record.actual_settings.as_mut() {
+            actual.bit_depth_per_channel = BitDepth::Bit8;
+        }
         assert_eq!(record.validate(), Ok(()));
     }
 

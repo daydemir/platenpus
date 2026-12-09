@@ -14,7 +14,6 @@ pub enum ErrorKind {
     Archive,
     Invariant,
     UnknownContract,
-    MissingFileExtension,
     NonUtf8Path,
     OffsetOutOfRange,
     Contract,
@@ -38,8 +37,6 @@ pub enum CoreError {
     Invariant(IssueKind),
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),
-    #[error("source file has no usable extension: {0}")]
-    MissingFileExtension(PathBuf),
     #[error("path is not valid UTF-8: {0}")]
     NonUtf8Path(PathBuf),
     #[error("byte offset {offset} is beyond the {length} bytes of {path}")]
@@ -76,7 +73,6 @@ impl CoreError {
             Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,
-            Self::MissingFileExtension(_) => ErrorKind::MissingFileExtension,
             Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
             Self::OffsetOutOfRange { .. } => ErrorKind::OffsetOutOfRange,
             Self::Contract(_) => ErrorKind::Contract,

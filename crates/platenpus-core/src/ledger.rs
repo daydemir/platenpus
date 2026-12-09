@@ -24,7 +24,7 @@ pub enum LedgerRecord {
 
 #[derive(Debug, Deserialize)]
 struct SchemaProbe {
-    schema_version: Contract,
+    schema_version: String,
 }
 
 impl LedgerRecord {
@@ -41,9 +41,12 @@ impl LedgerRecord {
     }
 
     pub fn from_json(text: &str) -> Result<Self, CoreError> {
-        let probe: SchemaProbe =
-            serde_json::from_str(text).map_err(|_| CoreError::UnknownContract(text.to_owned()))?;
-        let record = match probe.schema_version {
+        let probe: SchemaProbe = serde_json::from_str(text).map_err(CoreError::Json)?;
+        let contract = probe
+            .schema_version
+            .parse::<Contract>()
+            .map_err(|_| CoreError::UnknownContract(probe.schema_version))?;
+        let record = match contract {
             Contract::CaptureV1 => Self::Capture(Box::new(decode(text)?)),
             Contract::ItemGeometryV1 => Self::Geometry(Box::new(decode(text)?)),
             Contract::RenderRepairV1 => Self::Render(Box::new(decode(text)?)),
@@ -204,9 +207,17 @@ fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerEntry {
-    pub prev_entry_sha256: Option<Sha256Digest>,
-    pub entry_sha256: Sha256Digest,
-    pub record: Box<RawValue>,
+    prev_entry_sha256: Option<Sha256Digest>,
+    entry_sha256: Sha256Digest,
+    record: Box<RawValue>,
+}
+
+impl PartialEq for LedgerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.prev_entry_sha256 == other.prev_entry_sha256
+            && self.entry_sha256 == other.entry_sha256
+            && self.record.get() == other.record.get()
+    }
 }
 
 impl LedgerEntry {
@@ -220,6 +231,18 @@ impl LedgerEntry {
             prev_entry_sha256,
             record: raw,
         })
+    }
+
+    pub fn prev_entry_sha256(&self) -> Option<&Sha256Digest> {
+        self.prev_entry_sha256.as_ref()
+    }
+
+    pub fn entry_sha256(&self) -> &Sha256Digest {
+        &self.entry_sha256
+    }
+
+    pub fn record_raw(&self) -> &RawValue {
+        &self.record
     }
 
     pub fn parse(&self) -> Result<LedgerRecord, CoreError> {
@@ -317,7 +340,10 @@ impl ManifestState {
 
 #[derive(Debug)]
 pub enum LineOutcome {
-    Parsed(LedgerEntry),
+    Parsed {
+        entry: LedgerEntry,
+        record: Option<LedgerRecord>,
+    },
     Unparseable,
 }
 
@@ -328,6 +354,25 @@ pub struct ChainLine {
     pub outcome: LineOutcome,
     pub linked: bool,
     pub terminated: bool,
+}
+
+impl ChainLine {
+    pub fn entry(&self) -> Option<&LedgerEntry> {
+        match &self.outcome {
+            LineOutcome::Parsed { entry, .. } => Some(entry),
+            LineOutcome::Unparseable => None,
+        }
+    }
+
+    pub fn decoded(&self) -> Option<&LedgerRecord> {
+        match &self.outcome {
+            LineOutcome::Parsed {
+                record: Some(record),
+                ..
+            } => Some(record),
+            LineOutcome::Parsed { record: None, .. } | LineOutcome::Unparseable => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -343,31 +388,32 @@ impl Chain {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
-        self.lines.iter().filter_map(|line| match &line.outcome {
-            LineOutcome::Parsed(entry) => Some(entry),
-            LineOutcome::Unparseable => None,
-        })
+        self.lines.iter().filter_map(ChainLine::entry)
+    }
+
+    pub fn decoded(&self) -> impl Iterator<Item = (usize, &LedgerEntry, &LedgerRecord)> {
+        self.lines
+            .iter()
+            .filter_map(|line| Some((line.number, line.entry()?, line.decoded()?)))
     }
 
     pub fn hashes(&self) -> Vec<Sha256Digest> {
         self.entries()
-            .map(|entry| entry.entry_sha256.clone())
+            .map(|entry| entry.entry_sha256().clone())
             .collect()
     }
 
     pub fn valid_hashes(&self) -> Vec<Sha256Digest> {
         self.lines
             .iter()
-            .filter(|line| line.linked)
-            .filter_map(|line| match &line.outcome {
-                LineOutcome::Parsed(entry) => Some(entry.entry_sha256.clone()),
-                LineOutcome::Unparseable => None,
-            })
+            .take_while(|line| line.linked)
+            .filter_map(|line| line.entry())
+            .map(|entry| entry.entry_sha256().clone())
             .collect()
     }
 
-    pub fn records(&self) -> Result<Vec<LedgerRecord>, CoreError> {
-        self.entries().map(LedgerEntry::parse).collect()
+    pub fn records(&self) -> Vec<&LedgerRecord> {
+        self.lines.iter().filter_map(ChainLine::decoded).collect()
     }
 
     pub fn damage(&self) -> Vec<ArchiveIssue> {
@@ -377,6 +423,12 @@ impl Chain {
             .iter()
             .filter_map(|line| self.line_damage(line, last))
             .collect();
+        issues.extend(
+            self.lines
+                .iter()
+                .filter(|line| line.entry().is_some() && line.decoded().is_none())
+                .map(|line| ArchiveIssue::UnparseableEntry { line: line.number }),
+        );
         if let Some(fragment) = &self.fragment {
             issues.push(match self.torn_tail(fragment.number, false) {
                 true => ArchiveIssue::TornLedgerTail {
@@ -392,23 +444,21 @@ impl Chain {
     }
 
     fn line_damage(&self, line: &ChainLine, last: usize) -> Option<ArchiveIssue> {
-        match (&line.outcome, line.linked, line.terminated) {
-            (LineOutcome::Parsed(_), true, true) => None,
-            (LineOutcome::Parsed(_), true, false) => {
-                Some(ArchiveIssue::UnterminatedLedgerTail { line: line.number })
-            }
-            (LineOutcome::Parsed(_), false, _) => {
-                Some(ArchiveIssue::ChainMismatch { line: line.number })
-            }
-            _ if line.number == last && self.torn_tail(line.number, line.terminated) => {
+        let parsed = matches!(line.outcome, LineOutcome::Parsed { .. });
+        match (parsed, line.linked, line.terminated) {
+            (true, true, true) => None,
+            (true, true, false) => Some(ArchiveIssue::UnterminatedLedgerTail { line: line.number }),
+            (true, false, _) => Some(ArchiveIssue::ChainMismatch { line: line.number }),
+            _ if line.number == last
+                && self.fragment.is_none()
+                && self.torn_tail(line.number, line.terminated) =>
+            {
                 Some(ArchiveIssue::TornLedgerTail {
                     line: line.number,
                     byte_offset: line.byte_offset,
                 })
             }
-            (LineOutcome::Unparseable, _, _) => {
-                Some(ArchiveIssue::UnparseableEntry { line: line.number })
-            }
+            (false, _, _) => Some(ArchiveIssue::UnparseableEntry { line: line.number }),
         }
     }
 
@@ -459,7 +509,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
     let mut previous: Option<Sha256Digest> = None;
     let mut anchored = true;
     for line in text.lines {
-        let outcome = serde_json::from_slice::<LedgerEntry>(&line.bytes);
+        let outcome = serde_json::from_slice::<LedgerEntry>(&line.bytes).map_err(|_| ());
         let chained = chain_line(
             line.number,
             line.byte_offset,
@@ -468,7 +518,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
             anchored,
             &mut previous,
         );
-        anchored = matches!(chained.outcome, LineOutcome::Parsed(_));
+        anchored = matches!(chained.outcome, LineOutcome::Parsed { .. });
         lines.push(chained);
     }
     let mut fragment = text.fragment;
@@ -497,7 +547,7 @@ fn chain_line(
     number: usize,
     byte_offset: u64,
     terminated: bool,
-    outcome: Result<LedgerEntry, serde_json::Error>,
+    outcome: Result<LedgerEntry, ()>,
     anchored: bool,
     previous: &mut Option<Sha256Digest>,
 ) -> ChainLine {
@@ -506,21 +556,173 @@ fn chain_line(
             let previous_matches =
                 !anchored || entry.prev_entry_sha256.as_ref() == previous.as_ref();
             let linked = previous_matches && entry.self_hashed();
+            let record = LedgerRecord::from_json(entry.record.get()).ok();
             *previous = Some(entry.entry_sha256.clone());
             ChainLine {
                 number,
                 byte_offset,
-                outcome: LineOutcome::Parsed(entry),
+                outcome: LineOutcome::Parsed { entry, record },
                 linked,
                 terminated,
             }
         }
-        Err(_) => ChainLine {
+        Err(()) => ChainLine {
             number,
             byte_offset,
             outcome: LineOutcome::Unparseable,
             linked: false,
             terminated,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn geometry(id: &str, revision: u32) -> LedgerRecord {
+        let text = json!({
+            "schema_version": "item_geometry.v1",
+            "id": id,
+            "revision": revision,
+            "producer_version": "platenpus-crop/0.1.0",
+            "logical_item_id": "item_link",
+            "item_kind": "print",
+            "sequence_index": 1,
+            "front_region": {
+                "capture_id": "cap_link",
+                "capture_sha256": format!("sha256:{}", "1".repeat(64)),
+                "coordinate_space": "source_raw",
+                "polygon_px": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                "rotation_deg": 0.0,
+                "source_to_canonical_3x3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                "retained_border_intent": "tight_content",
+                "output_dimensions_px": null
+            },
+            "back_association": {
+                "status": "none_captured",
+                "capture_id": null,
+                "capture_sha256": null,
+                "polygon_px": null,
+                "rotation_deg": null,
+                "pair_confidence": null,
+                "flip_model_used": "none",
+                "blank_back_detected": false,
+                "candidate_alternatives": []
+            },
+            "review_state": "confirmed"
+        })
+        .to_string();
+        LedgerRecord::from_json(&text).expect("geometry")
+    }
+
+    fn chain(lines: &[String]) -> Chain {
+        let mut encoded = Vec::new();
+        let mut previous: Option<Sha256Digest> = None;
+        let mut anchored = true;
+        for (index, line) in lines.iter().enumerate() {
+            let parsed = serde_json::from_str::<LedgerEntry>(line).map_err(|_| ());
+            let chained = chain_line(
+                index + 1,
+                index as u64 * 16,
+                true,
+                parsed,
+                anchored,
+                &mut previous,
+            );
+            anchored = matches!(chained.outcome, LineOutcome::Parsed { .. });
+            encoded.push(chained);
+        }
+        Chain {
+            lines: encoded,
+            manifest: ManifestState::Parsed(ArchiveManifest::from_hashes(&[])),
+            fragment: None,
+        }
+    }
+
+    fn sealed(previous: Option<Sha256Digest>, record: LedgerRecord) -> (String, Sha256Digest) {
+        let entry = LedgerEntry::seal(previous, record).expect("seal");
+        let digest = entry.entry_sha256().clone();
+        (serde_json::to_string(&entry).expect("json"), digest)
+    }
+
+    #[test]
+    fn valid_hashes_stop_at_the_first_unlinked_line() {
+        let (first, first_hash) = sealed(None, geometry("geom_1", 1));
+        let (second, second_hash) = sealed(Some(first_hash.clone()), geometry("geom_2", 2));
+        let (third, third_hash) = sealed(Some(second_hash.clone()), geometry("geom_3", 3));
+        let rebuilt = chain(&[first, second, third]);
+        assert_eq!(
+            rebuilt.valid_hashes(),
+            [first_hash.clone(), second_hash.clone(), third_hash]
+        );
+
+        let (first, first_hash) = sealed(None, geometry("geom_1", 1));
+        let (second, second_hash) = sealed(Some(first_hash.clone()), geometry("geom_2", 2));
+        let (third, third_hash) = sealed(Some(second_hash.clone()), geometry("geom_3", 3));
+        let tampered = second.replace("geom_2", "geom_x");
+        let rebuilt = chain(&[first, tampered, third]);
+        assert_eq!(rebuilt.valid_hashes(), [first_hash]);
+        assert_eq!(rebuilt.hashes().len(), 3);
+        assert!(
+            rebuilt
+                .valid_hashes()
+                .iter()
+                .all(|hash| *hash != third_hash)
+        );
+    }
+
+    #[test]
+    fn a_terminated_unparseable_line_before_a_fragment_is_not_a_torn_tail() {
+        let (first, _) = sealed(None, geometry("geom_1", 1));
+        let lines = vec![first.clone(), "{\"broken\":true}".to_owned()];
+        let mut rebuilt = chain(&lines);
+        rebuilt.fragment = Some(LedgerLine {
+            number: 3,
+            byte_offset: 4096,
+            bytes: b"{\"torn\":true".to_vec(),
+        });
+        let issues = rebuilt.damage();
+        assert_eq!(
+            issues,
+            [
+                ArchiveIssue::UnparseableEntry { line: 2 },
+                ArchiveIssue::UnparseableEntry { line: 3 },
+            ],
+            "{issues:?}"
+        );
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
+        );
+    }
+
+    #[test]
+    fn a_decoded_record_is_visible_without_a_second_parse() {
+        let (first, first_hash) = sealed(None, geometry("geom_1", 1));
+        let rebuilt = chain(&[first]);
+        assert_eq!(rebuilt.decoded().count(), 1);
+        let (_, entry, record) = rebuilt.decoded().next().expect("decoded");
+        assert_eq!(entry.entry_sha256(), &first_hash);
+        assert_eq!(record.id().as_str(), "geom_1");
+        assert!(entry.parse().is_ok());
+    }
+
+    #[test]
+    fn from_json_names_malformed_and_unknown_contracts() {
+        assert!(matches!(
+            LedgerRecord::from_json("{\"schema_version\":\"future.v9\"}"),
+            Err(CoreError::UnknownContract(version)) if version == "future.v9"
+        ));
+        assert!(matches!(
+            LedgerRecord::from_json("{not json"),
+            Err(CoreError::Json(_))
+        ));
+        assert!(matches!(
+            LedgerRecord::from_json("{\"id\":\"x\"}"),
+            Err(CoreError::Json(_))
+        ));
     }
 }

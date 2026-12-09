@@ -8,13 +8,13 @@ pub fn relative_optical_density(
     if !transmittance.is_finite() || transmittance < 0.0 {
         return Err(ContractError::InvalidTransmittance);
     }
-    if !base_transmittance.is_finite() || base_transmittance <= 0.0 || base_transmittance > 1.0 {
+    if !base_transmittance.is_finite() || base_transmittance <= 0.0 {
         return Err(ContractError::InvalidBaseTransmittance);
     }
     if !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(ContractError::InvalidEpsilon);
     }
-    let density = -(transmittance.max(epsilon) / base_transmittance).log10();
+    let density = base_transmittance.log10() - transmittance.max(epsilon).log10();
     Ok(if density == 0.0 { 0.0 } else { density })
 }
 
@@ -43,6 +43,14 @@ mod tests {
     }
 
     #[test]
+    fn extreme_finite_inputs_never_overflow_the_ratio() {
+        let density = relative_optical_density(1e-308, 1e308, 1e-308).expect("finite density");
+        assert!(density.is_finite(), "{density}");
+        let opposite = relative_optical_density(1e308, 1e-308, 1e-308).expect("finite density");
+        assert!(opposite.is_finite(), "{opposite}");
+    }
+
+    #[test]
     fn rejects_invalid_inputs() {
         assert_eq!(
             relative_optical_density(0.5, 0.0, 1e-6),
@@ -61,7 +69,7 @@ mod tests {
             Err(ContractError::InvalidEpsilon)
         );
         assert_eq!(
-            relative_optical_density(0.5, 1.5, 1e-6),
+            relative_optical_density(0.5, f64::NAN, 1e-6),
             Err(ContractError::InvalidBaseTransmittance)
         );
     }
