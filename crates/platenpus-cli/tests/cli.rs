@@ -308,7 +308,7 @@ fn density_reports_the_exact_film_physics_formula() {
     assert_eq!(parse(&stdout)["relative_optical_density"], json!(0.0));
 
     for (transmittance, base) in [("0.5", "0"), ("1.5", "0.5"), ("0.5", "1.5")] {
-        workspace.fails_with(
+        let refused = workspace.fails_with(
             &[
                 "density",
                 "--transmittance",
@@ -317,6 +317,10 @@ fn density_reports_the_exact_film_physics_formula() {
                 base,
             ],
             "contract",
+        );
+        assert!(
+            refused["contract"]["error"].is_string(),
+            "a contract failure carries its structured detail: {refused}"
         );
     }
 }
@@ -400,7 +404,7 @@ fn a_measured_icc_profile_and_ir_plane_are_content_addressed() {
     let record = &receipt["record"];
     assert_eq!(
         record["icc_profile_ref"]["path"],
-        json!(format!("profiles/{}.icc", digest_of(b"icc-bytes").hex()))
+        json!(format!("profiles/{}", digest_of(b"icc-bytes").hex()))
     );
     assert_eq!(
         record["icc_profile_ref"]["sha256"],
@@ -624,6 +628,7 @@ fn verify_anchor_catches_a_rollback_with_a_rewritten_manifest() {
     let value = parse(&report);
     assert_eq!(value["archive_issues"][0]["kind"], "anchor_missing");
     assert_eq!(value["archive_issues"][0]["anchor"], head);
+    assert_eq!(value["anchored"], Value::Bool(false));
     assert!(workspace.invoke(&["verify", "--anchor", &anchor]).0);
 }
 

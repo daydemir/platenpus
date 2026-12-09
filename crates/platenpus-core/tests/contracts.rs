@@ -409,7 +409,7 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
 
 #[test]
 fn relative_asset_paths_reject_every_non_portable_spelling() {
-    for valid in ["raw/a.tif", "profiles/v850.icc", "a/b/c.bin"] {
+    for valid in ["raw/a.tif", "profiles/v850", "a/b/c.bin"] {
         assert!(
             RelativeAssetPath::new(valid).is_ok(),
             "{valid} must be portable"

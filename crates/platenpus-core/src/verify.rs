@@ -584,9 +584,11 @@ pub(crate) fn verify(
     let chain_audit = chain.audit();
     let valid_hashes = chain.valid_hashes();
     let mut archive_issues = chain_audit.issues();
-    let anchored = anchor.is_some();
+    let anchored = anchor
+        .as_ref()
+        .is_some_and(|anchor| valid_hashes.contains(anchor));
     if let Some(anchor) = anchor
-        && !valid_hashes.contains(&anchor)
+        && !anchored
     {
         archive_issues.push(ArchiveIssue::AnchorMissing { anchor });
     }

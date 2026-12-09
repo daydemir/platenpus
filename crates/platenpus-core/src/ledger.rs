@@ -257,12 +257,15 @@ impl LedgerEntry {
         prev_entry_sha256: Option<Sha256Digest>,
         record: LedgerRecord,
     ) -> Result<Self, CoreError> {
-        let raw = record.to_raw()?;
-        Ok(Self {
-            entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &raw)),
+        Ok(Self::seal_raw(prev_entry_sha256, record.to_raw()?))
+    }
+
+    pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> Self {
+        Self {
+            entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &record)),
             prev_entry_sha256,
-            record: JsonRecord::new(raw),
-        })
+            record: JsonRecord::new(record),
+        }
     }
 
     pub fn prev_entry_sha256(&self) -> Option<&Sha256Digest> {
@@ -562,9 +565,9 @@ impl Chain {
     }
 
     fn is_linked(&self, damage: &[ArchiveIssue]) -> bool {
-        !damage
+        damage
             .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
+            .all(|issue| matches!(issue, ArchiveIssue::UnterminatedLedgerTail { .. }))
             && self.lines.iter().all(|line| line.linked)
     }
 }

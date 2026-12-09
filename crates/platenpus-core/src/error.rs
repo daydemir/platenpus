@@ -10,7 +10,6 @@ pub enum ErrorKind {
     NotInitialized,
     AlreadyInitialized,
     DirtyArchive,
-    CorruptAsset,
     LockMissing,
     Archive,
     Invariant,
@@ -30,8 +29,6 @@ pub enum CoreError {
     AlreadyInitialized(PathBuf),
     #[error("archive directory is not empty: {0}")]
     DirtyArchive(PathBuf),
-    #[error("content-addressed asset bytes do not match their digest: {0}")]
-    CorruptAsset(PathBuf),
     #[error("archive is missing its lock file at {0}")]
     LockMissing(PathBuf),
     #[error("archive integrity failure: {0}")]
@@ -72,7 +69,6 @@ impl CoreError {
             Self::NotInitialized(_) => ErrorKind::NotInitialized,
             Self::AlreadyInitialized(_) => ErrorKind::AlreadyInitialized,
             Self::DirtyArchive(_) => ErrorKind::DirtyArchive,
-            Self::CorruptAsset(_) => ErrorKind::CorruptAsset,
             Self::LockMissing(_) => ErrorKind::LockMissing,
             Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
@@ -95,6 +91,13 @@ impl CoreError {
     pub const fn archive_issue(&self) -> Option<&ArchiveIssue> {
         match self {
             Self::Archive(issue) => Some(issue),
+            _ => None,
+        }
+    }
+
+    pub const fn contract(&self) -> Option<&ContractError> {
+        match self {
+            Self::Contract(error) => Some(error),
             _ => None,
         }
     }

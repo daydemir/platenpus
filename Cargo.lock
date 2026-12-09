@@ -231,7 +231,6 @@ dependencies = [
 name = "platenpus-core"
 version = "0.1.0"
 dependencies = [
- "clap",
  "platenpus-contracts",
  "platenpus-fixtures",
  "serde",

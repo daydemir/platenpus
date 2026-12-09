@@ -256,7 +256,7 @@ fn orphan_assets_are_reported_then_quarantined() {
 
     std::fs::create_dir_all(boxed.root.join("archive/preview")).expect("preview");
     std::fs::write(
-        boxed.root.join("archive/preview/stale_sidecar.jpg"),
+        boxed.root.join("archive/preview/stale_sidecar"),
         b"never referenced",
     )
     .expect("sidecar");
@@ -264,7 +264,7 @@ fn orphan_assets_are_reported_then_quarantined() {
     assert_eq!(
         repaired.quarantined_assets,
         [
-            path("quarantine/stale_sidecar.jpg"),
+            path("quarantine/stale_sidecar"),
             path("quarantine/decafbad.tif"),
         ]
     );
@@ -1056,7 +1056,7 @@ fn corrupt_existing_asset_bytes_are_refused() {
             &boxed.root,
             ingest(&boxed.root, "payload.tif", b"payload", "cap_corrupt")
         ),
-        Err(CoreError::CorruptAsset(_))
+        Err(CoreError::Invariant(IssueKind::AssetHashMismatch { .. }))
     ));
     let found = boxed.report();
     assert_eq!(
@@ -1272,7 +1272,7 @@ fn an_anchored_verify_catches_a_rollback_with_a_rewritten_manifest() {
 #[test]
 fn a_measured_sidecar_outside_raw_is_never_quarantined() {
     let boxed = WorkedBox::seeded("raw-sidecar");
-    let profile = boxed.root.join("incoming.icc");
+    let profile = boxed.root.join("incoming-profile.icc");
     let sidecar = b"retained-sidecar-payload";
     std::fs::write(&profile, sidecar).expect("sidecar");
     let mut request = ingest(&boxed.root, "new.tif", b"new-bytes", "cap_sidecar_01");
@@ -1344,15 +1344,14 @@ fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
             "preview-addressing",
             "ren_p1_rev1",
             (|value: &mut serde_json::Value| {
-                value["preview_path"] = serde_json::json!("preview/ren_p1_rev1.jpg");
+                value["preview_path"] = serde_json::json!("preview/ren_p1_rev1");
             }) as fn(&mut serde_json::Value),
         ),
         ("profile-addressing", "cap_front_01", |value| {
-            value["icc_profile_ref"]["path"] = serde_json::json!("profiles/v850_reflective.icc");
+            value["icc_profile_ref"]["path"] = serde_json::json!("profiles/v850_reflective");
         }),
         ("payload-addressing", "exp_gp_p2_attempt1", |value| {
-            value["retained_payload_path"] =
-                serde_json::json!("export_spool/exp_gp_p2_attempt1.jpg");
+            value["retained_payload_path"] = serde_json::json!("export_spool/exp_gp_p2_attempt1");
         }),
     ] {
         let boxed = WorkedBox::seeded(label);
@@ -2178,14 +2177,37 @@ fn a_manifest_write_failure_keeps_the_committed_asset_and_is_repairable() {
     let payload = b"crash-safe-payload";
     let asset_digest = digest_of(payload);
     let asset = boxed.root.join("archive").join(asset_path(&asset_digest));
+    let before = std::fs::read_to_string(boxed.ledger())
+        .expect("ledger")
+        .lines()
+        .count();
     set_mode(&archive, 0o555);
     let failed = ingest_file(
         &boxed.root,
         ingest(&boxed.root, "crash.tif", payload, "cap_crash"),
     );
     set_mode(&archive, 0o755);
-    assert!(failed.is_err(), "manifest write must fail");
+    match failed {
+        Err(CoreError::Io { path, .. }) => {
+            assert_eq!(path.parent(), Some(archive.as_path()), "{path:?}");
+            assert!(
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("manifest.json")),
+                "the failed write is the manifest or its temp: {path:?}"
+            );
+        }
+        other => panic!("manifest write must fail: {other:?}"),
+    }
     assert!(asset.is_file(), "committed asset must survive the failure");
+    let after = std::fs::read_to_string(boxed.ledger())
+        .expect("ledger")
+        .lines()
+        .count();
+    assert_eq!(
+        after,
+        before + 1,
+        "the sealed line is durable before the manifest"
+    );
 
     assert!(matches!(
         ingest_file(
@@ -2497,6 +2519,52 @@ fn an_unreferenced_symlink_is_refused_without_following_or_mutating() {
 }
 
 #[test]
+fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
+    let boxed = WorkedBox::seeded("unparseable-behind");
+    let hashes: Vec<Sha256Digest> = boxed
+        .entries()
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .collect();
+    let payload = Box::new(serde_json::value::RawValue::from_string(
+        r#"{"schema_version":"future.v9"}"#.to_owned(),
+    ))
+    .expect("raw payload");
+    let entry = LedgerEntry::seal_raw(hashes.last().cloned(), payload);
+    let mut text = std::fs::read(boxed.ledger()).expect("ledger");
+    text.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
+    text.push(b'\n');
+    std::fs::write(boxed.ledger(), &text).expect("sealed ledger");
+    write_manifest(&boxed.root, 1, hashes.last(), SEEDED);
+
+    let found = boxed.report();
+    assert!(
+        found.archive_issues.iter().any(
+            |issue| matches!(issue, ArchiveIssue::UnparseableEntry { line } if *line == SEEDED + 1)
+        ),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestMismatch { .. })),
+        "a hash-linked entry with an unparseable payload is a mismatch: {found:?}"
+    );
+    assert!(
+        !found
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestBehindLedger { .. })),
+        "only a fully decodable ledger may be classified as behind: {found:?}"
+    );
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Archive(issue)) if matches!(issue, ArchiveIssue::UnparseableEntry { .. })
+    ));
+}
+
+#[test]
 fn an_unterminated_tail_with_a_one_behind_manifest_is_reported_and_repaired() {
     let boxed = WorkedBox::seeded("unterminated-behind");
     let hashes: Vec<Sha256Digest> = boxed
@@ -2755,10 +2823,13 @@ fn a_quarantine_failure_is_recoverable_by_a_second_repair() {
     set_mode(&quarantine, 0o555);
     let refused = boxed.repair();
     set_mode(&quarantine, 0o755);
-    assert!(
-        refused.is_err(),
-        "a read-only quarantine must refuse repair"
-    );
+    match refused {
+        Err(CoreError::Io { path, .. }) => assert!(
+            path.starts_with(&quarantine),
+            "a read-only quarantine must refuse repair inside quarantine/: {path:?}"
+        ),
+        other => panic!("a read-only quarantine must refuse repair: {other:?}"),
+    }
     assert!(orphan.is_file(), "refused repair must not move the orphan");
     assert!(
         std::fs::read(boxed.ledger())

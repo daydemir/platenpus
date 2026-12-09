@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand, value_parser};
 use platenpus_contracts::{
-    BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
+    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
     relative_optical_density,
 };
 use platenpus_core::{
@@ -67,11 +67,11 @@ enum Command {
         record: PathBuf,
         #[arg(
             long = "attach",
-            value_name = "DIR=FILE",
-            value_parser = AttachmentArg::parse,
-            help = "Stage a sidecar and its record atomically (profiles|preview|export_spool)=FILE"
+            value_name = "SIDECAR=FILE",
+            value_parser = attachment,
+            help = "Stage a sidecar and its record atomically (preview|export_spool)=FILE"
         )]
-        attach: Vec<AttachmentArg>,
+        attach: Vec<Attachment>,
     },
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
@@ -93,31 +93,21 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AttachmentArg {
-    dir: SidecarDir,
-    path: PathBuf,
-}
-
-impl AttachmentArg {
-    fn parse(text: &str) -> Result<Self, String> {
-        let (dir, path) = text
-            .split_once('=')
-            .ok_or_else(|| format!("expected <sidecar_dir>=<FILE>, found {text}"))?;
-        let dir = SidecarDir::from_name(dir).ok_or_else(|| {
-            format!(
-                "unknown sidecar directory {dir}; expected one of profiles, preview, export_spool"
-            )
-        })?;
-        let path = PathBuf::from(path);
-        if path.as_os_str().is_empty() {
-            return Err(format!("missing file path in {text}"));
-        }
-        Ok(Self { dir, path })
-    }
-
-    fn into_attachment(self) -> Attachment {
-        Attachment::new(self.dir, self.path)
+fn attachment(text: &str) -> Result<Attachment, String> {
+    let (name, path) = text
+        .split_once('=')
+        .ok_or_else(|| format!("expected <sidecar_dir>=<FILE>, found {text}"))?;
+    let dir = SidecarDir::from_name(name).ok_or_else(|| {
+        let expected = SidecarDir::ALL
+            .iter()
+            .map(|dir| dir.name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("unknown sidecar directory {name}; expected one of {expected}")
+    })?;
+    match path.is_empty() {
+        true => Err(format!("missing file path in {text}")),
+        false => Ok(Attachment::new(dir, path)),
     }
 }
 
@@ -151,6 +141,7 @@ enum ErrorKindOutput {
 enum ErrorDetail<'a> {
     Issue(&'a platenpus_core::IssueKind),
     ArchiveIssue(&'a ArchiveIssue),
+    Contract(&'a ContractError),
 }
 
 #[derive(Serialize)]
@@ -186,7 +177,8 @@ impl CliError {
                 detail: error
                     .issue()
                     .map(ErrorDetail::Issue)
-                    .or_else(|| error.archive_issue().map(ErrorDetail::ArchiveIssue)),
+                    .or_else(|| error.archive_issue().map(ErrorDetail::ArchiveIssue))
+                    .or_else(|| error.contract().map(ErrorDetail::Contract)),
             },
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),
@@ -247,15 +239,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Append { record, attach } => {
             let text =
                 std::fs::read_to_string(&record).map_err(|error| CoreError::io(&record, error))?;
-            let attachments: Vec<Attachment> = attach
-                .into_iter()
-                .map(AttachmentArg::into_attachment)
-                .collect();
-            emit(&append(
-                root,
-                LedgerRecord::from_json(&text)?,
-                &attachments,
-            )?)
+            emit(&append(root, LedgerRecord::from_json(&text)?, &attach)?)
         }
         Command::Density {
             transmittance,

@@ -224,10 +224,8 @@ fn require_attached(
     record: &LedgerRecord,
     staged: &[(RelativeAssetPath, Sha256Digest)],
 ) -> Result<(), CoreError> {
-    match staged
-        .iter()
-        .find(|(path, _)| !crate::verify::referenced_paths([record]).contains(path))
-    {
+    let referenced = crate::verify::referenced_paths([record]);
+    match staged.iter().find(|(path, _)| !referenced.contains(path)) {
         None => Ok(()),
         Some((path, _)) => Err(CoreError::Invariant(IssueKind::UnreferencedAttachment {
             path: path.clone(),
@@ -238,7 +236,7 @@ fn require_attached(
 fn staged_refs(staged: &[StagedAsset]) -> Vec<(RelativeAssetPath, Sha256Digest)> {
     staged
         .iter()
-        .map(|asset| (asset.path.clone(), asset.sha256().clone()))
+        .map(|asset| (asset.path().clone(), asset.sha256().clone()))
         .collect()
 }
 
@@ -398,16 +396,11 @@ fn truncate_to(root: &Path, byte_offset: u64) -> Result<LedgerRepair, CoreError>
     let name = format!("ledger-tail-{byte_offset}.bin");
     let written = fsx::write_new(&fsx::quarantine_dir(root), &name, &tail)?;
     fsx::truncate_file(&fsx::ledger_path(root), byte_offset)?;
-    let file_name = fsx::file_name_str(&written)?;
     Ok(LedgerRepair::Truncated {
         byte_offset,
         bytes: tail.len() as u64,
-        quarantined_path: quarantine_relative(file_name)?,
+        quarantined_path: fsx::quarantine_relative(fsx::file_name_str(&written)?)?,
     })
-}
-
-fn quarantine_relative(name: &str) -> Result<RelativeAssetPath, CoreError> {
-    RelativeAssetPath::new(format!("{}/{name}", fsx::QUARANTINE_DIR)).map_err(CoreError::Contract)
 }
 
 fn assert_repaired(audit: &ChainAudit) -> Result<(), CoreError> {
@@ -431,13 +424,10 @@ fn quarantine_orphans(
     if orphans.is_empty() {
         return Ok(Vec::new());
     }
-    let quarantine = fsx::quarantine_dir(root);
-    fsx::ensure_dir(&quarantine)?;
     let mut quarantined = Vec::with_capacity(orphans.len());
     for relative in orphans {
         let source = fsx::archive_root(root).join(relative.as_str());
-        let moved = fsx::move_new(&source, &quarantine)?;
-        quarantined.push(quarantine_relative(fsx::file_name_str(&moved)?)?);
+        quarantined.push(fsx::move_new(root, &source)?);
     }
     Ok(quarantined)
 }
@@ -469,12 +459,15 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
 
 #[derive(Debug)]
 pub(crate) struct StagedAsset {
-    pub path: RelativeAssetPath,
     pub original_filename: NonBlankText,
     staged: fsx::StagedBytes,
 }
 
 impl StagedAsset {
+    fn path(&self) -> &RelativeAssetPath {
+        self.staged.relative()
+    }
+
     fn sha256(&self) -> &Sha256Digest {
         self.staged.digest()
     }
@@ -485,7 +478,7 @@ impl StagedAsset {
 
     fn digest_ref(&self) -> AssetDigestRef {
         AssetDigestRef {
-            path: self.path.clone(),
+            path: self.path().clone(),
             sha256: self.sha256().clone(),
         }
     }
@@ -494,7 +487,7 @@ impl StagedAsset {
         ChannelPlane {
             role,
             channel_order: ChannelOrder::Unknown,
-            path: self.path.clone(),
+            path: self.path().clone(),
             original_filename: self.original_filename.clone(),
             sha256: self.sha256().clone(),
         }
@@ -502,10 +495,8 @@ impl StagedAsset {
 }
 
 fn stage(root: &Path, source: &Path, directory: fsx::AssetDir) -> Result<StagedAsset, CoreError> {
-    let dir = fsx::archive_root(root).join(directory.name());
-    let staged = fsx::stage(&dir, source, |digest| directory.file_name(digest))?;
+    let staged = fsx::stage(root, directory, source)?;
     Ok(StagedAsset {
-        path: directory.relative_path(staged.digest())?,
         original_filename: NonBlankText::new(fsx::file_name_str(source)?)?,
         staged,
     })
@@ -553,19 +544,17 @@ fn planes(rgb: &StagedAsset, ir: Option<&StagedAsset>) -> Vec<ChannelPlane> {
     planes
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-#[cfg_attr(feature = "cli", value(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarDir {
-    Profiles,
     Preview,
     ExportSpool,
 }
 
 impl SidecarDir {
+    pub const ALL: [Self; 2] = [Self::Preview, Self::ExportSpool];
+
     const fn asset_dir(self) -> fsx::AssetDir {
         match self {
-            Self::Profiles => fsx::AssetDir::Profiles,
             Self::Preview => fsx::AssetDir::Preview,
             Self::ExportSpool => fsx::AssetDir::ExportSpool,
         }
@@ -576,9 +565,7 @@ impl SidecarDir {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Profiles, Self::Preview, Self::ExportSpool]
-            .into_iter()
-            .find(|dir| dir.name() == name)
+        Self::ALL.into_iter().find(|dir| dir.name() == name)
     }
 }
 

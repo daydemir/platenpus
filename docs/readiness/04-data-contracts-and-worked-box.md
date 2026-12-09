@@ -504,14 +504,14 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": { "path": "archive/profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
+    "icc_profile_ref": { "path": "profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [
       {
         "role": "rgb",
         "channel_order": "RGB",
-        "path": "archive/raw/1111111111111111111111111111111111111111111111111111111111111111",
+        "path": "raw/1111111111111111111111111111111111111111111111111111111111111111",
         "original_filename": "cap_front_01.tif",
         "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
       }
@@ -536,14 +536,14 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "effective_bit_depth": 16,
     "container_bit_depth": 16,
     "transfer_function": "linear",
-    "icc_profile_ref": { "path": "archive/profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093.icc", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
+    "icc_profile_ref": { "path": "profiles/57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093", "sha256": "sha256:57100d93e9f70e7414d12e23fc1485ca14b25b11cf7017d2842d1cc5ecc86093" },
     "black_level_ref": [0, 0, 0],
     "white_level_ref": [65535, 65535, 65535],
     "channel_planes": [
       {
         "role": "rgb",
         "channel_order": "RGB",
-        "path": "archive/raw/2222222222222222222222222222222222222222222222222222222222222222",
+        "path": "raw/2222222222222222222222222222222222222222222222222222222222222222",
         "original_filename": "cap_back_01.tif",
         "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
       }
@@ -807,7 +807,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "side_selection": "front_primary",
     "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
-    "retained_payload_path": "archive/export_spool/6666666666666666666666666666666666666666666666666666666666666666.jpg",
+    "retained_payload_path": "export_spool/6666666666666666666666666666666666666666666666666666666666666666",
     "status": "uncertain_lost_ack",
     "remote_id": null,
     "field_outcomes": {
@@ -834,7 +834,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     },
     "side_selection": "front_primary",
     "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
-    "retained_payload_path": "archive/export_spool/6666666666666666666666666666666666666666666666666666666666666666.jpg",
+    "retained_payload_path": "export_spool/6666666666666666666666666666666666666666666666666666666666666666",
     "status": "reconciled",
     "remote_id": "GP_MEDIA_ITEM_987654",
     "field_outcomes": {

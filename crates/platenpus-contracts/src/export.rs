@@ -224,7 +224,7 @@ mod tests {
                 Field::RetainedPayloadPath
             ))
         );
-        lost["retained_payload_path"] = serde_json::json!("export_spool/unit.jpg");
+        lost["retained_payload_path"] = serde_json::json!("export_spool/unit");
         assert_eq!(decode(lost).validate(), Ok(()));
 
         let mut blank_remote = base;

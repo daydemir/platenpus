@@ -39,17 +39,17 @@ pub fn sidecar_source(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 pub fn icc_path() -> String {
-    format!("profiles/{}.icc", digest_of(ICC_BYTES).hex())
+    format!("profiles/{}", digest_of(ICC_BYTES).hex())
 }
 pub const PREVIEW_BYTES: &[u8] = b"preview-bytes";
 pub const PAYLOAD_BYTES: &[u8] = b"retained-export-payload";
 
 pub fn preview_path() -> String {
-    format!("preview/{}.jpg", digest_of(PREVIEW_BYTES).hex())
+    format!("preview/{}", digest_of(PREVIEW_BYTES).hex())
 }
 
 pub fn payload_path() -> String {
-    format!("export_spool/{}.jpg", digest_of(PAYLOAD_BYTES).hex())
+    format!("export_spool/{}", digest_of(PAYLOAD_BYTES).hex())
 }
 
 impl WorkedBox {

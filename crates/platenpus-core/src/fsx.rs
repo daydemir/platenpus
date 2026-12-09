@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
-use crate::verify::ArchiveIssue;
+use crate::verify::{ArchiveIssue, IssueKind};
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const QUARANTINE_DIR: &str = "quarantine";
@@ -35,27 +35,12 @@ impl AssetDir {
         }
     }
 
-    pub const fn extension(self) -> Option<&'static str> {
-        match self {
-            Self::Raw => None,
-            Self::Profiles => Some("icc"),
-            Self::Preview | Self::ExportSpool => Some("jpg"),
-        }
-    }
-
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|dir| dir.name() == name)
     }
 
-    pub fn file_name(self, digest: &Sha256Digest) -> String {
-        match self.extension() {
-            Some(extension) => format!("{}.{extension}", digest.hex()),
-            None => digest.hex().to_owned(),
-        }
-    }
-
     pub fn relative_path(self, digest: &Sha256Digest) -> Result<RelativeAssetPath, CoreError> {
-        RelativeAssetPath::new(format!("{}/{}", self.name(), self.file_name(digest)))
+        RelativeAssetPath::new(format!("{}/{}", self.name(), digest.hex()))
             .map_err(CoreError::Contract)
     }
 }
@@ -74,6 +59,10 @@ pub fn raw_dir(root: &Path) -> PathBuf {
 
 pub fn quarantine_dir(root: &Path) -> PathBuf {
     archive_root(root).join(QUARANTINE_DIR)
+}
+
+pub fn quarantine_relative(name: &str) -> Result<RelativeAssetPath, CoreError> {
+    RelativeAssetPath::new(format!("{QUARANTINE_DIR}/{name}")).map_err(CoreError::Contract)
 }
 
 pub fn ledger_path(root: &Path) -> PathBuf {
@@ -160,10 +149,13 @@ impl ArchiveLock {
 
     pub fn shared(root: &Path) -> Result<Self, CoreError> {
         let path = lock_path(root);
-        if !path.exists() {
-            return Ok(Self { file: None });
-        }
-        let file = File::open(&path).map_err(|source| CoreError::io(&path, source))?;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { file: None });
+            }
+            Err(source) => return Err(CoreError::io(&path, source)),
+        };
         file.lock_shared()
             .map_err(|source| CoreError::io(&path, source))?;
         Ok(Self { file: Some(file) })
@@ -186,9 +178,19 @@ pub fn sync_dir(path: &Path) -> Result<(), CoreError> {
         .map_err(|source| CoreError::io(path, source))
 }
 
-#[cfg(not(unix))]
-pub fn sync_dir(_path: &Path) -> Result<(), CoreError> {
-    Ok(())
+#[cfg(windows)]
+pub fn sync_dir(path: &Path) -> Result<(), CoreError> {
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|source| CoreError::io(path, source))?;
+    directory
+        .sync_all()
+        .map_err(|source| CoreError::io(path, source))
 }
 
 fn suffixed(name: &str, index: usize) -> Result<String, CoreError> {
@@ -243,36 +245,45 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreEr
     Ok(candidate)
 }
 
-pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
-    ensure_dir(dir)?;
+pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreError> {
+    let dir = quarantine_dir(root);
+    ensure_dir(&dir)?;
     let name = file_name_str(source)?.to_owned();
     let read_only = fs::metadata(source)
         .map_err(|error| CoreError::io(source, error))?
         .permissions()
         .readonly();
-    let (destination, mut output) = create_new_suffixed(dir, &name)?;
+    let (destination, mut output) = create_new_suffixed(&dir, &name)?;
+    let relative = quarantine_relative(file_name_str(&destination)?)?;
     let written = stream_hash(source, &destination, &mut output);
     drop(output);
     let finished = written
-        .and_then(|digest| verify_installed(&destination, &digest))
+        .and_then(|digest| verify_installed(&destination, &digest, &relative))
         .and_then(|()| match read_only {
             true => set_read_only(&destination),
             false => Ok(()),
         })
-        .and_then(|()| sync_dir(dir));
+        .and_then(|()| sync_dir(&dir));
     if let Err(error) = finished {
         discard(&destination);
         return Err(error);
     }
     remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
-    Ok(destination)
+    Ok(relative)
 }
 
-fn verify_installed(destination: &Path, expected: &Sha256Digest) -> Result<(), CoreError> {
+fn verify_installed(
+    destination: &Path,
+    expected: &Sha256Digest,
+    relative: &RelativeAssetPath,
+) -> Result<(), CoreError> {
     match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
         found if found == *expected => Ok(()),
-        _ => Err(CoreError::CorruptAsset(destination.to_path_buf())),
+        found => Err(CoreError::Invariant(IssueKind::AssetHashMismatch {
+            path: relative.clone(),
+            found,
+        })),
     }
 }
 
@@ -353,6 +364,7 @@ pub struct StagedBytes {
     temp: PathBuf,
     digest: Sha256Digest,
     destination: PathBuf,
+    relative: RelativeAssetPath,
     installed: bool,
 }
 
@@ -361,8 +373,12 @@ impl StagedBytes {
         &self.digest
     }
 
+    pub fn relative(&self) -> &RelativeAssetPath {
+        &self.relative
+    }
+
     pub fn install(mut self) -> Result<(), CoreError> {
-        if staged_current(&self.destination, &self.digest)? {
+        if staged_current(&self.destination, &self.digest, &self.relative)? {
             remove_file_clearing_readonly(&self.temp)?;
             self.installed = true;
             return Ok(());
@@ -383,22 +399,23 @@ impl Drop for StagedBytes {
     }
 }
 
-pub fn stage(
-    dir: &Path,
-    source: &Path,
-    name_for: impl FnOnce(&Sha256Digest) -> String,
-) -> Result<StagedBytes, CoreError> {
-    ensure_dir(dir)?;
-    let (temp, mut output) = create_temp(&dir.join("staged"))?;
+pub fn stage(root: &Path, directory: AssetDir, source: &Path) -> Result<StagedBytes, CoreError> {
+    let asset_dir = archive_root(root).join(directory.name());
+    ensure_dir(&asset_dir)?;
+    let (temp, mut output) = create_temp(&asset_dir.join("staged"))?;
     let hashed = stream_hash(source, &temp, &mut output);
     drop(output);
     match hashed {
-        Ok(digest) => Ok(StagedBytes {
-            temp,
-            destination: dir.join(name_for(&digest)),
-            digest,
-            installed: false,
-        }),
+        Ok(digest) => {
+            let relative = directory.relative_path(&digest)?;
+            Ok(StagedBytes {
+                destination: archive_root(root).join(relative.as_str()),
+                relative,
+                temp,
+                digest,
+                installed: false,
+            })
+        }
         Err(error) => {
             let _ = remove_file_clearing_readonly(&temp);
             Err(error)
@@ -406,14 +423,23 @@ pub fn stage(
     }
 }
 
-fn staged_current(destination: &Path, digest: &Sha256Digest) -> Result<bool, CoreError> {
+fn staged_current(
+    destination: &Path,
+    digest: &Sha256Digest,
+    relative: &RelativeAssetPath,
+) -> Result<bool, CoreError> {
     match fs::symlink_metadata(destination) {
         Ok(meta) if !meta.file_type().is_file() => {
-            Err(CoreError::CorruptAsset(destination.to_path_buf()))
+            Err(CoreError::Invariant(IssueKind::AssetNotRegularFile {
+                path: relative.clone(),
+            }))
         }
         Ok(_) => match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
             found if found == *digest => Ok(true),
-            _ => Err(CoreError::CorruptAsset(destination.to_path_buf())),
+            found => Err(CoreError::Invariant(IssueKind::AssetHashMismatch {
+                path: relative.clone(),
+                found,
+            })),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(CoreError::io(destination, source)),
@@ -631,26 +657,33 @@ mod tests {
         let dir = scratch("asset");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let destination = dir.join("payload.tif");
-        let seeded = seed_stale_temps(&dir, "payload.tif");
-        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
-        assert_eq!(staged.digest(), &hash_bytes(b"payload"));
+        let assets = dir.join("archive");
+        fs::create_dir_all(assets.join("raw")).expect("raw dir");
+        let seeded = seed_stale_temps(&assets.join("raw"), "staged");
+        let staged = stage(&dir, AssetDir::Raw, &source).expect("staged");
+        let digest = hash_bytes(b"payload");
+        assert_eq!(staged.digest(), &digest);
+        assert_eq!(
+            staged.relative(),
+            &AssetDir::Raw.relative_path(&digest).expect("path")
+        );
         staged.install().expect("install");
+        let destination = assets.join("raw").join(digest.hex());
         assert_eq!(fs::read(&destination).expect("destination"), b"payload");
         assert_stale_temps_are_intact(&seeded);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn move_new_relocates_one_file_into_its_destination() {
+    fn move_new_relocates_one_file_into_quarantine() {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("move");
         let source = dir.join("ledger-tail.bin");
         fs::write(&source, b"tail-bytes").expect("source");
-        let destination_dir = dir.join("quarantine");
-        let moved = move_new(&source, &destination_dir).expect("move");
-        assert_eq!(moved, destination_dir.join("ledger-tail.bin"));
-        assert_eq!(fs::read(&moved).expect("moved"), b"tail-bytes");
+        let moved = move_new(&dir, &source).expect("move");
+        assert_eq!(moved, quarantine_relative("ledger-tail.bin").expect("path"));
+        let destination = quarantine_dir(&dir).join("ledger-tail.bin");
+        assert_eq!(fs::read(&destination).expect("moved"), b"tail-bytes");
         assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -680,13 +713,13 @@ mod tests {
         let dir = scratch("stage-drop");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
+        let staged = stage(&dir, AssetDir::Raw, &source).expect("staged");
         drop(staged);
-        let entries: Vec<_> = fs::read_dir(&dir)
+        let entries: Vec<_> = fs::read_dir(dir.join("archive/raw"))
             .expect("dir")
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
-        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries.len(), 0, "{entries:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -701,10 +734,14 @@ mod tests {
         fs::write(&source, b"payload").expect("source");
         let external = dir.join("external.tif");
         fs::write(&external, b"payload").expect("external");
-        let destination = dir.join("payload.tif");
+        let destination = dir.join("archive/raw").join(hash_bytes(b"payload").hex());
+        fs::create_dir_all(destination.parent().expect("raw dir")).expect("raw dir");
         symlink(&external, &destination).expect("symlink");
-        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
-        assert!(matches!(staged.install(), Err(CoreError::CorruptAsset(_))));
+        let staged = stage(&dir, AssetDir::Raw, &source).expect("staged");
+        assert!(matches!(
+            staged.install(),
+            Err(CoreError::Invariant(IssueKind::AssetNotRegularFile { .. }))
+        ));
         assert_eq!(fs::read(&external).expect("external"), b"payload");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -715,11 +752,11 @@ mod tests {
         let dir = scratch("asset-readonly");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let destination = dir.join("payload.tif");
-        stage(&dir, &source, |_| "payload.tif".to_owned())
+        stage(&dir, AssetDir::Raw, &source)
             .expect("staged")
             .install()
             .expect("install");
+        let destination = dir.join("archive/raw").join(hash_bytes(b"payload").hex());
         assert!(
             fs::metadata(&destination)
                 .expect("meta")
@@ -738,9 +775,12 @@ mod tests {
         let mut permissions = fs::metadata(&source).expect("meta").permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&source, permissions).expect("readonly");
-        let destination_dir = dir.join("quarantine");
-        let moved = move_new(&source, &destination_dir).expect("move");
-        assert_eq!(fs::read(&moved).expect("moved"), b"tail-bytes");
+        let moved = move_new(&dir, &source).expect("move");
+        assert_eq!(
+            fs::read(quarantine_dir(&dir).join("ledger-tail.bin")).expect("moved"),
+            b"tail-bytes"
+        );
+        assert_eq!(moved, quarantine_relative("ledger-tail.bin").expect("path"));
         assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }
