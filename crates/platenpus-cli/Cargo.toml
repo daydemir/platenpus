@@ -1,0 +1,20 @@
+[package]
+name = "platenpus-cli"
+description = "Command line interface for Platenpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "platenpus"
+path = "src/main.rs"
+
+[dependencies]
+platenpus-contracts.workspace = true
+platenpus-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
