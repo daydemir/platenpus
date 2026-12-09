@@ -204,9 +204,10 @@ fn typed_error_kinds_are_stable_for_machine_callers() {
     assert_eq!(already["error_kind"], "already_initialized");
 
     let duplicate = workspace.ingest_args(&source, "cap_dup");
-    workspace.value(&duplicate);
+    let first = workspace.value(&duplicate);
     let retried = workspace.value(&duplicate);
-    assert!(retried["entry_sha256"].as_str().is_some());
+    assert_eq!(retried["entry_sha256"], first["entry_sha256"]);
+    assert_eq!(retried["sequence"], first["sequence"]);
     let conflicting = workspace.fails(&workspace.ingest_args(
         &workspace.scan("elsewhere", "scan.tif", b"different-payload"),
         "cap_dup",
@@ -469,6 +470,20 @@ fn bad_side_and_missing_provenance_write_nothing() {
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
+#[cfg(unix)]
+fn tamper(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let original = std::fs::metadata(path).expect("metadata").permissions();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("writable");
+    std::fs::write(path, bytes).expect("tamper");
+    std::fs::set_permissions(path, original).expect("restore mode");
+}
+
+#[cfg(not(unix))]
+fn tamper(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("tamper");
+}
+
 #[test]
 fn tampered_asset_and_ledger_both_fail_verification() {
     let workspace = Workspace::new("tamper");
@@ -482,7 +497,7 @@ fn tampered_asset_and_ledger_both_fail_verification() {
     );
     let mut bytes = std::fs::read(&asset).expect("read");
     bytes.push(0);
-    std::fs::write(&asset, bytes).expect("tamper");
+    tamper(&asset, &bytes);
     let (success, report, _) = workspace.invoke(&["verify"]);
     assert!(!success);
     assert_eq!(
@@ -1403,4 +1418,37 @@ fn a_subdirectory_inside_raw_is_unexpected_and_blocks_repair() {
     assert_eq!(refused["archive_issue"]["kind"], "unexpected_directory");
     assert_eq!(refused["archive_issue"]["path"], "raw/subdir");
     assert_eq!(std::fs::read(&manifest_path).expect("manifest"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_raw_asset_is_rejected_as_not_a_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = Workspace::new("asset-symlink");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"asset-symlink-payload");
+    let receipt = workspace.value(&workspace.ingest_args(&source, "cap_symlink"));
+    let relative = receipt["record"]["channel_planes"][0]["path"]
+        .as_str()
+        .expect("path")
+        .to_owned();
+    let asset = workspace.archive().join(&relative);
+    let external = workspace.root.join("external-copy.tif");
+    std::fs::copy(&asset, &external).expect("copy");
+    let bytes = std::fs::read(&asset).expect("bytes");
+    std::fs::remove_file(&asset).expect("remove");
+    symlink(&external, &asset).expect("symlink");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success, "symlink must fail verification: {report}");
+    let value = parse(&report);
+    assert_eq!(
+        value["issues"],
+        serde_json::json!([{
+            "record_id": "cap_symlink",
+            "kind": { "kind": "asset_not_regular_file", "path": relative },
+        }])
+    );
+    assert_eq!(std::fs::read(&external).expect("external copy"), bytes);
 }

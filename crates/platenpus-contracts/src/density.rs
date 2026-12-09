@@ -11,7 +11,7 @@ pub fn relative_optical_density(
     if !base_transmittance.is_finite() || base_transmittance <= 0.0 || base_transmittance > 1.0 {
         return Err(ContractError::InvalidBaseTransmittance);
     }
-    if !epsilon.is_finite() || epsilon <= 0.0 {
+    if !epsilon.is_finite() || epsilon <= 0.0 || epsilon > 1.0 {
         return Err(ContractError::InvalidEpsilon);
     }
     let density = base_transmittance.log10() - transmittance.max(epsilon).log10();
@@ -69,6 +69,18 @@ mod tests {
             );
         }
         assert!(relative_optical_density(1.0, 1.0, 1e-6).is_ok());
+    }
+
+    #[test]
+    fn epsilon_outside_its_domain_is_rejected() {
+        for epsilon in [0.0, -1e-6, 1.0001, 2.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                relative_optical_density(0.5, 0.9, epsilon),
+                Err(ContractError::InvalidEpsilon),
+                "{epsilon}"
+            );
+        }
+        assert!(relative_optical_density(0.5, 0.9, 1.0).is_ok());
     }
 
     #[test]

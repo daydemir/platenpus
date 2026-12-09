@@ -42,10 +42,10 @@ impl LedgerRecord {
 
     pub fn from_json(text: &str) -> Result<Self, CoreError> {
         let probe: SchemaProbe = serde_json::from_str(text).map_err(CoreError::Json)?;
-        let contract = probe
-            .schema_version
-            .parse::<Contract>()
-            .map_err(|_| CoreError::UnknownContract(probe.schema_version))?;
+        let contract = serde_json::from_value::<Contract>(serde_json::Value::String(
+            probe.schema_version.clone(),
+        ))
+        .map_err(|_| CoreError::UnknownContract(probe.schema_version))?;
         let record = match contract {
             Contract::CaptureV1 => Self::Capture(Box::new(decode(text)?)),
             Contract::ItemGeometryV1 => Self::Geometry(Box::new(decode(text)?)),

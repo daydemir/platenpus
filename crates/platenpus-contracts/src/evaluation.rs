@@ -67,7 +67,7 @@ pub enum GateName {
     CostUnderBudget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EvalGateResult {
     #[serde(rename = "pass")]
     Pass,
@@ -176,14 +176,16 @@ impl EvaluationRunRecord {
         {
             return Err(ContractError::FieldValueMismatch("scores"));
         }
-        if self.hypothesis.trim().is_empty() {
-            return Err(ContractError::EmptyField("hypothesis"));
-        }
+        require_text(&self.hypothesis, "hypothesis")?;
         if let Some(host) = &self.host_environment {
             host.validate()?;
         }
         self.cost_and_time.validate()?;
-        for score in self.scores.per_stratum.iter().flatten().map(|(_, v)| v) {
+        for cell in &self.missing_cells {
+            require_text(cell, "missing_cells")?;
+        }
+        for (stratum, score) in self.scores.per_stratum.iter().flatten() {
+            require_text(stratum, "per_stratum")?;
             score.validate()?;
         }
         Ok(())
@@ -194,6 +196,38 @@ impl EvaluationRunRecord {
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
+
+    fn run() -> EvaluationRunRecord {
+        let text = serde_json::json!({
+            "schema_version": "evaluation_run.v1",
+            "id": "eval_unit",
+            "revision": 1,
+            "producer_version": "platenpus-climb/0.1.0",
+            "climb_name": "climb-crop",
+            "corpus_id": "corpus_v0_dev",
+            "split": "v0_dev",
+            "baseline_id": "baseline_crop_v0",
+            "candidate_git_sha": "0350681",
+            "artifact_sha256": format!("sha256:{}", "7".repeat(64)),
+            "host_environment": null,
+            "hypothesis": "Edge-only deskew raises corner accuracy",
+            "preregistered_primary_metric": "corner_rmse_px",
+            "gates": { "deterministic_rerun": "pass" },
+            "missing_cells": [],
+            "random_seed": null,
+            "sample_unit": "bed",
+            "scores": {
+                "point_estimate": 1.8,
+                "ci95_low": 1.7,
+                "ci95_high": 1.9,
+                "per_stratum": { "print": { "point_estimate": 1.8, "sample_count": 24 } },
+            },
+            "cost_and_time": { "wall_seconds": 1.0, "council_tokens_cost_units": 0.5 },
+            "decision": "keep_new_best",
+        })
+        .to_string();
+        serde_json::from_str(&text).expect("evaluation run")
+    }
 
     #[test]
     fn a_stratum_can_never_hold_zero_samples() {
@@ -211,5 +245,34 @@ mod tests {
         .expect("score");
         assert_eq!(score.sample_count, NonZeroU32::new(3).unwrap());
         assert_eq!(score.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_hypothesis_missing_cell_or_stratum_key_can_never_be_blank() {
+        let base = run();
+        assert_eq!(base.validate(), Ok(()));
+
+        let mut blank_hypothesis = base.clone();
+        blank_hypothesis.hypothesis = "   ".to_owned();
+        assert_eq!(
+            blank_hypothesis.validate(),
+            Err(ContractError::EmptyField("hypothesis"))
+        );
+
+        let mut blank_cell = base.clone();
+        blank_cell.missing_cells = vec![" \t".to_owned()];
+        assert_eq!(
+            blank_cell.validate(),
+            Err(ContractError::EmptyField("missing_cells"))
+        );
+
+        let mut blank_stratum = base;
+        if let Some(per_stratum) = blank_stratum.scores.per_stratum.as_mut() {
+            per_stratum.insert(String::new(), *per_stratum.values().next().unwrap());
+        }
+        assert_eq!(
+            blank_stratum.validate(),
+            Err(ContractError::EmptyField("per_stratum"))
+        );
     }
 }

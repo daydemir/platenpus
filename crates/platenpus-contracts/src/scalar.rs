@@ -17,11 +17,11 @@ pub enum ContractError {
     InvalidContainerBitDepth(u16),
     #[error("invalid exif orientation: {0}")]
     InvalidExifOrientation(u8),
-    #[error("transmittance must be finite and not negative")]
+    #[error("transmittance must be finite and within [0, 1]")]
     InvalidTransmittance,
     #[error("base transmittance must be finite and within (0, 1]")]
     InvalidBaseTransmittance,
-    #[error("epsilon must be finite and greater than zero")]
+    #[error("epsilon must be finite and within (0, 1]")]
     InvalidEpsilon,
     #[error("revision must be at least 1")]
     InvalidRevision,
@@ -29,12 +29,12 @@ pub enum ContractError {
     InvalidTimestamp(String),
     #[error("asset path must stay inside the archive root: {0}")]
     InvalidRelativePath(String),
+    #[error("text must not carry surrounding whitespace or control characters: {0}")]
+    InvalidText(&'static str),
     #[error("git sha must be 7 to 40 lowercase hex characters")]
     InvalidGitSha,
     #[error("schema version mismatch: expected {expected:?}, found {found:?}")]
     SchemaMismatch { expected: Contract, found: Contract },
-    #[error("unknown schema version: {0}")]
-    UnknownSchemaVersion(String),
     #[error("value does not match field {0}")]
     FieldValueMismatch(&'static str),
 }
@@ -57,6 +57,9 @@ macro_rules! string_newtype {
                 let value = value.into();
                 if value.trim().is_empty() {
                     return Err(ContractError::EmptyField($field));
+                }
+                if value != value.trim() || value.chars().any(char::is_control) {
+                    return Err(ContractError::InvalidText($field));
                 }
                 let validate: fn(&str) -> Result<(), ContractError> = $validate;
                 validate(&value)?;
@@ -213,24 +216,9 @@ impl Contract {
     }
 }
 
-impl std::str::FromStr for Contract {
-    type Err = ContractError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "capture.v1" => Ok(Self::CaptureV1),
-            "item_geometry.v1" => Ok(Self::ItemGeometryV1),
-            "render_repair.v1" => Ok(Self::RenderRepairV1),
-            "assertion.v1" => Ok(Self::AssertionV1),
-            "export_receipt.v1" => Ok(Self::ExportReceiptV1),
-            "evaluation_run.v1" => Ok(Self::EvaluationRunV1),
-            other => Err(ContractError::UnknownSchemaVersion(other.to_owned())),
-        }
-    }
-}
-
 string_newtype!(RelativeAssetPath, "path", |value| {
-    let portable = !value.starts_with('/')
+    let portable = value == value.trim()
+        && !value.starts_with('/')
         && !value.ends_with('/')
         && !value.contains(['\\', ':'])
         && !value.chars().any(char::is_control)
@@ -259,6 +247,50 @@ string_newtype!(GitSha, "git_sha", |value| {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_text_can_never_carry_surrounding_whitespace_or_control_characters() {
+        for invalid in [" cap_1", "cap_1 ", "\tcap_1", "cap_1\n", "cap\u{1}_1"] {
+            assert_eq!(
+                RecordId::new(invalid),
+                Err(ContractError::InvalidText("id")),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            RecordId::new("cap_1").map(|id| id.as_str().to_owned()),
+            Ok("cap_1".to_owned())
+        );
+    }
+
+    #[test]
+    fn contract_decodes_only_its_versioned_schema_strings() {
+        for (text, expected) in [
+            ("capture.v1", Contract::CaptureV1),
+            ("item_geometry.v1", Contract::ItemGeometryV1),
+            ("render_repair.v1", Contract::RenderRepairV1),
+            ("assertion.v1", Contract::AssertionV1),
+            ("export_receipt.v1", Contract::ExportReceiptV1),
+            ("evaluation_run.v1", Contract::EvaluationRunV1),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Contract>(serde_json::Value::String(text.to_owned())).ok(),
+                Some(expected),
+                "{text}"
+            );
+            assert_eq!(
+                serde_json::to_value(expected).ok(),
+                Some(serde_json::Value::String(text.to_owned()))
+            );
+        }
+        for unknown in ["capture.v2", "", "CULTURE", "capture"] {
+            assert!(
+                serde_json::from_value::<Contract>(serde_json::Value::String(unknown.to_owned()))
+                    .is_err(),
+                "{unknown}"
+            );
+        }
+    }
 
     #[test]
     fn utc_parser_accepts_zulu_and_zero_offset() {

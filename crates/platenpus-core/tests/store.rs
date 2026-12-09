@@ -215,13 +215,36 @@ fn unreadable_asset_path_is_distinct_from_missing() {
         report
             .issues
             .iter()
-            .any(|issue| matches!(issue.kind, IssueKind::AssetUnreadable { .. }))
+            .any(|issue| matches!(issue.kind, IssueKind::AssetNotRegularFile { .. }))
     );
     assert!(
         !report
             .issues
             .iter()
             .any(|issue| matches!(issue.kind, IssueKind::AssetMissing { .. }))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_regular_asset_is_reported_as_unreadable() {
+    let boxed = WorkedBox::seeded("asset-unreadable");
+    let asset = boxed.raw(&boxed.front_sha);
+    set_mode(&asset, 0o000);
+    let report = verify(&boxed.root, None).expect("verify");
+    set_mode(&asset, 0o444);
+    assert!(!report.ok);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| matches!(issue.kind, IssueKind::AssetUnreadable { .. }))
+    );
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|issue| matches!(issue.kind, IssueKind::AssetNotRegularFile { .. }))
     );
 }
 
@@ -2504,6 +2527,30 @@ fn deleted_ledger_with_only_raw_bytes_is_still_ledger_missing() {
     std::fs::remove_file(boxed.manifest()).expect("remove manifest");
     assert!(matches!(
         status(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+}
+
+#[test]
+fn deleted_ledger_with_only_a_preview_remnant_is_still_ledger_missing() {
+    let boxed = WorkedBox::seeded("ledger-deleted-preview");
+    std::fs::remove_file(boxed.root.join("archive/ledger.jsonl")).expect("remove ledger");
+    std::fs::remove_file(boxed.manifest()).expect("remove manifest");
+    std::fs::remove_dir_all(boxed.root.join("archive/raw")).expect("remove raw");
+    std::fs::write(
+        boxed.root.join("archive/preview/stray.bin"),
+        b"no-ledger-no-manifest",
+    )
+    .expect("stray preview");
+    let report = verify(&boxed.root, None).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(report.archive_issues, [ArchiveIssue::LedgerMissing]);
+    assert!(matches!(
+        status(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
+    ));
+    assert!(matches!(
+        entries(&boxed.root),
         Err(CoreError::Archive(ArchiveIssue::LedgerMissing))
     ));
 }

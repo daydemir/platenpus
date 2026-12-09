@@ -161,7 +161,7 @@ impl IrRegistration {
             || !self.col_drift_px.is_finite()
             || self
                 .ghost_correlation
-                .is_some_and(|value| !value.is_finite())
+                .is_some_and(|value| !value.is_finite() || !(-1.0..=1.0).contains(&value))
         {
             return Err(ContractError::FieldValueMismatch("ir_registration"));
         }
@@ -264,6 +264,12 @@ impl RenderRepairRecord {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.repair_safety.validate()?;
         self.output_artifacts.validate()?;
+        self.output_artifacts.validate_preview()?;
+        if self.output_artifacts.master_ir_tiff_sha256.is_some()
+            && self.immutable_original_ref.ir_sha256.is_none()
+        {
+            return Err(ContractError::FieldValueMismatch("master_ir_tiff_sha256"));
+        }
         if let Some(registration) = &self.ir_registration {
             registration.validate()?;
             if registration.applied && self.immutable_original_ref.ir_sha256.is_none() {
@@ -272,9 +278,6 @@ impl RenderRepairRecord {
         }
         for operation in &self.operations {
             operation.validate()?;
-        }
-        if self.preview_path.is_some() {
-            self.output_artifacts.validate_preview()?;
         }
         match &self.film_physics {
             Some(physics) => validate_film_physics(physics),
@@ -423,6 +426,66 @@ mod tests {
         assert_eq!(
             record.validate(),
             Err(ContractError::EmptyField("master_icc_profile"))
+        );
+    }
+
+    #[test]
+    fn a_master_ir_tiff_can_never_lack_its_original_ir_digest() {
+        let mut record = record();
+        record.output_artifacts.master_ir_tiff_sha256 =
+            Some(Sha256Digest::from_hex(&"7".repeat(64)).unwrap());
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("master_ir_tiff_sha256"))
+        );
+        record.immutable_original_ref.ir_sha256 =
+            Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_ghost_correlation_can_never_leave_its_correlation_domain() {
+        for correlation in [-1.0001, 1.0001, 2.0, f64::NEG_INFINITY] {
+            let mut record = record();
+            record.immutable_original_ref.ir_sha256 =
+                Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
+            record.ir_registration = Some(IrRegistration {
+                applied: true,
+                bailout_reason: None,
+                row_drift_px: 0.0,
+                col_drift_px: 0.0,
+                ghost_correlation: Some(correlation),
+            });
+            assert_eq!(
+                record.validate(),
+                Err(ContractError::FieldValueMismatch("ir_registration")),
+                "{correlation}"
+            );
+        }
+        for correlation in [-1.0, 0.0, 1.0] {
+            let mut record = record();
+            record.immutable_original_ref.ir_sha256 =
+                Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
+            record.ir_registration = Some(IrRegistration {
+                applied: true,
+                bailout_reason: None,
+                row_drift_px: 0.0,
+                col_drift_px: 0.0,
+                ghost_correlation: Some(correlation),
+            });
+            assert_eq!(record.validate(), Ok(()), "{correlation}");
+        }
+    }
+
+    #[test]
+    fn a_preview_digest_is_checked_even_without_a_preview_sidecar() {
+        let mut record = record();
+        assert_eq!(record.preview_path, None);
+        record.output_artifacts.preview_srgb_sha256 =
+            record.output_artifacts.master_rgb_tiff_sha256.clone();
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("preview_srgb_sha256"))
         );
     }
 }

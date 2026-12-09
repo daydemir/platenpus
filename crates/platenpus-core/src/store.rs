@@ -440,5 +440,5 @@ pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationR
     }
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = read_chain(root)?;
-    crate::verify::verify(root, &chain, anchor)
+    Ok(crate::verify::verify(root, &chain, anchor))
 }

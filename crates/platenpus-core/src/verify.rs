@@ -35,6 +35,8 @@ pub enum IssueKind {
         path: RelativeAssetPath,
         found: Sha256Digest,
     },
+    #[error("asset is not a regular file: {path}")]
+    AssetNotRegularFile { path: RelativeAssetPath },
     #[error("non-monotonic revision: {revisions:?}")]
     NonMonotonicRevision { revisions: Vec<Revision> },
     #[error("dangling superseded revision: {}", previous.get())]
@@ -546,7 +548,7 @@ pub(crate) fn verify(
     root: &Path,
     chain: &Chain,
     anchor: Option<Sha256Digest>,
-) -> Result<VerificationReport, CoreError> {
+) -> VerificationReport {
     let mut audit = LogicalAudit::default();
     let mut issues = Vec::new();
     let mut archive_issues = chain.damage();
@@ -588,14 +590,14 @@ pub(crate) fn verify(
         }),
     }
     let ok = issues.is_empty() && archive_issues.is_empty();
-    Ok(VerificationReport {
+    VerificationReport {
         ok,
         records_checked: records.len(),
         assets_checked: audit.assets(),
         logical_items_checked: audit.item_count(),
         archive_issues,
         issues,
-    })
+    }
 }
 
 pub(crate) fn referenced_paths<'a>(
@@ -671,15 +673,27 @@ fn digest_issue(
     expected: &Sha256Digest,
 ) -> Option<IssueKind> {
     let candidate = fsx::archive_root(root).join(path.as_str());
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Some(IssueKind::AssetNotRegularFile { path: path.clone() });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(IssueKind::AssetMissing { path: path.clone() });
+        }
+        Err(error) => {
+            return Some(IssueKind::AssetUnreadable {
+                path: path.clone(),
+                detail: error.to_string(),
+            });
+        }
+    }
     match fsx::hash_file(&candidate) {
         Ok(actual) if actual == *expected => None,
         Ok(found) => Some(IssueKind::AssetHashMismatch {
             path: path.clone(),
             found,
         }),
-        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Some(IssueKind::AssetMissing { path: path.clone() })
-        }
         Err(error) => Some(IssueKind::AssetUnreadable {
             path: path.clone(),
             detail: error.to_string(),

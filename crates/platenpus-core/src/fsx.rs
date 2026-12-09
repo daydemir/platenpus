@@ -151,7 +151,7 @@ pub fn temp_name(name: &str, pid: u32, counter: u64) -> String {
     format!(".{name}.{pid}.{counter}.tmp")
 }
 
-pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
+fn create_new_suffixed(dir: &Path, name: &str) -> Result<(PathBuf, File), CoreError> {
     ensure_dir(dir)?;
     let mut index = 0;
     loop {
@@ -161,100 +161,73 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreEr
             .create_new(true)
             .open(&candidate)
         {
-            Ok(mut file) => {
-                let written = file
-                    .write_all(bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|source| CoreError::io(&candidate, source));
-                if let Err(error) = written {
-                    discard(&candidate);
-                    return Err(error);
-                }
-                sync_dir(dir)?;
-                return Ok(candidate);
-            }
+            Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
             Err(source) => return Err(CoreError::io(&candidate, source)),
         }
     }
 }
 
-pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
-    ensure_dir(dir)?;
-    let name = file_name_str(source)?.to_owned();
-    let mut index = 0;
-    loop {
-        let candidate = dir.join(suffixed(&name, index));
-        match fs::hard_link(source, &candidate) {
-            Ok(()) => return retire(source, dir, candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
-            Err(error) if link_unavailable(&error) => {
-                return copy_new(source, dir, &name, index);
-            }
-            Err(error) => return Err(CoreError::io(source, error)),
-        }
+pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
+    let (candidate, mut file) = create_new_suffixed(dir, name)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| CoreError::io(&candidate, source));
+    drop(file);
+    if let Err(error) = written {
+        discard(&candidate);
+        return Err(error);
     }
-}
-
-fn link_unavailable(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
-    )
-}
-
-fn retire(source: &Path, dir: &Path, candidate: PathBuf) -> Result<PathBuf, CoreError> {
     sync_dir(dir)?;
-    fs::remove_file(source).map_err(|error| CoreError::io(source, error))?;
+    Ok(candidate)
+}
+
+pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
+    let name = file_name_str(source)?.to_owned();
+    let (candidate, mut output) = create_new_suffixed(dir, &name)?;
+    let moved = copy_bytes(source, &candidate, &mut output);
+    drop(output);
+    if let Err(error) = moved {
+        discard(&candidate);
+        return Err(error);
+    }
+    sync_dir(dir)?;
+    unlink_source(source)?;
     sync_dir(parent_of(source)?)?;
     Ok(candidate)
 }
 
-fn copy_new(source: &Path, dir: &Path, name: &str, mut index: usize) -> Result<PathBuf, CoreError> {
-    loop {
-        let candidate = dir.join(suffixed(name, index));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => return stream_new(source, dir, candidate, &mut file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
-            Err(source_error) => return Err(CoreError::io(&candidate, source_error)),
-        }
-    }
+fn copy_bytes(source: &Path, destination: &Path, output: &mut File) -> Result<(), CoreError> {
+    let mut input =
+        BufReader::new(File::open(source).map_err(|error| CoreError::io(source, error))?);
+    std::io::copy(&mut input, output).map_err(|error| CoreError::io(destination, error))?;
+    output
+        .sync_all()
+        .map_err(|error| CoreError::io(destination, error))
 }
 
-fn stream_new(
-    source: &Path,
-    dir: &Path,
-    candidate: PathBuf,
-    output: &mut File,
-) -> Result<PathBuf, CoreError> {
-    if let Err(error) = copy_stream(source, &candidate, output) {
-        discard(&candidate);
-        return Err(error);
-    }
-    retire(source, dir, candidate)
+fn unlink_source(source: &Path) -> Result<(), CoreError> {
+    clear_read_only(source)?;
+    fs::remove_file(source).map_err(|error| CoreError::io(source, error))
 }
 
-fn copy_stream(source: &Path, destination: &Path, output: &mut File) -> Result<(), CoreError> {
-    let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
-    let mut reader = BufReader::new(input);
-    let mut buffer = [0u8; CHUNK];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| CoreError::io(source, error))?;
-        if read == 0 {
-            return output
-                .sync_all()
-                .map_err(|error| CoreError::io(destination, error));
-        }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| CoreError::io(destination, error))?;
+#[cfg(windows)]
+fn clear_read_only(path: &Path) -> Result<(), CoreError> {
+    let permissions = fs::metadata(path)
+        .map_err(|error| CoreError::io(path, error))?
+        .permissions();
+    if permissions.readonly() {
+        let mut writable = permissions;
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable).map_err(|error| CoreError::io(path, error))?;
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn clear_read_only(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
 }
 
 fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
@@ -282,7 +255,8 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), CoreError> {
 }
 
 fn discard(path: &Path) {
-    let _ = fs::remove_file(path);
+    let _ = clear_read_only(path)
+        .and_then(|()| fs::remove_file(path).map_err(|error| CoreError::io(path, error)));
 }
 
 fn parent_of(path: &Path) -> Result<&Path, CoreError> {
@@ -310,22 +284,38 @@ pub fn staged_asset(
     source: &Path,
     digest: &Sha256Digest,
 ) -> Result<(), CoreError> {
-    match hash_file(destination) {
-        Ok(found) if &found == digest => return Ok(()),
-        Ok(_) => return Err(CoreError::CorruptAsset(destination.to_path_buf())),
-        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    match fs::symlink_metadata(destination) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(CoreError::CorruptAsset(destination.to_path_buf()));
+        }
+        Ok(_) => match hash_file(destination) {
+            Ok(found) if &found == digest => return Ok(()),
+            Ok(_) => return Err(CoreError::CorruptAsset(destination.to_path_buf())),
+            Err(error) => return Err(error),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(CoreError::io(destination, source)),
     }
     let parent = parent_of(destination)?;
     let (temp, output) = create_temp(destination)?;
-    let staged = stream_verified(source, &temp, output, digest).and_then(|()| {
-        fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
-    });
+    let staged = stream_verified(source, &temp, output, digest)
+        .and_then(|()| set_read_only(&temp))
+        .and_then(|()| {
+            fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
+        });
     if staged.is_err() {
         discard(&temp);
         return staged;
     }
     sync_dir(parent)
+}
+
+fn set_read_only(path: &Path) -> Result<(), CoreError> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|error| CoreError::io(path, error))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
 }
 
 fn stream_verified(
@@ -460,22 +450,19 @@ pub fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
 }
 
 fn archive_remnants(root: &Path) -> Result<bool, CoreError> {
-    if manifest_path(root).is_file() {
-        return Ok(true);
-    }
-    let raw = raw_dir(root);
-    let mut listing = match fs::read_dir(&raw) {
+    let archive = archive_root(root);
+    let mut listing = match fs::read_dir(&archive) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(source) => return Err(CoreError::io(&raw, source)),
+        Err(source) => return Err(CoreError::io(&archive, source)),
     };
-    match listing.next() {
-        Some(entry) => {
-            entry.map_err(|source| CoreError::io(&raw, source))?;
-            Ok(true)
+    for entry in listing.by_ref() {
+        let entry = entry.map_err(|source| CoreError::io(&archive, source))?;
+        if entry.file_name() != LOCK_FILE {
+            return Ok(true);
         }
-        None => Ok(false),
     }
+    Ok(false)
 }
 
 pub fn require(root: &Path) -> Result<(), CoreError> {
@@ -603,6 +590,62 @@ mod tests {
             Err(CoreError::CorruptAsset(_))
         ));
         assert!(!destination.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_asset_rejects_a_symlinked_destination() {
+        use std::os::unix::fs::symlink;
+
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("asset-symlink");
+        let source = dir.join("source.tif");
+        fs::write(&source, b"payload").expect("source");
+        let digest = hash_file(&source).expect("digest");
+        let external = dir.join("external.tif");
+        fs::write(&external, b"payload").expect("external");
+        let destination = dir.join("payload.tif");
+        symlink(&external, &destination).expect("symlink");
+        assert!(matches!(
+            staged_asset(&destination, &source, &digest),
+            Err(CoreError::CorruptAsset(_))
+        ));
+        assert_eq!(fs::read(&external).expect("external"), b"payload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_asset_marks_the_stored_original_read_only() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("asset-readonly");
+        let source = dir.join("source.tif");
+        fs::write(&source, b"payload").expect("source");
+        let digest = hash_file(&source).expect("digest");
+        let destination = dir.join("payload.tif");
+        staged_asset(&destination, &source, &digest).expect("staged");
+        assert!(
+            fs::metadata(&destination)
+                .expect("meta")
+                .permissions()
+                .readonly()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_new_relocates_a_read_only_source() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("move-readonly");
+        let source = dir.join("ledger-tail.bin");
+        fs::write(&source, b"tail-bytes").expect("source");
+        let mut permissions = fs::metadata(&source).expect("meta").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions).expect("readonly");
+        let destination_dir = dir.join("quarantine");
+        let moved = move_new(&source, &destination_dir).expect("move");
+        assert_eq!(fs::read(&moved).expect("moved"), b"tail-bytes");
+        assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

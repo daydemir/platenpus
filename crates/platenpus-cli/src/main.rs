@@ -108,13 +108,18 @@ enum ErrorKindOutput {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ErrorDetail<'a> {
+    Issue(&'a platenpus_core::IssueKind),
+    ArchiveIssue(&'a ArchiveIssue),
+}
+
+#[derive(Serialize)]
 struct ErrorOutput<'a> {
     error_kind: ErrorKindOutput,
     message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issue: Option<&'a platenpus_core::IssueKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    archive_issue: Option<&'a ArchiveIssue>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    detail: Option<ErrorDetail<'a>>,
 }
 
 impl ErrorOutput<'_> {
@@ -122,13 +127,13 @@ impl ErrorOutput<'_> {
         Self {
             error_kind: kind,
             message,
-            issue: None,
-            archive_issue: None,
+            detail: None,
         }
     }
 
     fn report(&self) -> ExitCode {
         let _ = serde_json::to_writer(std::io::stderr(), self);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\n");
         ExitCode::FAILURE
     }
 }
@@ -139,8 +144,10 @@ impl CliError {
             Self::Core(error) => ErrorOutput {
                 error_kind: ErrorKindOutput::Core(error.kind()),
                 message: error.to_string(),
-                issue: error.issue(),
-                archive_issue: error.archive_issue(),
+                detail: error
+                    .issue()
+                    .map(ErrorDetail::Issue)
+                    .or_else(|| error.archive_issue().map(ErrorDetail::ArchiveIssue)),
             },
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),

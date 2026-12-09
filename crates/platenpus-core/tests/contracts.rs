@@ -321,13 +321,18 @@ fn relative_asset_paths_reject_every_non_portable_spelling() {
         "..",
         "raw/../a.tif",
         "C:/raw/a.tif",
-        "raw/a\u{0}.tif",
-        "raw/\na.tif",
     ] {
         assert_eq!(
             RelativeAssetPath::new(invalid),
             Err(ContractError::InvalidRelativePath(invalid.to_owned())),
             "{invalid:?} must be rejected"
+        );
+    }
+    for unprintable in ["raw/a\u{0}.tif", "raw/\na.tif", " raw/a.tif", "raw/a.tif "] {
+        assert_eq!(
+            RelativeAssetPath::new(unprintable),
+            Err(ContractError::InvalidText("path")),
+            "{unprintable:?} must be rejected"
         );
     }
 }

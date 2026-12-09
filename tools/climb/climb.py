@@ -368,11 +368,14 @@ def run_cli_integrity_drills() -> tuple[dict, dict]:
         raw_files = sorted((arch / "archive" / "raw").glob("*")) if (arch / "archive" / "raw").exists() else []
         tamper_asset_caught = False
         if raw_files:
+            orig_mode = raw_files[0].stat().st_mode
             orig = raw_files[0].read_bytes()
+            os.chmod(raw_files[0], 0o644)
             raw_files[0].write_bytes(orig + b"X")
             rc_va, _, _ = cli("--root", str(arch), "verify")
             tamper_asset_caught = rc_va != 0
             raw_files[0].write_bytes(orig)
+            os.chmod(raw_files[0], orig_mode)
 
         ledger = arch / "archive" / "ledger.jsonl"
         tamper_ledger_caught = False
@@ -461,7 +464,7 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
     }
 
 
-def collect_code_snapshot(max_bytes: int = 380000) -> str:
+def collect_code_snapshot(max_bytes: int = 750000) -> str:
     parts: list[str] = []
     used = 0
     crates_dir = REPO_ROOT / "crates"

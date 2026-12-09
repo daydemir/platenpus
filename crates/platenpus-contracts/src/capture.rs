@@ -324,6 +324,22 @@ impl CaptureRecord {
         {
             return Err(ContractError::FieldValueMismatch("acquisition_kind"));
         }
+        if self.acquisition_kind == AcquisitionKind::FileIngest && self.actual_settings.is_some() {
+            return Err(ContractError::FieldValueMismatch("actual_settings"));
+        }
+        if self.acquisition_kind.measures_hardware() {
+            let declares_file = self
+                .device
+                .as_ref()
+                .is_some_and(|device| device.transport == Transport::File)
+                || self
+                    .requested_settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.media_source == MediaSource::File);
+            if declares_file {
+                return Err(ContractError::FieldValueMismatch("acquisition_kind"));
+            }
+        }
         if let Some(actual) = &self.actual_settings {
             actual.validate()?;
         }
@@ -362,6 +378,11 @@ impl CaptureRecord {
             return Err(ContractError::FieldValueMismatch(
                 "actual_settings.bit_depth_per_channel",
             ));
+        }
+        if let (Some(effective), Some(actual)) = (self.effective_bit_depth, &self.actual_settings)
+            && effective.bits() > actual.bit_depth_per_channel.bits()
+        {
+            return Err(ContractError::FieldValueMismatch("effective_bit_depth"));
         }
         for (field, levels) in [
             ("black_level_ref", &self.black_level_ref),
@@ -560,6 +581,76 @@ mod tests {
         );
         if let Some(actual) = record.actual_settings.as_mut() {
             actual.bit_depth_per_channel = BitDepth::Bit8;
+        }
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_hardware_capture_can_never_claim_the_file_transport() {
+        let mut record = capture();
+        if let Some(device) = record.device.as_mut() {
+            device.transport = Transport::File;
+        }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        );
+
+        let mut record = capture();
+        if let Some(settings) = record.requested_settings.as_mut() {
+            settings.media_source = MediaSource::File;
+        }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("acquisition_kind"))
+        );
+    }
+
+    #[test]
+    fn file_ingest_can_never_claim_hardware_measured_settings() {
+        let mut record = capture();
+        record.acquisition_kind = AcquisitionKind::FileIngest;
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("actual_settings"))
+        );
+
+        let mut unverified = capture();
+        unverified.acquisition_kind = AcquisitionKind::FileIngest;
+        if let Some(actual) = unverified.actual_settings.as_mut() {
+            actual.effective_bit_depth_verified = false;
+        }
+        assert_eq!(
+            unverified.validate(),
+            Err(ContractError::FieldValueMismatch("actual_settings"))
+        );
+
+        let mut record = capture();
+        record.acquisition_kind = AcquisitionKind::FileIngest;
+        record.device = None;
+        record.backend = None;
+        record.requested_settings = None;
+        record.actual_settings = None;
+        record.dimensions_px = None;
+        record.effective_bit_depth = None;
+        record.container_bit_depth = None;
+        record.transfer_function = None;
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn an_effective_bit_depth_can_never_exceed_the_measured_settings() {
+        let mut record = capture();
+        record.effective_bit_depth = Some(BitDepth::Bit16);
+        if let Some(actual) = record.actual_settings.as_mut() {
+            actual.bit_depth_per_channel = BitDepth::Bit8;
+        }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("effective_bit_depth"))
+        );
+        if let Some(actual) = record.actual_settings.as_mut() {
+            actual.bit_depth_per_channel = BitDepth::Bit16;
         }
         assert_eq!(record.validate(), Ok(()));
     }
