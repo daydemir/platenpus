@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::{
-    Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId, Revision,
-    SchemaVersion, Sha256Digest,
+    Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId, RelativeAssetPath,
+    Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -49,15 +49,6 @@ pub enum ReceiptStatus {
     FailedRetryable,
     FailedTerminal,
     Reconciled,
-}
-
-impl ReceiptStatus {
-    pub const fn is_settled(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::FailedTerminal | Self::Reconciled
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -111,7 +102,7 @@ pub struct FieldProjectionPolicy {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportIntentAndReceipt {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -122,7 +113,7 @@ pub struct ExportIntentAndReceipt {
     pub field_projection_policy: FieldProjectionPolicy,
     pub side_selection: SideSelection,
     pub payload_sha256: Sha256Digest,
-    pub retained_payload_path: Option<String>,
+    pub retained_payload_path: Option<RelativeAssetPath>,
     pub status: ReceiptStatus,
     pub remote_id: Option<String>,
     pub field_outcomes: BTreeMap<FieldTarget, FieldOutcome>,

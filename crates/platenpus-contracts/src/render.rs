@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
-    Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, Revision, SchemaVersion,
+    Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, RelativeAssetPath, Revision,
     Sha256Digest,
 };
 
@@ -40,6 +39,57 @@ pub enum DensityFormula {
     RelativeToBase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrBailoutReason {
+    NoIrPlaneOnReflectivePrint,
+    IrPlaneSynthetic,
+    SilverBwDyeAbsorption,
+    GhostCorrelationBelowFloor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserOverrideKind {
+    ProtectRegion,
+    SkipOperation,
+    PinWhiteBalance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorimetricIntent {
+    RelativeColorimetric,
+    Perceptual,
+    AbsoluteColorimetric,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RenderOp {
+    IccTransform { intent: ColorimetricIntent },
+    BeerLambertFade { survival_rgb: [f64; 3] },
+    HdPrintCurve { toe: f64, shoulder: f64 },
+    CrosstalkUnmix,
+}
+
+impl RenderOp {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        let ok = match self {
+            Self::IccTransform { .. } | Self::CrosstalkUnmix => true,
+            Self::BeerLambertFade { survival_rgb } => {
+                survival_rgb.iter().all(|value| (0.0..=1.0).contains(value))
+            }
+            Self::HdPrintCurve { toe, shoulder } => toe.is_finite() && shoulder.is_finite(),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("params"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImmutableOriginalRef {
     pub capture_id: RecordId,
@@ -61,18 +111,45 @@ pub struct FilmPhysics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrRegistration {
     pub applied: bool,
-    pub bailout_reason: Option<String>,
+    pub bailout_reason: Option<IrBailoutReason>,
     pub row_drift_px: f64,
     pub col_drift_px: f64,
     pub ghost_correlation: Option<f64>,
 }
 
+impl IrRegistration {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if !self.row_drift_px.is_finite() || !self.col_drift_px.is_finite() {
+            return Err(ContractError::FieldValueMismatch("ir_registration"));
+        }
+        let coherent = match self.applied {
+            true => self.bailout_reason.is_none() && self.ghost_correlation.is_some(),
+            false => self.bailout_reason.is_some(),
+        };
+        if coherent {
+            Ok(())
+        } else {
+            Err(ContractError::FieldValueMismatch("bailout_reason"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
-    pub op_name: String,
     pub enabled: bool,
-    pub params: Value,
+    #[serde(flatten)]
+    pub op: RenderOp,
     pub model_or_algo_hash: String,
+}
+
+impl Operation {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.op.validate()?;
+        if self.model_or_algo_hash.trim().is_empty() {
+            return Err(ContractError::EmptyField("model_or_algo_hash"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,8 +158,8 @@ pub struct RepairSafety {
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
     pub changed_fraction: f64,
     pub outside_mask_byte_identical: bool,
-    pub user_protected_regions_px: Vec<[f64; 4]>,
-    pub user_overrides: Vec<Value>,
+    pub user_protected_regions_px: Vec<[u32; 4]>,
+    pub user_overrides: Vec<UserOverrideKind>,
 }
 
 impl RepairSafety {
@@ -109,7 +186,7 @@ pub struct OutputArtifacts {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderRepairRecord {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -121,6 +198,7 @@ pub struct RenderRepairRecord {
     pub operations: Vec<Operation>,
     pub repair_safety: RepairSafety,
     pub output_artifacts: OutputArtifacts,
+    pub preview_path: Option<RelativeAssetPath>,
 }
 
 impl RenderRepairRecord {
@@ -129,6 +207,12 @@ impl RenderRepairRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.repair_safety.validate()?;
+        if let Some(registration) = &self.ir_registration {
+            registration.validate()?;
+        }
+        for operation in &self.operations {
+            operation.validate()?;
+        }
         match &self.film_physics {
             Some(physics) => validate_film_physics(physics),
             None => Ok(()),

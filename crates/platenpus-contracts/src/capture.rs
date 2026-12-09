@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use time::OffsetDateTime;
 
 use crate::{
-    BatchId, Contract, ContractError, ProducerVersion, RecordId, Revision, SchemaVersion,
+    BatchId, Contract, ContractError, ProducerVersion, RecordId, RelativeAssetPath, Revision,
     Sha256Digest,
 };
 
@@ -17,12 +18,27 @@ pub enum PhysicalSide {
     Unknown,
 }
 
+impl std::str::FromStr for PhysicalSide {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(serde_json::Value::String(value.to_owned()))
+            .map_err(|_| ContractError::FieldValueMismatch("physical_side"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcquisitionKind {
     DirectOs,
     VendorAssisted,
     FileIngest,
+}
+
+impl AcquisitionKind {
+    pub const fn measures_hardware(self) -> bool {
+        !matches!(self, Self::FileIngest)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -50,90 +66,76 @@ pub enum MediaSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u16", into = "u16")]
-pub enum BitDepth {
-    Bit1,
-    Bit8,
-    Bit10,
-    Bit12,
-    Bit14,
-    Bit16,
+#[serde(rename_all = "snake_case")]
+pub enum ChannelOrder {
+    Rgb,
+    Bgr,
+    Gray,
+    Ir,
+    Unknown,
 }
 
-impl BitDepth {
-    pub const fn bits(self) -> u16 {
-        match self {
-            Self::Bit1 => 1,
-            Self::Bit8 => 8,
-            Self::Bit10 => 10,
-            Self::Bit12 => 12,
-            Self::Bit14 => 14,
-            Self::Bit16 => 16,
+macro_rules! integer_enum {
+    ($name:ident, $int:ty, $name_str:literal, $error:ident, $accessor:ident, [$($variant:ident => $value:literal),+ $(,)?]) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(try_from = $name_str, into = $name_str)]
+        pub enum $name {
+            $($variant),+
         }
-    }
-}
 
-impl From<BitDepth> for u16 {
-    fn from(value: BitDepth) -> Self {
-        value.bits()
-    }
-}
-
-impl TryFrom<u16> for BitDepth {
-    type Error = ContractError;
-
-    fn try_from(bits: u16) -> Result<Self, Self::Error> {
-        match bits {
-            1 => Ok(Self::Bit1),
-            8 => Ok(Self::Bit8),
-            10 => Ok(Self::Bit10),
-            12 => Ok(Self::Bit12),
-            14 => Ok(Self::Bit14),
-            16 => Ok(Self::Bit16),
-            other => Err(ContractError::InvalidBitDepth(other)),
+        impl $name {
+            pub const fn $accessor(self) -> $int {
+                match self {
+                    $(Self::$variant => $value),+
+                }
+            }
         }
-    }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u16", into = "u16")]
-pub enum ContainerBitDepth {
-    Bit1,
-    Bit8,
-    Bit16,
-    Bit32,
-}
-
-impl ContainerBitDepth {
-    pub const fn bits(self) -> u16 {
-        match self {
-            Self::Bit1 => 1,
-            Self::Bit8 => 8,
-            Self::Bit16 => 16,
-            Self::Bit32 => 32,
+        impl From<$name> for $int {
+            fn from(value: $name) -> Self {
+                value.$accessor()
+            }
         }
-    }
-}
 
-impl From<ContainerBitDepth> for u16 {
-    fn from(value: ContainerBitDepth) -> Self {
-        value.bits()
-    }
-}
+        impl TryFrom<$int> for $name {
+            type Error = ContractError;
 
-impl TryFrom<u16> for ContainerBitDepth {
-    type Error = ContractError;
-
-    fn try_from(bits: u16) -> Result<Self, Self::Error> {
-        match bits {
-            1 => Ok(Self::Bit1),
-            8 => Ok(Self::Bit8),
-            16 => Ok(Self::Bit16),
-            32 => Ok(Self::Bit32),
-            other => Err(ContractError::InvalidContainerBitDepth(other)),
+            fn try_from(value: $int) -> Result<Self, Self::Error> {
+                match value {
+                    $($value => Ok(Self::$variant),)+
+                    other => Err(ContractError::$error(other)),
+                }
+            }
         }
-    }
+    };
 }
+
+integer_enum!(BitDepth, u16, "u16", InvalidBitDepth, bits, [
+    Bit1 => 1,
+    Bit8 => 8,
+    Bit10 => 10,
+    Bit12 => 12,
+    Bit14 => 14,
+    Bit16 => 16,
+]);
+
+integer_enum!(ContainerBitDepth, u16, "u16", InvalidContainerBitDepth, bits, [
+    Bit1 => 1,
+    Bit8 => 8,
+    Bit16 => 16,
+    Bit32 => 32,
+]);
+
+integer_enum!(ExifOrientation, u8, "u8", InvalidExifOrientation, code, [
+    Normal => 1,
+    MirrorHorizontal => 2,
+    Rotate180 => 3,
+    MirrorVertical => 4,
+    MirrorHorizontalRotate270 => 5,
+    Rotate90 => 6,
+    MirrorHorizontalRotate90 => 7,
+    Rotate270 => 8,
+]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,58 +161,6 @@ pub enum PlaneRole {
     Gray,
     Ir,
     RawOriginal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub enum ExifOrientation {
-    Normal,
-    MirrorHorizontal,
-    Rotate180,
-    MirrorVertical,
-    MirrorHorizontalRotate270,
-    Rotate90,
-    MirrorHorizontalRotate90,
-    Rotate270,
-}
-
-impl ExifOrientation {
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Normal => 1,
-            Self::MirrorHorizontal => 2,
-            Self::Rotate180 => 3,
-            Self::MirrorVertical => 4,
-            Self::MirrorHorizontalRotate270 => 5,
-            Self::Rotate90 => 6,
-            Self::MirrorHorizontalRotate90 => 7,
-            Self::Rotate270 => 8,
-        }
-    }
-}
-
-impl From<ExifOrientation> for u8 {
-    fn from(value: ExifOrientation) -> Self {
-        value.code()
-    }
-}
-
-impl TryFrom<u8> for ExifOrientation {
-    type Error = ContractError;
-
-    fn try_from(code: u8) -> Result<Self, Self::Error> {
-        match code {
-            1 => Ok(Self::Normal),
-            2 => Ok(Self::MirrorHorizontal),
-            3 => Ok(Self::Rotate180),
-            4 => Ok(Self::MirrorVertical),
-            5 => Ok(Self::MirrorHorizontalRotate270),
-            6 => Ok(Self::Rotate90),
-            7 => Ok(Self::MirrorHorizontalRotate90),
-            8 => Ok(Self::Rotate270),
-            other => Err(ContractError::InvalidExifOrientation(other)),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,10 +196,20 @@ pub struct ActualSettings {
     pub ir_verified_non_synthetic: bool,
 }
 
+impl ActualSettings {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        if !positive(self.dpi_x) || !positive(self.dpi_y) {
+            return Err(ContractError::FieldValueMismatch("actual_settings.dpi"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DimensionsPx {
-    pub width: u32,
-    pub height: u32,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
     pub exif_orientation: ExifOrientation,
 }
 
@@ -259,12 +219,9 @@ impl DimensionsPx {
         height: u32,
         exif_orientation: ExifOrientation,
     ) -> Result<Self, ContractError> {
-        if width == 0 || height == 0 {
-            return Err(ContractError::EmptyField("dimensions_px"));
-        }
         Ok(Self {
-            width,
-            height,
+            width: NonZeroU32::new(width).ok_or(ContractError::EmptyField("dimensions_px"))?,
+            height: NonZeroU32::new(height).ok_or(ContractError::EmptyField("dimensions_px"))?,
             exif_orientation,
         })
     }
@@ -273,15 +230,16 @@ impl DimensionsPx {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelPlane {
     pub role: PlaneRole,
-    pub channel_order: String,
-    pub path: String,
+    pub channel_order: ChannelOrder,
+    pub path: RelativeAssetPath,
+    pub original_filename: String,
     pub sha256: Sha256Digest,
     pub original_raw_sha256: Sha256Digest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureRecord {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -289,15 +247,15 @@ pub struct CaptureRecord {
     pub physical_side: PhysicalSide,
     pub pass_index: u32,
     pub acquisition_kind: AcquisitionKind,
-    pub device: Device,
-    pub backend: Backend,
-    pub requested_settings: RequestedSettings,
-    pub actual_settings: ActualSettings,
-    pub dimensions_px: DimensionsPx,
-    pub effective_bit_depth: BitDepth,
-    pub container_bit_depth: ContainerBitDepth,
-    pub transfer_function: TransferFunction,
-    pub icc_profile_ref: Option<String>,
+    pub device: Option<Device>,
+    pub backend: Option<Backend>,
+    pub requested_settings: Option<RequestedSettings>,
+    pub actual_settings: Option<ActualSettings>,
+    pub dimensions_px: Option<DimensionsPx>,
+    pub effective_bit_depth: Option<BitDepth>,
+    pub container_bit_depth: Option<ContainerBitDepth>,
+    pub transfer_function: Option<TransferFunction>,
+    pub icc_profile_ref: Option<RelativeAssetPath>,
     pub black_level_ref: Option<Vec<f64>>,
     pub white_level_ref: Option<Vec<f64>>,
     pub channel_planes: Vec<ChannelPlane>,
@@ -316,6 +274,21 @@ impl CaptureRecord {
         }
         if self.channel_planes.is_empty() {
             return Err(ContractError::EmptyField("channel_planes"));
+        }
+        if self.acquisition_kind.measures_hardware()
+            && (self.device.is_none()
+                || self.backend.is_none()
+                || self.requested_settings.is_none()
+                || self.actual_settings.is_none()
+                || self.dimensions_px.is_none()
+                || self.effective_bit_depth.is_none()
+                || self.container_bit_depth.is_none()
+                || self.transfer_function.is_none())
+        {
+            return Err(ContractError::FieldValueMismatch("acquisition_kind"));
+        }
+        if let Some(actual) = &self.actual_settings {
+            actual.validate()?;
         }
         Ok(())
     }

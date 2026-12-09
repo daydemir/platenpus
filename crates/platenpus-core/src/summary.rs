@@ -1,88 +1,57 @@
-use platenpus_contracts::AssertionState;
-use std::collections::BTreeMap;
+use platenpus_contracts::{AssertionState, BackStatus, LogicalItemId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::{ArchiveSummary, LedgerRecord, fsx};
+use crate::{ArchiveSummary, LedgerEntry, LedgerRecord, fsx};
 
-fn state_key(state: AssertionState) -> &'static str {
-    match state {
-        AssertionState::Suggested => "suggested",
-        AssertionState::Confirmed => "confirmed",
-        AssertionState::Rejected => "rejected",
-    }
-}
-
-fn status_key(status: platenpus_contracts::ReceiptStatus) -> &'static str {
-    use platenpus_contracts::ReceiptStatus::*;
-    match status {
-        Queued => "queued",
-        Submitted => "submitted",
-        Succeeded => "succeeded",
-        UncertainLostAck => "uncertain_lost_ack",
-        FailedRetryable => "failed_retryable",
-        FailedTerminal => "failed_terminal",
-        Reconciled => "reconciled",
-    }
-}
-
-pub fn summarize(root: &Path, records: &[LedgerRecord]) -> ArchiveSummary {
-    let mut capture_count = 0usize;
-    let mut assertions = BTreeMap::new();
-    let mut receipts = BTreeMap::new();
-    let mut revisions: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    let mut preserved_blank_backs = 0usize;
-    for record in records {
-        match record {
-            LedgerRecord::Capture(_) => capture_count += 1,
+pub fn summarize(root: &Path, entries: &[LedgerEntry]) -> ArchiveSummary {
+    let mut captures = 0usize;
+    let mut logical_items: BTreeSet<LogicalItemId> = BTreeSet::new();
+    let mut assertions: BTreeMap<AssertionState, usize> = BTreeMap::new();
+    let mut receipts: BTreeMap<platenpus_contracts::ReceiptStatus, usize> = BTreeMap::new();
+    let mut revisions: BTreeMap<LogicalItemId, Vec<u32>> = BTreeMap::new();
+    let mut preserved_blank_backs: BTreeSet<LogicalItemId> = BTreeSet::new();
+    for entry in entries {
+        match &entry.record {
+            LedgerRecord::Capture(_) => captures += 1,
             LedgerRecord::Geometry(geometry) => {
-                let item = geometry.logical_item_id.as_str().to_owned();
+                let item = geometry.logical_item_id.clone();
                 revisions
-                    .entry(item)
+                    .entry(item.clone())
                     .or_default()
                     .push(geometry.revision.get());
-                if geometry.back_association.blank_back_detected {
-                    preserved_blank_backs += 1;
+                logical_items.insert(item.clone());
+                if geometry.back_association.status == BackStatus::PairedBlank
+                    && geometry.back_association.blank_back_detected
+                {
+                    preserved_blank_backs.insert(item);
                 }
             }
             LedgerRecord::Assertion(assertion) => {
-                *assertions
-                    .entry(state_key(assertion.state).to_owned())
-                    .or_insert(0) += 1;
+                *assertions.entry(assertion.state).or_insert(0) += 1;
+                logical_items.insert(assertion.logical_item_id.clone());
+            }
+            LedgerRecord::Render(render) => {
+                logical_items.insert(render.logical_item_id.clone());
             }
             LedgerRecord::Export(receipt) => {
-                *receipts
-                    .entry(status_key(receipt.status).to_owned())
-                    .or_insert(0) += 1;
+                *receipts.entry(receipt.status).or_insert(0) += 1;
+                logical_items.insert(receipt.logical_item_id.clone());
             }
-            LedgerRecord::Render(_) | LedgerRecord::Evaluation(_) => {}
+            LedgerRecord::Evaluation(_) => {}
         }
     }
     for values in revisions.values_mut() {
         values.sort_unstable();
     }
     ArchiveSummary {
-        archive_root: root.to_string_lossy().into_owned(),
-        capture_count,
-        logical_item_count: revisions.len(),
-        logical_item_ids: revisions.keys().cloned().collect(),
+        archive_root: fsx::archive_root(root),
+        capture_count: captures,
+        logical_item_count: logical_items.len(),
+        logical_item_ids: logical_items.into_iter().collect(),
         assertions_by_state: assertions,
         export_receipts_by_status: receipts,
         geometry_revisions_by_item: revisions,
-        preserved_blank_backs,
+        preserved_blank_backs: preserved_blank_backs.len(),
     }
-}
-
-pub fn raw_files(root: &Path) -> Result<Vec<std::path::PathBuf>, crate::CoreError> {
-    let dir = fsx::raw_dir(root);
-    let mut paths: Vec<_> = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(source) => return Err(crate::CoreError::io(&dir, source)),
-    };
-    paths.sort();
-    Ok(paths)
 }

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
 pub enum ContractError {
     #[error("field must not be empty: {0}")]
     EmptyField(&'static str),
@@ -20,27 +22,22 @@ pub enum ContractError {
     InvalidBaseTransmittance,
     #[error("epsilon must be finite and greater than zero")]
     InvalidEpsilon,
-    #[error("density is not finite")]
-    NonFiniteDensity,
     #[error("revision must be at least 1")]
     InvalidRevision,
-    #[error("unknown schema version: {0}")]
-    InvalidSchemaVersion(String),
-    #[error("schema version mismatch: expected {expected}, found {found}")]
-    SchemaMismatch {
-        expected: SchemaVersion,
-        found: SchemaVersion,
-    },
+    #[error("timestamp must be RFC 3339 UTC: {0}")]
+    InvalidTimestamp(String),
+    #[error("asset path must stay inside the archive root: {0}")]
+    InvalidRelativePath(String),
+    #[error("git sha must be 7 to 40 lowercase hex characters")]
+    InvalidGitSha,
+    #[error("schema version mismatch: expected {expected:?}, found {found:?}")]
+    SchemaMismatch { expected: Contract, found: Contract },
     #[error("value does not match field {0}")]
     FieldValueMismatch(&'static str),
-    #[error("precision does not match EDTF value")]
-    PrecisionMismatch,
-    #[error("expected literal {0}")]
-    UnexpectedLiteral(&'static str),
 }
 
 macro_rules! string_newtype {
-    ($name:ident, $field:literal) => {
+    ($name:ident, $field:literal, $validate:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
@@ -51,6 +48,8 @@ macro_rules! string_newtype {
                 if value.trim().is_empty() {
                     return Err(ContractError::EmptyField($field));
                 }
+                let validate: fn(&str) -> Result<(), ContractError> = $validate;
+                validate(&value)?;
                 Ok(Self(value))
             }
 
@@ -62,6 +61,14 @@ macro_rules! string_newtype {
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(&self.0)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = ContractError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::new(value)
             }
         }
 
@@ -81,10 +88,11 @@ macro_rules! string_newtype {
     };
 }
 
-string_newtype!(RecordId, "id");
-string_newtype!(LogicalItemId, "logical_item_id");
-string_newtype!(BatchId, "batch_id");
-string_newtype!(ProducerVersion, "producer_version");
+string_newtype!(RecordId, "id", |_| Ok(()));
+string_newtype!(LogicalItemId, "logical_item_id", |_| Ok(()));
+string_newtype!(BatchId, "batch_id", |_| Ok(()));
+string_newtype!(ProducerVersion, "producer_version", |_| Ok(()));
+string_newtype!(PersonId, "local_person_id", |_| Ok(()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
@@ -98,7 +106,7 @@ impl Revision {
         Ok(Self(value))
     }
 
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -134,68 +142,44 @@ pub enum Contract {
 }
 
 impl Contract {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::CaptureV1 => "capture.v1",
-            Self::ItemGeometryV1 => "item_geometry.v1",
-            Self::RenderRepairV1 => "render_repair.v1",
-            Self::AssertionV1 => "assertion.v1",
-            Self::ExportReceiptV1 => "export_receipt.v1",
-            Self::EvaluationRunV1 => "evaluation_run.v1",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct SchemaVersion(Contract);
-
-impl SchemaVersion {
-    pub const fn of(contract: Contract) -> Self {
-        Self(contract)
-    }
-
-    pub const fn contract(self) -> Contract {
-        self.0
-    }
-
-    pub fn ensure(self, expected: Contract) -> Result<Self, ContractError> {
-        if self.0 == expected {
+    pub fn ensure(self, expected: Self) -> Result<Self, ContractError> {
+        if self == expected {
             Ok(self)
         } else {
             Err(ContractError::SchemaMismatch {
-                expected: Self::of(expected),
+                expected,
                 found: self,
             })
         }
     }
 }
 
-impl std::fmt::Display for SchemaVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.id())
+string_newtype!(RelativeAssetPath, "path", |value| {
+    let components: Vec<Component> = Path::new(value).components().collect();
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(ContractError::InvalidRelativePath(value.to_owned()));
     }
-}
+    Ok(())
+});
 
-impl TryFrom<String> for SchemaVersion {
-    type Error = ContractError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let contract = match value.as_str() {
-            "capture.v1" => Contract::CaptureV1,
-            "item_geometry.v1" => Contract::ItemGeometryV1,
-            "render_repair.v1" => Contract::RenderRepairV1,
-            "assertion.v1" => Contract::AssertionV1,
-            "export_receipt.v1" => Contract::ExportReceiptV1,
-            "evaluation_run.v1" => Contract::EvaluationRunV1,
-            other => return Err(ContractError::InvalidSchemaVersion(other.to_owned())),
-        };
-        Ok(Self(contract))
+string_newtype!(GitSha, "git_sha", |value| {
+    let valid = (7..=40).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidGitSha)
     }
-}
+});
 
-impl From<SchemaVersion> for String {
-    fn from(value: SchemaVersion) -> Self {
-        value.0.id().to_owned()
+impl RelativeAssetPath {
+    pub fn to_path_buf(&self) -> PathBuf {
+        PathBuf::from(self.as_str())
     }
 }

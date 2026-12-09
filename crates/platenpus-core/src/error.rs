@@ -11,8 +11,21 @@ pub enum CoreError {
     DirtyArchive(PathBuf),
     #[error("immutable asset already exists: {0}")]
     AssetExists(PathBuf),
-    #[error("unknown ledger schema version: {0}")]
-    UnknownSchema(String),
+    #[error("capture id already recorded: {0}")]
+    DuplicateCaptureId(String),
+    #[error("unknown archived contract: {0}")]
+    UnknownContract(String),
+    #[error("ledger line {line} is corrupt: {source}")]
+    CorruptLedger {
+        line: usize,
+        source: serde_json::Error,
+    },
+    #[error("ledger line {0} is empty")]
+    EmptyLedgerLine(usize),
+    #[error("ledger hash chain mismatch at record: {0}")]
+    ChainMismatch(String),
+    #[error("path is not valid UTF-8: {0}")]
+    NonUtf8Path(PathBuf),
     #[error("contract error: {0}")]
     Contract(#[from] ContractError),
     #[error("json error: {0}")]

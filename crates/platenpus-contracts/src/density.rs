@@ -14,13 +14,7 @@ pub fn relative_optical_density(
     if !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(ContractError::InvalidEpsilon);
     }
-    let ratio = transmittance.max(epsilon) / base_transmittance;
-    let density = -ratio.log10();
-    if density.is_finite() {
-        Ok(density)
-    } else {
-        Err(ContractError::NonFiniteDensity)
-    }
+    Ok(-(transmittance.max(epsilon) / base_transmittance).log10())
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, CoordinateSpace, EdtfDate, EdtfPrecision, LogicalItemId,
-    ProducerVersion, RecordId, Revision, SchemaVersion,
+    Contract, ContractError, CoordinateSpace, EdtfDate, LogicalItemId, PersonId, ProducerVersion,
+    RecordId, Revision,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -51,50 +51,11 @@ pub enum AssertionState {
     Rejected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct PersonId(String);
-
-impl PersonId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
-        let value = value.into();
-        if value.trim().is_empty() {
-            return Err(ContractError::EmptyField("local_person_id"));
-        }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for PersonId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl TryFrom<String> for PersonId {
-    type Error = ContractError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<PersonId> for String {
-    fn from(value: PersonId) -> Self {
-        value.0
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AssertionValue {
     Date {
         edtf: EdtfDate,
-        precision: EdtfPrecision,
         human_label: String,
     },
     Place {
@@ -115,6 +76,14 @@ pub enum AssertionValue {
     },
 }
 
+fn finite_lat(lat: f64) -> bool {
+    lat.is_finite() && (-90.0..=90.0).contains(&lat)
+}
+
+fn finite_lon(lon: f64) -> bool {
+    lon.is_finite() && (-180.0..=180.0).contains(&lon)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub side: EvidenceSide,
@@ -133,7 +102,7 @@ pub struct Provenance {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssertionRecord {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -158,8 +127,7 @@ impl AssertionRecord {
         }
         self.field_name.accepts(&self.value)?;
         match (self.state, self.superseded_revision) {
-            (AssertionState::Confirmed, None) => Ok(()),
-            (AssertionState::Suggested, None) => Ok(()),
+            (AssertionState::Confirmed | AssertionState::Suggested, None) => Ok(()),
             (_, Some(previous)) if previous.get() < self.revision.get() => Ok(()),
             _ => Err(ContractError::FieldValueMismatch("superseded_revision")),
         }
@@ -183,15 +151,26 @@ impl FieldName {
         let ok = match (self, value) {
             (
                 Self::ExposureDateEdtf | Self::LabProcessingDateEdtf,
-                AssertionValue::Date {
-                    edtf, precision, ..
-                },
-            ) => edtf.precision() == *precision,
+                AssertionValue::Date { edtf, human_label },
+            ) => !edtf.as_str().is_empty() && !human_label.trim().is_empty(),
             (
-                Self::DepictedPlace
-                | Self::BackAddressText
-                | Self::CaptionText
-                | Self::FilmStockNote,
+                Self::DepictedPlace,
+                AssertionValue::Place {
+                    place_label,
+                    lat,
+                    lon,
+                    uncertainty_radius_m,
+                    ..
+                },
+            ) => {
+                !place_label.trim().is_empty()
+                    && finite_lat(*lat)
+                    && finite_lon(*lon)
+                    && uncertainty_radius_m.is_finite()
+                    && *uncertainty_radius_m >= 0.0
+            }
+            (
+                Self::BackAddressText | Self::CaptionText | Self::FilmStockNote,
                 AssertionValue::Text { text },
             ) => !text.trim().is_empty(),
             (Self::PersonIdentity, AssertionValue::Person { display_name, .. }) => {
@@ -204,5 +183,121 @@ impl FieldName {
         } else {
             Err(ContractError::FieldValueMismatch("value"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(field_name: FieldName, value: AssertionValue) -> AssertionRecord {
+        AssertionRecord {
+            schema_version: AssertionRecord::SCHEMA,
+            id: RecordId::new("asrt").unwrap(),
+            revision: Revision::new(1).unwrap(),
+            producer_version: ProducerVersion::new("test/1").unwrap(),
+            logical_item_id: LogicalItemId::new("item_P1").unwrap(),
+            subject_kind: SubjectKind::Item,
+            field_name,
+            value,
+            evidence: None,
+            provenance: Provenance {
+                asserted_by: AssertedBy::User,
+                model_id: None,
+                confidence: 1.0,
+            },
+            state: AssertionState::Confirmed,
+            superseded_revision: None,
+            conflicts_with_assertion_ids: vec![],
+        }
+    }
+
+    fn place(label: &str, lat: f64, lon: f64, radius: f64) -> AssertionValue {
+        AssertionValue::Place {
+            place_label: label.to_owned(),
+            lat,
+            lon,
+            uncertainty_radius_m: radius,
+            iptc_hierarchy: vec!["Turkey".to_owned()],
+        }
+    }
+
+    #[test]
+    fn every_assertion_variant_maps_to_exactly_one_field() {
+        let cases = [
+            (
+                FieldName::ExposureDateEdtf,
+                AssertionValue::Date {
+                    edtf: EdtfDate::parse("1986-22").unwrap(),
+                    human_label: "Summer 1986".to_owned(),
+                },
+            ),
+            (
+                FieldName::DepictedPlace,
+                place("Bodrum", 37.03, 27.43, 250.0),
+            ),
+            (
+                FieldName::PersonIdentity,
+                AssertionValue::Person {
+                    local_person_id: PersonId::new("person_ali").unwrap(),
+                    display_name: "Ali".to_owned(),
+                    box_px: [0.0; 4],
+                    coordinate_space: CoordinateSpace::CanonicalOriented,
+                },
+            ),
+            (
+                FieldName::CaptionText,
+                AssertionValue::Text {
+                    text: "Summer".to_owned(),
+                },
+            ),
+        ];
+        for (field, value) in cases {
+            assert_eq!(record(field, value).validate(), Ok(()), "{field:?}");
+        }
+        assert_eq!(
+            record(
+                FieldName::DepictedPlace,
+                AssertionValue::Text {
+                    text: "Bodrum".to_owned()
+                }
+            )
+            .validate(),
+            Err(ContractError::FieldValueMismatch("value"))
+        );
+    }
+
+    #[test]
+    fn depicted_place_rejects_bad_geometry() {
+        for bad in [
+            place("", 37.03, 27.43, 250.0),
+            place("Bodrum", 91.0, 27.43, 250.0),
+            place("Bodrum", 37.03, -181.0, 250.0),
+            place("Bodrum", 37.03, 27.43, -1.0),
+            place("Bodrum", f64::NAN, 27.43, 1.0),
+        ] {
+            assert_eq!(
+                record(FieldName::DepictedPlace, bad).validate(),
+                Err(ContractError::FieldValueMismatch("value"))
+            );
+        }
+    }
+
+    #[test]
+    fn date_values_carry_no_duplicate_precision() {
+        let record = record(
+            FieldName::ExposureDateEdtf,
+            AssertionValue::Date {
+                edtf: EdtfDate::parse("1986-22").unwrap(),
+                human_label: "Summer 1986".to_owned(),
+            },
+        );
+        let value = serde_json::to_value(&record).unwrap()["value"].clone();
+        assert_eq!(value["kind"], "date");
+        assert!(value.get("precision").is_none());
+        assert_eq!(
+            serde_json::from_value::<AssertionValue>(value).unwrap(),
+            record.value
+        );
     }
 }

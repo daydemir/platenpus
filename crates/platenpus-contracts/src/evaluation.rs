@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::{Contract, ContractError, ProducerVersion, RecordId, Revision, SchemaVersion};
+use crate::{Contract, ContractError, GitSha, ProducerVersion, RecordId, Revision, Sha256Digest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ClimbName {
@@ -54,12 +53,64 @@ pub enum Decision {
     StopBudgetOrPlateau,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateName {
+    PrimaryMetricNonRegression,
+    NoSealedSplitLeak,
+    ByteExactInvariance,
+    DeterministicRerun,
+    CostUnderBudget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum EvalGateResult {
+    #[serde(rename = "pass")]
+    Pass,
+    #[serde(rename = "fail")]
+    Fail,
+    #[serde(rename = "not_measured")]
+    NotMeasured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EvalStratumScore {
+    pub point_estimate: f64,
+    pub sample_count: u32,
+}
+
+impl EvalStratumScore {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if !self.point_estimate.is_finite() || self.sample_count == 0 {
+            return Err(ContractError::FieldValueMismatch("per_stratum"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEnvironment {
+    pub os: String,
+    pub os_version: String,
+    pub cpu: String,
+    pub memory_bytes: u64,
+}
+
+impl HostEnvironment {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.os.trim().is_empty() || self.cpu.trim().is_empty() {
+            return Err(ContractError::EmptyField("host_environment"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scores {
     pub point_estimate: f64,
     pub ci95_low: f64,
     pub ci95_high: f64,
-    pub per_stratum: Option<BTreeMap<String, Value>>,
+    pub per_stratum: Option<BTreeMap<String, EvalStratumScore>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,7 +121,7 @@ pub struct CostAndTime {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvaluationRunRecord {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -78,11 +129,12 @@ pub struct EvaluationRunRecord {
     pub corpus_id: String,
     pub split: CorpusSplit,
     pub baseline_id: String,
-    pub candidate_git_sha: String,
-    pub hardware_and_os_env: Option<Value>,
+    pub candidate_git_sha: GitSha,
+    pub artifact_sha256: Sha256Digest,
+    pub host_environment: Option<HostEnvironment>,
     pub hypothesis: String,
     pub preregistered_primary_metric: String,
-    pub gates: Value,
+    pub gates: BTreeMap<GateName, EvalGateResult>,
     pub missing_cells: Vec<String>,
     pub random_seed: Option<u64>,
     pub sample_unit: SampleUnit,
@@ -97,14 +149,23 @@ impl EvaluationRunRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         let scores = &self.scores;
-        let ordered =
-            scores.ci95_low <= scores.point_estimate && scores.point_estimate <= scores.ci95_high;
-        if !ordered || !scores.ci95_low.is_finite() || !scores.ci95_high.is_finite() {
+        if !scores.point_estimate.is_finite()
+            || !scores.ci95_low.is_finite()
+            || !scores.ci95_high.is_finite()
+            || scores.ci95_low > scores.point_estimate
+            || scores.point_estimate > scores.ci95_high
+        {
             return Err(ContractError::FieldValueMismatch("scores"));
         }
         if self.hypothesis.trim().is_empty() || self.preregistered_primary_metric.trim().is_empty()
         {
             return Err(ContractError::EmptyField("hypothesis"));
+        }
+        if let Some(host) = &self.host_environment {
+            host.validate()?;
+        }
+        for score in self.scores.per_stratum.iter().flatten().map(|(_, v)| v) {
+            score.validate()?;
         }
         Ok(())
     }

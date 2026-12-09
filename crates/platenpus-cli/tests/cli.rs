@@ -19,28 +19,58 @@ impl Workspace {
         Self { root }
     }
 
-    fn run(&self, args: &[&str]) -> (bool, Value) {
+    fn run(&self, args: &[&str]) -> (bool, Value, Value) {
         let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
             .arg("--root")
             .arg(&self.root)
             .args(args)
             .output()
             .expect("run platenpus");
-        assert!(
-            output.status.success() || !output.stderr.is_empty(),
-            "command must report failures on stderr: {args:?}"
-        );
-        (output.status.success(), stdout_value(&output.stdout))
+        let stdout = stdout_value(&output.stdout);
+        let stderr = stdout_value(&output.stderr);
+        (output.status.success(), stdout, stderr)
     }
 
     fn ok(&self, args: &[&str]) -> Value {
-        let (success, value) = self.run(args);
-        assert!(success, "command failed: {args:?} -> {value}");
+        let (success, value, stderr) = self.run(args);
+        assert!(success, "command failed: {args:?} -> {value} / {stderr}");
         value
+    }
+
+    fn fails(&self, args: &[&str]) -> Value {
+        let (success, _, stderr) = self.run(args);
+        assert!(!success, "command should fail: {args:?}");
+        assert!(
+            stderr.get("error").and_then(Value::as_str).is_some(),
+            "stderr must be structured JSON: {stderr}"
+        );
+        stderr
     }
 
     fn archive(&self) -> PathBuf {
         self.root.join("archive")
+    }
+
+    fn raw_file_count(&self) -> usize {
+        std::fs::read_dir(self.archive().join("raw"))
+            .expect("raw dir")
+            .count()
+    }
+
+    fn ingest_args<'a>(&'a self, source: &'a str, capture_id: &'a str) -> Vec<&'a str> {
+        vec![
+            "ingest",
+            "--source",
+            source,
+            "--capture-id",
+            capture_id,
+            "--batch-id",
+            "batch_it",
+            "--side",
+            "front",
+            "--captured-at",
+            "2026-12-09T07:00:00Z",
+        ]
     }
 }
 
@@ -51,11 +81,15 @@ impl Drop for Workspace {
 }
 
 fn stdout_value(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap_or(Value::Null)
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        Value::Null
+    } else {
+        serde_json::from_slice(bytes).expect("structured JSON")
+    }
 }
 
 fn count(map: &Value, key: &str) -> u64 {
-    map.get(key).and_then(Value::as_u64).unwrap_or(0)
+    map.get(key).and_then(Value::as_u64).expect("numeric key")
 }
 
 fn assert_clean_workspace(root: &Path) {
@@ -66,41 +100,21 @@ fn assert_clean_workspace(root: &Path) {
 }
 
 #[test]
-fn demo_box_verifies_and_summarizes() {
-    let workspace = Workspace::new("demo");
-    workspace.ok(&["init"]);
-    let report = workspace.ok(&["demo-box"]);
+fn init_status_and_verify_round_trip() {
+    let workspace = Workspace::new("roundtrip");
+    let summary = workspace.ok(&["init"]);
+    assert_eq!(count(&summary, "capture_count"), 0);
+    let report = workspace.ok(&["verify"]);
     assert_eq!(report["ok"], Value::Bool(true));
-    assert_eq!(count(&report, "records_checked"), 14);
-    assert_eq!(count(&report, "assets_checked"), 2);
-    assert_eq!(count(&report, "logical_items_checked"), 3);
     assert_eq!(report["issues"], Value::Array(vec![]));
-
-    let status = workspace.ok(&["status"]);
-    assert_eq!(count(&status, "capture_count"), 2);
-    assert_eq!(count(&status, "logical_item_count"), 3);
-    assert_eq!(count(&status, "preserved_blank_backs"), 1);
-    assert_eq!(count(&status["assertions_by_state"], "rejected"), 1);
-    assert_eq!(count(&status["assertions_by_state"], "suggested"), 1);
-    assert_eq!(count(&status["assertions_by_state"], "confirmed"), 3);
-    assert_eq!(
-        count(&status["export_receipts_by_status"], "uncertain_lost_ack"),
-        1
-    );
-    assert_eq!(count(&status["export_receipts_by_status"], "reconciled"), 1);
-    assert_eq!(
-        status["geometry_revisions_by_item"]["item_P2"],
-        Value::Array(vec![Value::from(1), Value::from(2)])
-    );
     assert_clean_workspace(&workspace.root);
-    assert!(workspace.archive().join("raw/cap_front_01.tif").is_file());
-    assert!(workspace.archive().join("raw/cap_back_01.tif").is_file());
+    assert!(workspace.archive().join("manifest.json").is_file());
+    workspace.fails(&["init"]);
 }
 
 #[test]
 fn density_matches_film_physics() {
     let workspace = Workspace::new("density");
-    workspace.ok(&["init"]);
     let one = workspace.ok(&[
         "density",
         "--transmittance",
@@ -108,7 +122,7 @@ fn density_matches_film_physics() {
         "--base-transmittance",
         "0.87",
     ]);
-    let density = one["relative_optical_density"].as_f64().unwrap_or(f64::NAN);
+    let density = one["relative_optical_density"].as_f64().expect("density");
     assert!((density - 1.0).abs() < 1e-9);
     assert_eq!(one["epsilon"], serde_json::json!(1e-6));
     let clear = workspace.ok(&[
@@ -119,104 +133,101 @@ fn density_matches_film_physics() {
         "0.5",
     ]);
     assert_eq!(clear["relative_optical_density"], serde_json::json!(0.0));
-    let (success, _) = workspace.run(&[
+    workspace.fails(&[
         "density",
         "--transmittance",
         "0.5",
         "--base-transmittance",
         "0",
     ]);
-    assert!(!success);
+}
+
+fn scan(workspace: &Workspace, directory: &str, bytes: &[u8]) -> String {
+    let dir = workspace.root.join(directory);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("scan.tif");
+    std::fs::write(&path, bytes).expect("source");
+    path.to_string_lossy().into_owned()
 }
 
 #[test]
-fn tampered_asset_fails_verification() {
-    let workspace = Workspace::new("tamper");
-    workspace.ok(&["init"]);
-    workspace.ok(&["demo-box"]);
-    let back = workspace.archive().join("raw/cap_back_01.tif");
-    let mut bytes = std::fs::read(&back).expect("read back");
-    bytes.push(0);
-    std::fs::write(&back, bytes).expect("tamper");
-
-    let (success, report) = workspace.run(&["verify"]);
-    assert!(!success);
-    assert_eq!(report["ok"], Value::Bool(false));
-    let issues = report["issues"].as_array().cloned().unwrap_or_default();
-    assert_eq!(issues.len(), 1);
-    assert!(
-        issues[0]["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("hash mismatch")
-    );
-    workspace.ok(&["status"]);
-}
-
-#[test]
-fn verify_reports_hash_mismatch_without_exiting_clean() {
-    let workspace = Workspace::new("mismatch");
-    workspace.ok(&["init"]);
-    workspace.ok(&["demo-box"]);
-    let front = workspace.archive().join("raw/cap_front_01.tif");
-    std::fs::write(&front, b"tampered").expect("tamper");
-    let (success, report) = workspace.run(&["verify"]);
-    assert!(!success);
-    assert_eq!(report["ok"], Value::Bool(false));
-    assert_eq!(count(&report, "records_checked"), 14);
-    let (success, _) = workspace.run(&["verify"]);
-    assert!(!success);
-    std::fs::remove_file(workspace.archive().join("raw/cap_front_01.tif")).expect("remove");
-    let (success, missing) = workspace.run(&["verify"]);
-    assert!(!success);
-    assert_eq!(missing["ok"], Value::Bool(false));
-    let issue = missing["issues"][0]["detail"].as_str().unwrap_or_default();
-    assert!(issue.contains("asset missing"));
-}
-
-#[test]
-fn init_rejects_dirty_and_duplicate_state() {
-    let workspace = Workspace::new("init");
-    workspace.ok(&["init"]);
-    let (success, _) = workspace.run(&["init"]);
-    assert!(!success);
-    let dirty = Workspace::new("dirty");
-    std::fs::create_dir_all(dirty.root.join("archive/raw")).expect("raw");
-    std::fs::write(dirty.root.join("archive/stray.txt"), b"x").expect("stray");
-    let (success, _) = dirty.run(&["init"]);
-    assert!(!success);
-    let missing = Workspace::new("missing");
-    let (success, _) = missing.run(&["status"]);
-    assert!(!success);
-}
-
-#[test]
-fn ingest_hashes_bytes_and_verifies() {
+fn ingest_is_content_addressed_and_rejects_duplicates() {
     let workspace = Workspace::new("ingest");
     workspace.ok(&["init"]);
-    let source = workspace.root.join("scan.tif");
-    std::fs::write(&source, b"deterministic-source-bytes").expect("source");
-    let receipt = workspace.ok(&[
+    let first_source = scan(&workspace, "dir_a", b"deterministic-source-bytes-a");
+    let receipt = workspace.ok(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    assert!(
+        receipt["sha256"]
+            .as_str()
+            .expect("digest")
+            .starts_with("sha256:")
+    );
+    assert_eq!(receipt["original_filename"], "scan.tif");
+    assert!(receipt["path"].as_str().expect("path").starts_with("raw/"));
+    assert_eq!(receipt["record"]["acquisition_kind"], "file_ingest");
+    assert!(receipt["record"]["dimensions_px"].is_null());
+    assert!(receipt["record"]["actual_settings"].is_null());
+
+    let twin = workspace
+        .ok(&workspace.ingest_args(&scan(&workspace, "dir_b", b"other-bytes"), "cap_ingest_02"));
+    assert_ne!(twin["path"], receipt["path"]);
+    assert_eq!(twin["original_filename"], receipt["original_filename"]);
+    assert_eq!(workspace.raw_file_count(), 2);
+    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    workspace.fails(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    assert_eq!(workspace.raw_file_count(), 2);
+}
+
+#[test]
+fn bad_timestamp_and_missing_provenance_write_nothing() {
+    let workspace = Workspace::new("reject");
+    workspace.ok(&["init"]);
+    let source = scan(&workspace, "incoming", b"payload");
+    workspace.fails(&[
         "ingest",
         "--source",
-        source.to_str().unwrap_or_default(),
+        &source,
+        "--capture-id",
+        "cap_ingest_01",
+        "--batch-id",
+        "batch_it",
+        "--side",
+        "front",
+        "--captured-at",
+        "yesterday",
+    ]);
+    workspace.fails(&[
+        "ingest",
+        "--source",
+        &source,
         "--capture-id",
         "cap_ingest_01",
     ]);
-    let digest = receipt["sha256"].as_str().unwrap_or_default();
-    assert!(digest.starts_with("sha256:"));
-    assert_eq!(digest.len(), 71);
-    assert!(workspace.archive().join("raw/scan.tif").is_file());
-    let report = workspace.ok(&["verify"]);
-    assert_eq!(report["ok"], Value::Bool(true));
-    let status = workspace.ok(&["status"]);
-    assert_eq!(count(&status, "capture_count"), 1);
-    let (success, _) = workspace.run(&[
-        "ingest",
-        "--source",
-        source.to_str().unwrap_or_default(),
-        "--capture-id",
-        "cap_ingest_01",
-    ]);
+    assert!(workspace.raw_file_count() == 0);
+    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn tampered_asset_and_ledger_both_fail_verification() {
+    let workspace = Workspace::new("tamper");
+    workspace.ok(&["init"]);
+    let source = scan(&workspace, "incoming", b"asset-bytes");
+    let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
+    let asset = workspace
+        .archive()
+        .join(receipt["path"].as_str().expect("path"));
+    let mut bytes = std::fs::read(&asset).expect("read");
+    bytes.push(0);
+    std::fs::write(&asset, bytes).expect("tamper");
+    let (success, report, _) = workspace.run(&["verify"]);
     assert!(!success);
+    assert_eq!(report["issues"][0]["kind"]["kind"], "asset_hash_mismatch");
+
+    let ledger = workspace.archive().join("ledger.jsonl");
+    let text = std::fs::read_to_string(&ledger).expect("ledger");
+    std::fs::write(&ledger, text.replace("cap_ingest_01", "cap_ingest_09")).expect("tamper");
+    let (success, report, _) = workspace.run(&["verify"]);
+    assert!(!success);
+    assert_eq!(report["issues"][0]["kind"]["kind"], "chain_mismatch");
 }

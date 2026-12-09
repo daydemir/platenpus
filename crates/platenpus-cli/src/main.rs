@@ -1,11 +1,17 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::{Parser, Subcommand};
-use platenpus_contracts::relative_optical_density;
-use platenpus_core::{ArchiveStore, IngestRequest};
+use clap::{Parser, Subcommand, value_parser};
+use platenpus_contracts::{
+    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, relative_optical_density,
+};
+use platenpus_core::{IngestRequest, ingest_file, init, status, verify};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Parser)]
 #[command(
@@ -22,22 +28,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Initialize an empty immutable archive at --root")]
     Init,
+    #[command(about = "Ingest one file into the archive under a content address")]
     Ingest {
-        #[arg(long)]
+        #[arg(long, value_name = "FILE")]
         source: PathBuf,
-        #[arg(long)]
-        capture_id: String,
-        #[arg(long, default_value = "batch_manual_001")]
-        batch_id: String,
-        #[arg(long, default_value = "platenpus-cli/0.1.0")]
-        producer_version: String,
-        #[arg(long, default_value = "2026-12-08T00:00:00Z")]
-        captured_at_utc: String,
+        #[arg(long, value_parser = value_parser!(RecordId))]
+        capture_id: RecordId,
+        #[arg(long, value_parser = value_parser!(BatchId))]
+        batch_id: BatchId,
+        #[arg(long, value_parser = value_parser!(PhysicalSide), value_name = "SIDE")]
+        side: PhysicalSide,
+        #[arg(long, value_parser = parse_timestamp, value_name = "RFC3339")]
+        captured_at: OffsetDateTime,
     },
-    DemoBox,
+    #[command(about = "Verify ledger hash chain, manifest and every asset")]
     Verify,
+    #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
+    #[command(about = "Compute relative optical density -log10(max(T, eps) / T_b)")]
     Density {
         #[arg(long)]
         transmittance: f64,
@@ -46,6 +56,11 @@ enum Command {
         #[arg(long, default_value_t = 1e-6)]
         epsilon: f64,
     },
+}
+
+fn parse_timestamp(text: &str) -> Result<OffsetDateTime, ContractError> {
+    OffsetDateTime::parse(text, &Rfc3339)
+        .map_err(|_| ContractError::InvalidTimestamp(text.to_owned()))
 }
 
 #[derive(Serialize)]
@@ -76,42 +91,36 @@ fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
 fn run(cli: Cli) -> Result<(), CliError> {
     let root = cli.root.as_path();
     match cli.command {
-        Command::Init => emit(&ArchiveStore::init(root)?),
-        Command::Status => emit(&ArchiveStore::status(root)?),
+        Command::Init => emit(&init(root)?),
+        Command::Status => emit(&status(root)?),
         Command::Verify => {
-            let report = ArchiveStore::verify(root)?;
+            let report = verify(root)?;
             emit(&report)?;
             if report.ok {
                 Ok(())
             } else {
-                Err(CliError::VerificationFailed(report.issues.len()))
-            }
-        }
-        Command::DemoBox => {
-            let report = ArchiveStore::seed_demo_box(root)?;
-            emit(&report)?;
-            if report.ok {
-                Ok(())
-            } else {
-                Err(CliError::VerificationFailed(report.issues.len()))
+                Err(CliError::VerificationFailed(
+                    report.issues.len() + report.archive_issues.len(),
+                ))
             }
         }
         Command::Ingest {
             source,
             capture_id,
             batch_id,
-            producer_version,
-            captured_at_utc,
-        } => {
-            let request = IngestRequest {
-                source_path: source.to_string_lossy().into_owned(),
+            side,
+            captured_at,
+        } => emit(&ingest_file(
+            root,
+            IngestRequest {
+                source_path: source,
                 capture_id,
                 batch_id,
-                producer_version,
-                captured_at_utc,
-            };
-            emit(&ArchiveStore::ingest_file(root, request)?)
-        }
+                side,
+                captured_at_utc: captured_at,
+                producer_version: ProducerVersion::new(PRODUCER_VERSION)?,
+            },
+        )?),
         Command::Density {
             transmittance,
             base_transmittance,
@@ -130,11 +139,16 @@ fn run(cli: Cli) -> Result<(), CliError> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
+    match Cli::try_parse() {
+        Ok(cli) => match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error.to_string()),
+        },
+        Err(error) => fail(error.to_string()),
     }
+}
+
+fn fail(message: String) -> ExitCode {
+    eprintln!("{}", serde_json::json!({ "error": message }));
+    ExitCode::FAILURE
 }

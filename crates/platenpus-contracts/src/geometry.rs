@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 use crate::{
-    Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, Revision, SchemaVersion,
-    Sha256Digest,
+    Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -84,33 +84,102 @@ pub enum FlipModel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PointPx {
-    pub x: f64,
-    pub y: f64,
-}
+#[serde(try_from = "[f64; 2]", into = "[f64; 2]")]
+pub struct PointPx([f64; 2]);
 
 impl PointPx {
     pub fn new(x: f64, y: f64) -> Result<Self, ContractError> {
+        Self::from_pair([x, y])
+    }
+
+    pub fn from_pair([x, y]: [f64; 2]) -> Result<Self, ContractError> {
         if !x.is_finite() || !y.is_finite() {
-            return Err(ContractError::EmptyField("polygon_px"));
+            return Err(ContractError::FieldValueMismatch("polygon_px"));
         }
-        Ok(Self { x, y })
+        Ok(Self([x, y]))
+    }
+
+    pub fn validate(&self) -> Result<(), ContractError> {
+        Self::from_pair(self.0).map(|_| ())
     }
 }
 
+impl TryFrom<[f64; 2]> for PointPx {
+    type Error = ContractError;
+
+    fn try_from(value: [f64; 2]) -> Result<Self, Self::Error> {
+        Self::from_pair(value)
+    }
+}
+
+impl From<PointPx> for [f64; 2] {
+    fn from(value: PointPx) -> Self {
+        value.0
+    }
+}
+
+pub fn polygon(points: [[f64; 2]; 4]) -> Result<Vec<PointPx>, ContractError> {
+    points.into_iter().map(PointPx::from_pair).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "[f64; 9]", into = "[f64; 9]")]
 pub struct AffineMatrix([f64; 9]);
 
 impl AffineMatrix {
     pub fn new(values: [f64; 9]) -> Result<Self, ContractError> {
         if !values.iter().all(|value| value.is_finite()) {
-            return Err(ContractError::EmptyField("source_to_canonical_3x3"));
+            return Err(ContractError::FieldValueMismatch("source_to_canonical_3x3"));
         }
         Ok(Self(values))
     }
 
+    pub fn validate(&self) -> Result<(), ContractError> {
+        Self::new(self.0).map(|_| ())
+    }
+
     pub const fn values(self) -> [f64; 9] {
         self.0
+    }
+}
+
+impl TryFrom<[f64; 9]> for AffineMatrix {
+    type Error = ContractError;
+
+    fn try_from(values: [f64; 9]) -> Result<Self, Self::Error> {
+        Self::new(values)
+    }
+}
+
+impl From<AffineMatrix> for [f64; 9] {
+    fn from(value: AffineMatrix) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateSpace {
+    SourceRaw,
+    CanonicalOriented,
+    DisplayPreview,
+    Exported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDimensions {
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
+}
+
+impl OutputDimensions {
+    pub fn new(width: u32, height: u32) -> Result<Self, ContractError> {
+        Ok(Self {
+            width: NonZeroU32::new(width)
+                .ok_or(ContractError::EmptyField("output_dimensions_px"))?,
+            height: NonZeroU32::new(height)
+                .ok_or(ContractError::EmptyField("output_dimensions_px"))?,
+        })
     }
 }
 
@@ -126,19 +195,16 @@ pub struct FrontRegion {
     pub output_dimensions_px: Option<OutputDimensions>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoordinateSpace {
-    SourceRaw,
-    CanonicalOriented,
-    DisplayPreview,
-    Exported,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputDimensions {
-    pub width: u32,
-    pub height: u32,
+impl FrontRegion {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.polygon_px.len() < 4 || !self.rotation_deg.is_finite() {
+            return Err(ContractError::FieldValueMismatch("polygon_px"));
+        }
+        for point in &self.polygon_px {
+            point.validate()?;
+        }
+        self.source_to_canonical_3x3.validate()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +232,9 @@ impl BackAssociation {
         if self.blank_back_detected && self.status != BackStatus::PairedBlank {
             return Err(ContractError::FieldValueMismatch("blank_back_detected"));
         }
+        if self.capture_id.is_some() != self.capture_sha256.is_some() {
+            return Err(ContractError::FieldValueMismatch("capture_sha256"));
+        }
         match self.pair_confidence {
             Some(confidence) if !(0.0..=1.0).contains(&confidence) => {
                 Err(ContractError::FieldValueMismatch("pair_confidence"))
@@ -177,7 +246,7 @@ impl BackAssociation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemGeometryRecord {
-    pub schema_version: SchemaVersion,
+    pub schema_version: Contract,
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
@@ -196,13 +265,41 @@ impl ItemGeometryRecord {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.back_association.validate()?;
         match &self.front_region {
-            Some(region) if region.polygon_px.len() < 4 => {
-                Err(ContractError::FieldValueMismatch("polygon_px"))
-            }
-            None if self.item_kind != ItemKind::OrphanBack => {
-                Err(ContractError::FieldValueMismatch("front_region"))
-            }
-            _ => Ok(()),
+            Some(region) => region.validate(),
+            None if self.item_kind == ItemKind::OrphanBack => Ok(()),
+            None => Err(ContractError::FieldValueMismatch("front_region")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_geometry_can_never_deserialize() {
+        assert!(
+            serde_json::from_str::<PointPx>(&serde_json::to_string(&[f64::INFINITY, 1.0]).unwrap())
+                .is_err()
+        );
+        let mut matrix = [0.0; 9];
+        matrix[4] = f64::NAN;
+        assert!(
+            serde_json::from_str::<AffineMatrix>(&serde_json::to_string(&matrix).unwrap()).is_err()
+        );
+        let mut points = [[0.0, 0.0]; 4];
+        points[2] = [f64::NAN, 4.0];
+        assert_eq!(
+            polygon(points),
+            Err(ContractError::FieldValueMismatch("polygon_px"))
+        );
+    }
+
+    #[test]
+    fn zero_output_dimensions_are_rejected() {
+        assert_eq!(
+            OutputDimensions::new(0, 10),
+            Err(ContractError::EmptyField("output_dimensions_px"))
+        );
     }
 }

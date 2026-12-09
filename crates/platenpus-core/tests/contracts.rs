@@ -1,191 +1,130 @@
-use platenpus_core::{ArchiveStore, IngestRequest};
+mod support;
+
+use platenpus_core::{ingest_file, verify};
 use serde_json::Value;
-use std::path::PathBuf;
+use support::{WorkedBox, ingest};
 
-struct Sandbox {
-    root: PathBuf,
-}
-
-impl Sandbox {
-    fn seeded(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("platenpus-json-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("sandbox");
-        ArchiveStore::init(&root).expect("init");
-        let report = ArchiveStore::seed_demo_box(&root).expect("seed");
-        assert!(report.ok, "{report:?}");
-        Self { root }
-    }
-
-    fn records(&self) -> Vec<Value> {
-        ArchiveStore::read_records(&self.root)
-            .expect("records")
-            .iter()
-            .map(|record| {
-                let text = record.to_json().expect("json");
-                serde_json::from_str(&text).expect("parse")
-            })
-            .collect()
-    }
-
-    fn find(&self, id: &str) -> Value {
-        self.records()
-            .into_iter()
-            .find(|value| value["id"] == id)
-            .expect("record present")
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
+fn record(boxed: &WorkedBox, id: &str) -> Value {
+    platenpus_core::entries(&boxed.root)
+        .expect("entries")
+        .iter()
+        .find(|entry| entry.record.token().as_str() == id)
+        .map(|entry| entry.record.to_value().expect("value"))
+        .expect("record present")
 }
 
 #[test]
-fn capture_matches_contract_shape() {
-    let sandbox = Sandbox::seeded("capture");
-    let capture = sandbox.find("cap_front_01");
-    assert_eq!(capture["schema_version"], Value::from("capture.v1"));
-    assert_eq!(capture["revision"], Value::from(1));
-    assert_eq!(capture["batch_id"], Value::from("box_demo_003"));
-    assert_eq!(capture["physical_side"], Value::from("front"));
-    assert_eq!(capture["acquisition_kind"], Value::from("direct_os"));
-    assert_eq!(capture["device"]["transport"], Value::from("ica"));
-    assert_eq!(
-        capture["requested_settings"]["media_source"],
-        Value::from("platen")
-    );
-    assert_eq!(capture["dimensions_px"]["exif_orientation"], Value::from(1));
-    assert_eq!(capture["effective_bit_depth"], Value::from(16));
-    assert_eq!(capture["container_bit_depth"], Value::from(16));
-    assert_eq!(capture["transfer_function"], Value::from("linear"));
-    assert_eq!(capture["channel_planes"][0]["role"], Value::from("rgb"));
-    assert_eq!(capture["completion_state"], Value::from("completed"));
-    assert_eq!(
-        capture["captured_at_utc"],
-        Value::from("2026-12-08T10:01:12Z")
-    );
-}
+fn capture_and_geometry_match_their_frozen_contracts() {
+    let boxed = WorkedBox::seeded("shape");
+    let capture = record(&boxed, "cap_front_01");
+    assert_eq!(capture["schema_version"], "capture.v1");
+    assert_eq!(capture["batch_id"], "box_demo_003");
+    assert_eq!(capture["physical_side"], "front");
+    assert_eq!(capture["acquisition_kind"], "direct_os");
+    assert_eq!(capture["device"]["transport"], "ica");
+    assert_eq!(capture["dimensions_px"]["width"], 5100);
+    assert_eq!(capture["dimensions_px"]["exif_orientation"], 1);
+    assert_eq!(capture["effective_bit_depth"], 16);
+    assert_eq!(capture["transfer_function"], "linear");
+    assert_eq!(capture["channel_planes"][0]["role"], "rgb");
+    assert_eq!(capture["channel_planes"][0]["channel_order"], "rgb");
+    assert_eq!(capture["captured_at_utc"], "2026-12-08T10:01:12Z");
 
-#[test]
-fn geometry_matches_contract_shape() {
-    let sandbox = Sandbox::seeded("geometry");
-    let geometry = sandbox.find("geom_p2_rev2");
-    assert_eq!(geometry["schema_version"], Value::from("item_geometry.v1"));
-    assert_eq!(geometry["logical_item_id"], Value::from("item_P2"));
-    assert_eq!(geometry["item_kind"], Value::from("print"));
-    assert_eq!(geometry["review_state"], Value::from("user_adjusted"));
-    assert_eq!(
-        geometry["front_region"]["coordinate_space"],
-        Value::from("source_raw")
-    );
-    assert_eq!(
-        geometry["front_region"]["polygon_px"]
-            .as_array()
-            .map(Vec::len),
-        Some(4)
-    );
-    assert_eq!(
-        geometry["back_association"]["status"],
-        Value::from("paired_confirmed")
-    );
-    assert_eq!(
-        geometry["back_association"]["flip_model_used"],
-        Value::from("manual")
-    );
+    let geometry = record(&boxed, "geom_p2_rev2");
+    assert_eq!(geometry["schema_version"], "item_geometry.v1");
+    assert_eq!(geometry["review_state"], "user_adjusted");
+    assert_eq!(geometry["back_association"]["status"], "paired_confirmed");
+    assert_eq!(geometry["back_association"]["flip_model_used"], "manual");
     assert_eq!(
         geometry["back_association"]["preserved_in_archive"],
         Value::Bool(true)
     );
-    let blank = sandbox.find("geom_p3_rev1");
-    assert_eq!(
-        blank["back_association"]["status"],
-        Value::from("paired_blank")
+    let p2 = geometry["front_region"]["polygon_px"].clone();
+    assert_eq!(p2[0], serde_json::json!([290.0, 310.0]));
+    assert_ne!(
+        p2,
+        record(&boxed, "geom_p1_rev1")["front_region"]["polygon_px"]
     );
+    assert_ne!(
+        p2,
+        record(&boxed, "geom_p3_rev1")["front_region"]["polygon_px"]
+    );
+    let blank = record(&boxed, "geom_p3_rev1");
+    assert_eq!(blank["back_association"]["status"], "paired_blank");
     assert_eq!(
         blank["back_association"]["blank_back_detected"],
-        Value::Bool(true)
-    );
-    assert_eq!(
-        blank["back_association"]["preserved_in_archive"],
         Value::Bool(true)
     );
 }
 
 #[test]
-fn assertions_and_receipts_match_contract_shape() {
-    let sandbox = Sandbox::seeded("assertion");
-    let handwritten = sandbox.find("asrt_p1_date_handwriting");
-    assert_eq!(handwritten["schema_version"], Value::from("assertion.v1"));
-    assert_eq!(handwritten["field_name"], Value::from("exposure_date_edtf"));
-    assert_eq!(handwritten["value"]["edtf"], Value::from("1986-22"));
-    assert_eq!(handwritten["value"]["precision"], Value::from("season"));
-    assert_eq!(handwritten["state"], Value::from("confirmed"));
-    assert_eq!(
-        handwritten["provenance"]["asserted_by"],
-        Value::from("vlm_local")
-    );
-    let face = sandbox.find("asrt_p2_face_rev3_assign");
-    assert_eq!(face["superseded_revision"], Value::from(2));
-    assert_eq!(face["state"], Value::from("confirmed"));
-    assert_eq!(face["value"]["local_person_id"], Value::from("person_ali"));
+fn assertions_render_and_receipts_match_their_frozen_contracts() {
+    let boxed = WorkedBox::seeded("shape2");
+    let date = record(&boxed, "asrt_p1_date_handwriting");
+    assert_eq!(date["schema_version"], "assertion.v1");
+    assert_eq!(date["field_name"], "exposure_date_edtf");
+    assert_eq!(date["value"]["kind"], "date");
+    assert_eq!(date["value"]["edtf"], "1986-22");
+    assert!(date["value"].get("precision").is_none());
+    assert_eq!(date["provenance"]["asserted_by"], "vlm_local");
+    let place = record(&boxed, "asrt_p1_place_bodrum");
+    assert_eq!(place["value"]["kind"], "place");
+    assert_eq!(place["value"]["lat"], 37.0344);
+    assert_eq!(place["value"]["uncertainty_radius_m"], 250.0);
+    let face = record(&boxed, "asrt_p2_face_rev3_assign");
+    assert_eq!(face["superseded_revision"], 2);
+    assert_eq!(face["value"]["local_person_id"], "person_ali");
 
-    let lost = sandbox.find("exp_gp_p2_attempt1");
-    assert_eq!(lost["schema_version"], Value::from("export_receipt.v1"));
-    assert_eq!(lost["destination"]["kind"], Value::from("google_photos"));
-    assert_eq!(lost["status"], Value::from("uncertain_lost_ack"));
-    assert_eq!(lost["field_outcomes"]["date"], Value::from("unobservable"));
-    let reconciled = sandbox.find("exp_gp_p2_attempt2_reconciled");
-    assert_eq!(reconciled["status"], Value::from("reconciled"));
-    assert_eq!(reconciled["payload_sha256"], lost["payload_sha256"]);
-    assert_eq!(reconciled["remote_id"], Value::from("GP_MEDIA_ITEM_987654"));
-
-    let render = sandbox.find("ren_p1_rev1");
-    assert_eq!(render["schema_version"], Value::from("render_repair.v1"));
+    let render = record(&boxed, "ren_p1_rev1");
+    assert_eq!(render["schema_version"], "render_repair.v1");
+    assert_eq!(render["film_physics"]["density_formula"], "-log10(T / T_b)");
+    assert_eq!(render["operations"][1]["op"], "beer_lambert_fade");
     assert_eq!(
-        render["film_physics"]["density_formula"],
-        Value::from("-log10(T / T_b)")
+        render["ir_registration"]["bailout_reason"],
+        "no_ir_plane_on_reflective_print"
     );
     assert_eq!(
         render["repair_safety"]["outside_mask_byte_identical"],
         Value::Bool(true)
     );
+
+    let lost = record(&boxed, "exp_gp_p2_attempt1");
+    assert_eq!(lost["schema_version"], "export_receipt.v1");
+    assert_eq!(lost["destination"]["kind"], "google_photos");
+    assert_eq!(lost["status"], "uncertain_lost_ack");
+    assert_eq!(lost["field_outcomes"]["date"], "unobservable");
+    let reconciled = record(&boxed, "exp_gp_p2_attempt2_reconciled");
+    assert_eq!(reconciled["status"], "reconciled");
+    assert_eq!(reconciled["payload_sha256"], lost["payload_sha256"]);
+    assert_eq!(reconciled["remote_id"], "GP_MEDIA_ITEM_987654");
 }
 
 #[test]
-fn ingest_records_timestamp_and_digest() {
-    let root = std::env::temp_dir().join(format!("platenpus-json-ingest-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("sandbox");
-    ArchiveStore::init(&root).expect("init");
-    let source = root.join("incoming.tif");
-    std::fs::write(&source, b"bytes").expect("source");
-    let receipt = ArchiveStore::ingest_file(
-        &root,
-        IngestRequest {
-            source_path: source.to_string_lossy().into_owned(),
-            capture_id: "cap_ingest_01".to_owned(),
-            batch_id: "batch_ingest".to_owned(),
-            producer_version: "platenpus-cli/0.1.0".to_owned(),
-            captured_at_utc: "2026-12-08T00:00:00Z".to_owned(),
-        },
-    )
-    .expect("ingest");
-    let record = ArchiveStore::read_records(&root).expect("records");
-    let value: Value = serde_json::from_str(&record[0].to_json().expect("json")).expect("parse");
-    assert_eq!(value["id"], Value::from("cap_ingest_01"));
-    assert_eq!(
-        value["captured_at_utc"],
-        Value::from("2026-12-08T00:00:00Z")
-    );
-    assert_eq!(
-        value["channel_planes"][0]["sha256"],
-        Value::from(receipt.sha256.as_str())
-    );
-    assert_eq!(value["acquisition_kind"], Value::from("file_ingest"));
-    let report = ArchiveStore::verify(&root).expect("verify");
+fn worked_box_verifies_end_to_end() {
+    let boxed = WorkedBox::seeded("verify");
+    let report = verify(&boxed.root).expect("verify");
     assert!(report.ok, "{report:?}");
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(report.records_checked, 15);
+    assert_eq!(report.assets_checked, 2);
+    assert_eq!(report.logical_items_checked, 3);
+    assert!(report.issues.is_empty() && report.archive_issues.is_empty());
+    assert!(boxed.raw(&boxed.front_sha).is_file());
+    assert!(boxed.raw(&boxed.back_sha).is_file());
+}
+
+#[test]
+fn ingest_records_never_fabricate_unmeasured_metadata() {
+    let boxed = WorkedBox::seeded("ingest-none");
+    let request = ingest(&boxed.root, "incoming.tif", b"abc", "cap_ingest_01");
+    let receipt = ingest_file(&boxed.root, request).expect("ingest");
+    assert!(receipt.record.device.is_none());
+    assert!(receipt.record.dimensions_px.is_none());
+    assert!(receipt.record.actual_settings.is_none());
+    assert!(receipt.record.effective_bit_depth.is_none());
+    assert!(receipt.record.transfer_function.is_none());
+    assert!(receipt.path.as_str().starts_with("raw/"));
+    assert_eq!(receipt.original_filename, "incoming.tif");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(report.ok);
+    assert!(report.issues.is_empty());
 }
