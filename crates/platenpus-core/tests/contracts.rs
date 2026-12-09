@@ -1,6 +1,6 @@
 use platenpus_contracts::{
     AssertionRecord, ContractError, CostAndTime, EvaluationRunRecord, ExportIntentAndReceipt,
-    ItemGeometryRecord, RenderRepairRecord, Sha256Digest,
+    ItemGeometryRecord, RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{LedgerRecord, append, entries, ingest_file, verify};
 use platenpus_fixtures::{WorkedBox, digest_of, ingest};
@@ -28,7 +28,7 @@ fn typed<T: DeserializeOwned>(value: &Value) -> T {
 fn every_archived_record_round_trips_byte_for_byte() {
     let boxed = WorkedBox::seeded("roundtrip");
     let archived = entries(&boxed.root).expect("entries");
-    assert_eq!(archived.len(), 16);
+    assert_eq!(archived.len(), 17);
     for entry in &archived {
         let parsed = entry.parse().expect("parse");
         let reserialized = parsed.to_raw().expect("raw");
@@ -185,26 +185,90 @@ fn export_rejects_blank_remote_ids() {
 #[test]
 fn render_references_its_ir_plane_digest() {
     let boxed = WorkedBox::seeded("ir-digest");
+    let ir_bytes = b"II\x2a\x00\x08\x00\x00\x00front_ir_plane";
+    let ir_sha = digest_of(ir_bytes);
+    std::fs::write(boxed.raw(&ir_sha), ir_bytes).expect("ir asset");
+    let ir_text = serde_json::to_string(&serde_json::json!({
+        "schema_version": "capture.v1",
+        "id": "cap_front_ir_01",
+        "revision": 1,
+        "producer_version": "platenpus-cli/0.1.0",
+        "batch_id": "box_demo_003",
+        "physical_side": "front",
+        "pass_index": 3,
+        "acquisition_kind": "file_ingest",
+        "device": null,
+        "backend": null,
+        "requested_settings": null,
+        "actual_settings": null,
+        "dimensions_px": null,
+        "effective_bit_depth": null,
+        "container_bit_depth": null,
+        "transfer_function": null,
+        "icc_profile_ref": null,
+        "black_level_ref": null,
+        "white_level_ref": null,
+        "channel_planes": [{
+            "role": "rgb",
+            "channel_order": "rgb",
+            "path": platenpus_fixtures::asset_path(&boxed.front_sha),
+            "original_filename": "cap_front_01.tif",
+            "sha256": boxed.front_sha,
+            "original_raw_sha256": boxed.front_sha,
+        }, {
+            "role": "ir",
+            "channel_order": "ir",
+            "path": platenpus_fixtures::asset_path(&ir_sha),
+            "original_filename": "cap_front_ir_01.tif",
+            "sha256": ir_sha,
+            "original_raw_sha256": ir_sha,
+        }],
+        "completion_state": "completed",
+        "captured_at_utc": "2026-12-08T10:05:00Z",
+    }))
+    .expect("ir capture");
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&ir_text).expect("capture"),
+    )
+    .expect("append IR capture");
+
     let mut render: Value = value(&boxed, "ren_p1_rev1");
     render["id"] = serde_json::json!("ren_p1_ir_rev2");
     render["revision"] = serde_json::json!(2);
-    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(boxed.front_sha);
+    render["immutable_original_ref"]["capture_id"] = serde_json::json!("cap_front_ir_01");
+    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(ir_sha);
     append(
         &boxed.root,
         LedgerRecord::from_json(&render.to_string()).expect("render"),
     )
     .expect("IR plane digest is declared");
 
-    let wrong = Sha256Digest::from_hex(&"d".repeat(64)).expect("digest");
-    render["id"] = serde_json::json!("ren_p1_ir_rev3");
-    render["revision"] = serde_json::json!(3);
-    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(wrong);
+    let mut rgb_for_ir = render.clone();
+    rgb_for_ir["id"] = serde_json::json!("ren_p1_ir_rev3");
+    rgb_for_ir["revision"] = serde_json::json!(3);
+    rgb_for_ir["immutable_original_ref"]["ir_sha256"] = serde_json::json!(boxed.front_sha);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&rgb_for_ir.to_string()).expect("render"),
+        ),
+        Err(platenpus_core::CoreError::Invariant(
+            platenpus_core::IssueKind::CaptureHashMismatch { .. }
+        ))
+    ));
+
+    render["id"] = serde_json::json!("ren_p1_ir_rev4");
+    render["revision"] = serde_json::json!(4);
+    render["immutable_original_ref"]["ir_sha256"] = serde_json::json!(boxed.back_sha);
     assert!(matches!(
         append(
             &boxed.root,
             LedgerRecord::from_json(&render.to_string()).expect("render"),
         ),
-        Err(platenpus_core::CoreError::CaptureDigestMismatch { .. })
+        Err(platenpus_core::CoreError::Invariant(
+            platenpus_core::IssueKind::CaptureHashMismatch { .. }
+        ))
     ));
     assert!(verify(&boxed.root).expect("verify").ok);
 }
@@ -230,8 +294,10 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
         "incoming.tif"
     );
     assert_eq!(receipt.record.channel_planes[0].sha256, digest_of(b"abc"));
+    assert_eq!(receipt.sequence, 18);
+    assert!(receipt.entry_sha256.as_str().starts_with("sha256:"));
     let report = verify(&boxed.root).expect("verify");
-    assert!(report.ok);
+    assert!(report.ok, "{report:?}");
     assert!(report.issues.is_empty());
 }
 
@@ -245,4 +311,32 @@ fn render_records_survive_a_full_contract_round_trip() {
         serde_json::from_str::<RenderRepairRecord>(&text).expect("parse"),
         render
     );
+}
+
+#[test]
+fn relative_asset_paths_reject_every_non_portable_spelling() {
+    for valid in ["raw/a.tif", "profiles/v850.icc", "a/b/c.bin"] {
+        assert!(
+            RelativeAssetPath::new(valid).is_ok(),
+            "{valid} must be portable"
+        );
+    }
+    for invalid in [
+        r"raw\..\evil",
+        "raw/./a.tif",
+        concat!("raw", "/", "/a.tif"),
+        "/raw/a.tif",
+        "raw/a.tif/",
+        "..",
+        "raw/../a.tif",
+        "C:/raw/a.tif",
+        "raw/a\u{0}.tif",
+        "raw/\na.tif",
+    ] {
+        assert_eq!(
+            RelativeAssetPath::new(invalid),
+            Err(ContractError::InvalidRelativePath(invalid.to_owned())),
+            "{invalid:?} must be rejected"
+        );
+    }
 }

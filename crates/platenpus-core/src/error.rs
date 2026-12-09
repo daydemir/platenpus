@@ -1,5 +1,31 @@
-use platenpus_contracts::{ContractError, RecordId, Sha256Digest};
+use platenpus_contracts::ContractError;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    NotInitialized,
+    AlreadyInitialized,
+    DirtyArchive,
+    CorruptAsset,
+    ManifestMissing,
+    ManifestUnreadable,
+    Invariant,
+    UnknownContract,
+    CorruptLedger,
+    TornLedgerTail,
+    ChainMismatch,
+    UnsupportedManifestVersion,
+    ManifestMismatch,
+    MissingFileExtension,
+    NonUtf8Path,
+    Contract,
+    Json,
+    VerificationFailed,
+    InvalidArguments,
+    Io,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -11,15 +37,10 @@ pub enum CoreError {
     DirtyArchive(PathBuf),
     #[error("content-addressed asset bytes do not match their digest: {0}")]
     CorruptAsset(PathBuf),
-    #[error("record id already recorded: {0}")]
-    DuplicateRecordId(RecordId),
-    #[error("record references an unknown capture: {0}")]
-    DanglingCapture(RecordId),
-    #[error("record references capture {capture_id} with an unrecorded digest: {found:?}")]
-    CaptureDigestMismatch {
-        capture_id: RecordId,
-        found: Option<Sha256Digest>,
-    },
+    #[error("manifest.json is missing")]
+    ManifestMissing,
+    #[error("manifest.json is unreadable: {0}")]
+    ManifestUnreadable(String),
     #[error("record would break a verified archive invariant: {0:?}")]
     Invariant(crate::verify::IssueKind),
     #[error("unknown archived contract: {0}")]
@@ -60,27 +81,26 @@ impl CoreError {
         }
     }
 
-    pub const fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::NotInitialized(_) => "not_initialized",
-            Self::AlreadyInitialized(_) => "already_initialized",
-            Self::DirtyArchive(_) => "dirty_archive",
-            Self::CorruptAsset(_) => "corrupt_asset",
-            Self::DuplicateRecordId(_) => "duplicate_record_id",
-            Self::DanglingCapture(_) => "dangling_capture",
-            Self::CaptureDigestMismatch { .. } => "capture_digest_mismatch",
-            Self::Invariant(_) => "invariant",
-            Self::UnknownContract(_) => "unknown_contract",
-            Self::CorruptLedger { .. } => "corrupt_ledger",
-            Self::TornLedgerTail { .. } => "torn_ledger_tail",
-            Self::ChainMismatch { .. } => "chain_mismatch",
-            Self::UnsupportedManifestVersion { .. } => "unsupported_manifest_version",
-            Self::ManifestMismatch { .. } => "manifest_mismatch",
-            Self::MissingFileExtension(_) => "missing_file_extension",
-            Self::NonUtf8Path(_) => "non_utf8_path",
-            Self::Contract(_) => "contract",
-            Self::Json(_) => "json",
-            Self::Io { .. } => "io",
+            Self::NotInitialized(_) => ErrorKind::NotInitialized,
+            Self::AlreadyInitialized(_) => ErrorKind::AlreadyInitialized,
+            Self::DirtyArchive(_) => ErrorKind::DirtyArchive,
+            Self::CorruptAsset(_) => ErrorKind::CorruptAsset,
+            Self::ManifestMissing => ErrorKind::ManifestMissing,
+            Self::ManifestUnreadable(_) => ErrorKind::ManifestUnreadable,
+            Self::Invariant(_) => ErrorKind::Invariant,
+            Self::UnknownContract(_) => ErrorKind::UnknownContract,
+            Self::CorruptLedger { .. } => ErrorKind::CorruptLedger,
+            Self::TornLedgerTail { .. } => ErrorKind::TornLedgerTail,
+            Self::ChainMismatch { .. } => ErrorKind::ChainMismatch,
+            Self::UnsupportedManifestVersion { .. } => ErrorKind::UnsupportedManifestVersion,
+            Self::ManifestMismatch { .. } => ErrorKind::ManifestMismatch,
+            Self::MissingFileExtension(_) => ErrorKind::MissingFileExtension,
+            Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
+            Self::Contract(_) => ErrorKind::Contract,
+            Self::Json(_) => ErrorKind::Json,
+            Self::Io { .. } => ErrorKind::Io,
         }
     }
 }

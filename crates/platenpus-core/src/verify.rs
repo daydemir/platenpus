@@ -1,13 +1,17 @@
 use platenpus_contracts::{
-    AssertionValue, AttemptId, ChannelPlane, DestinationKind, FieldName, LogicalItemId,
-    ReceiptStatus, RecordId, RelativeAssetPath, Sha256Digest,
+    AssertionRecord, AssertionState, AssertionValue, AttemptId, BackStatus, ChannelPlane,
+    DestinationKind, ExportIntentAndReceipt, FieldName, ItemGeometryRecord, ItemRevisionRefs,
+    LogicalItemId, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, RenderRepairRecord,
+    Revision, Sha256Digest, SideSelection,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::ledger::{Chain, LedgerDamage, LineOutcome, ManifestRelation, ManifestState};
-use crate::{CoreError, LedgerRecord, fsx};
+use crate::ledger::{
+    CaptureReference, Chain, LedgerDamage, LineOutcome, ManifestRelation, ManifestState,
+};
+use crate::{ArchiveSummary, CoreError, LedgerRecord, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerificationIssue {
@@ -44,7 +48,19 @@ pub enum IssueKind {
         capture_id: RecordId,
         found: Sha256Digest,
     },
-    DuplicateReconciledExport {
+    DanglingGeometryRevision {
+        revision: Revision,
+    },
+    DanglingRenderRevision {
+        revision: Revision,
+    },
+    DanglingAssertionRevision {
+        revision: Revision,
+    },
+    DanglingConflict {
+        assertion_id: RecordId,
+    },
+    DuplicateSettledExport {
         attempt_id: AttemptId,
     },
 }
@@ -118,7 +134,7 @@ enum RevisionScope {
     Geometry(LogicalItemId),
     Assertion(LogicalItemId, FieldName, AssertionSubject),
     Render(LogicalItemId),
-    Export(LogicalItemId, DestinationKind),
+    Export(LogicalItemId, DestinationKind, String, SideSelection),
 }
 
 #[derive(Default)]
@@ -127,14 +143,83 @@ struct ScopeTrace {
 }
 
 #[derive(Default)]
+struct HeadState {
+    geometry: BTreeMap<LogicalItemId, ItemGeometryRecord>,
+    renders: BTreeMap<LogicalItemId, RenderRepairRecord>,
+    assertions: BTreeMap<RevisionScope, AssertionRecord>,
+    receipts: BTreeMap<RevisionScope, ExportIntentAndReceipt>,
+}
+
+impl HeadState {
+    fn observe_geometry(&mut self, geometry: &ItemGeometryRecord) {
+        let item = geometry.logical_item_id.clone();
+        if self
+            .geometry
+            .get(&item)
+            .is_none_or(|head| geometry.revision.get() >= head.revision.get())
+        {
+            self.geometry.insert(item, geometry.clone());
+        }
+    }
+
+    fn observe_render(&mut self, render: &RenderRepairRecord) {
+        let item = render.logical_item_id.clone();
+        if self
+            .renders
+            .get(&item)
+            .is_none_or(|head| render.revision.get() >= head.revision.get())
+        {
+            self.renders.insert(item, render.clone());
+        }
+    }
+
+    fn observe_assertion(&mut self, scope: RevisionScope, assertion: &AssertionRecord) {
+        if self
+            .assertions
+            .get(&scope)
+            .is_none_or(|head| assertion.revision.get() >= head.revision.get())
+        {
+            self.assertions.insert(scope, assertion.clone());
+        }
+    }
+
+    fn observe_receipt(&mut self, scope: RevisionScope, receipt: &ExportIntentAndReceipt) {
+        if self
+            .receipts
+            .get(&scope)
+            .is_none_or(|head| receipt.revision.get() >= head.revision.get())
+        {
+            self.receipts.insert(scope, receipt.clone());
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct LogicalAudit {
     ids: BTreeSet<RecordId>,
-    captures: BTreeMap<RecordId, BTreeSet<Sha256Digest>>,
+    capture_planes: BTreeMap<RecordId, BTreeMap<PlaneRole, BTreeSet<Sha256Digest>>>,
+    capture_count: usize,
+    evaluation_runs: usize,
     items: BTreeSet<LogicalItemId>,
     scopes: BTreeMap<RevisionScope, ScopeTrace>,
     supersedes: Vec<(RecordId, RevisionScope, u32)>,
-    reconciled: BTreeSet<(LogicalItemId, DestinationKind)>,
+    settled: BTreeSet<SettledExport>,
+    geometry_revisions: BTreeMap<LogicalItemId, BTreeSet<u32>>,
+    render_revisions: BTreeMap<LogicalItemId, BTreeSet<u32>>,
+    assertion_revisions: BTreeMap<LogicalItemId, BTreeSet<u32>>,
+    geometry_refs: Vec<(RecordId, LogicalItemId, Revision)>,
+    item_refs: Vec<(RecordId, LogicalItemId, ItemRevisionRefs)>,
+    conflicts: Vec<(RecordId, RecordId)>,
     assets: usize,
+    heads: HeadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SettledExport {
+    logical_item_id: LogicalItemId,
+    destination: DestinationKind,
+    target_id: String,
+    side_selection: SideSelection,
 }
 
 impl LogicalAudit {
@@ -146,28 +231,36 @@ impl LogicalAudit {
         }
         match record {
             LedgerRecord::Capture(capture) => {
-                self.captures.insert(
-                    capture.id.clone(),
-                    capture
-                        .channel_planes
-                        .iter()
-                        .map(|plane| plane.sha256.clone())
-                        .collect(),
-                );
+                let mut planes: BTreeMap<PlaneRole, BTreeSet<Sha256Digest>> = BTreeMap::new();
+                for plane in &capture.channel_planes {
+                    planes
+                        .entry(plane.role)
+                        .or_default()
+                        .insert(plane.sha256.clone());
+                }
+                self.capture_planes.insert(capture.id.clone(), planes);
+                self.capture_count += 1;
                 self.assets += capture.channel_planes.len();
             }
             LedgerRecord::Geometry(geometry) => {
+                let item = geometry.logical_item_id.clone();
                 self.observe_revision(
                     &geometry.id,
-                    RevisionScope::Geometry(geometry.logical_item_id.clone()),
+                    RevisionScope::Geometry(item.clone()),
                     geometry.revision.get(),
                     &mut issues,
                 );
-                self.items.insert(geometry.logical_item_id.clone());
+                self.items.insert(item.clone());
+                self.geometry_revisions
+                    .entry(item)
+                    .or_default()
+                    .insert(geometry.revision.get());
+                self.heads.observe_geometry(geometry);
             }
             LedgerRecord::Assertion(assertion) => {
+                let item = assertion.logical_item_id.clone();
                 let scope = RevisionScope::Assertion(
-                    assertion.logical_item_id.clone(),
+                    item.clone(),
                     assertion.field_name,
                     assertion_subject(assertion),
                 );
@@ -179,47 +272,78 @@ impl LogicalAudit {
                 );
                 if let Some(previous) = assertion.superseded_revision {
                     self.supersedes
-                        .push((assertion.id.clone(), scope, previous.get()));
+                        .push((assertion.id.clone(), scope.clone(), previous.get()));
                 }
-                self.items.insert(assertion.logical_item_id.clone());
+                self.conflicts.extend(
+                    assertion
+                        .conflicts_with_assertion_ids
+                        .iter()
+                        .map(|conflict| (assertion.id.clone(), conflict.clone())),
+                );
+                self.items.insert(item.clone());
+                self.assertion_revisions
+                    .entry(item)
+                    .or_default()
+                    .insert(assertion.revision.get());
+                self.heads.observe_assertion(scope, assertion);
             }
             LedgerRecord::Render(render) => {
+                let item = render.logical_item_id.clone();
                 self.observe_revision(
                     &render.id,
-                    RevisionScope::Render(render.logical_item_id.clone()),
+                    RevisionScope::Render(item.clone()),
                     render.revision.get(),
                     &mut issues,
                 );
-                self.items.insert(render.logical_item_id.clone());
+                self.items.insert(item.clone());
+                self.render_revisions
+                    .entry(item.clone())
+                    .or_default()
+                    .insert(render.revision.get());
+                self.geometry_refs.push((
+                    render.id.clone(),
+                    item,
+                    render.immutable_original_ref.item_geometry_revision,
+                ));
+                self.heads.observe_render(render);
             }
             LedgerRecord::Export(receipt) => {
+                let item = receipt.logical_item_id.clone();
+                let settled = SettledExport {
+                    logical_item_id: item.clone(),
+                    destination: receipt.destination.kind,
+                    target_id: receipt.destination.target_id.clone(),
+                    side_selection: receipt.side_selection,
+                };
+                let scope = RevisionScope::Export(
+                    item.clone(),
+                    settled.destination,
+                    settled.target_id.clone(),
+                    settled.side_selection,
+                );
                 self.observe_revision(
                     &receipt.id,
-                    RevisionScope::Export(
-                        receipt.logical_item_id.clone(),
-                        receipt.destination.kind,
-                    ),
+                    scope.clone(),
                     receipt.revision.get(),
                     &mut issues,
                 );
-                self.items.insert(receipt.logical_item_id.clone());
-                if receipt.status == ReceiptStatus::Reconciled
-                    && !self
-                        .reconciled
-                        .insert((receipt.logical_item_id.clone(), receipt.destination.kind))
-                {
+                self.items.insert(item.clone());
+                if receipt.status.is_settled() && !self.settled.insert(settled) {
                     issues.push(VerificationIssue::new(
                         id.clone(),
-                        IssueKind::DuplicateReconciledExport {
+                        IssueKind::DuplicateSettledExport {
                             attempt_id: receipt.attempt_id.clone(),
                         },
                     ));
                 }
+                self.item_refs
+                    .push((receipt.id.clone(), item, receipt.item_revision_refs.clone()));
+                self.heads.observe_receipt(scope, receipt);
             }
-            LedgerRecord::Evaluation(_) => {}
+            LedgerRecord::Evaluation(_) => self.evaluation_runs += 1,
         }
-        for (capture_id, digest) in record.capture_references() {
-            self.resolve(&id, capture_id, digest, &mut issues);
+        for reference in record.capture_references() {
+            self.resolve(&id, reference, &mut issues);
         }
         issues
     }
@@ -246,27 +370,32 @@ impl LogicalAudit {
     fn resolve(
         &mut self,
         id: &RecordId,
-        capture_id: &RecordId,
-        digest: Option<&Sha256Digest>,
+        reference: CaptureReference<'_>,
         issues: &mut Vec<VerificationIssue>,
     ) {
-        match (self.captures.get(capture_id), digest) {
-            (None, _) => issues.push(VerificationIssue::new(
+        let Some(planes) = self.capture_planes.get(reference.capture_id) else {
+            issues.push(VerificationIssue::new(
                 id.clone(),
                 IssueKind::DanglingCapture {
-                    capture_id: capture_id.clone(),
+                    capture_id: reference.capture_id.clone(),
                 },
-            )),
-            (Some(found), Some(digest)) if !found.contains(digest) => {
-                issues.push(VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::CaptureHashMismatch {
-                        capture_id: capture_id.clone(),
-                        found: digest.clone(),
-                    },
-                ));
-            }
-            (Some(_), _) => {}
+            ));
+            return;
+        };
+        let (Some(role), Some(digest)) = (reference.role, reference.sha256) else {
+            return;
+        };
+        if !planes
+            .get(&role)
+            .is_some_and(|declared| declared.contains(digest))
+        {
+            issues.push(VerificationIssue::new(
+                id.clone(),
+                IssueKind::CaptureHashMismatch {
+                    capture_id: reference.capture_id.clone(),
+                    found: digest.clone(),
+                },
+            ));
         }
     }
 
@@ -289,6 +418,75 @@ impl LogicalAudit {
             .collect()
     }
 
+    pub(crate) fn dangling_references(&self) -> Vec<VerificationIssue> {
+        let mut issues = Vec::new();
+        for (id, item, revision) in &self.geometry_refs {
+            if !self.contains(&self.geometry_revisions, item, revision) {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingGeometryRevision {
+                        revision: *revision,
+                    },
+                ));
+            }
+        }
+        for (id, item, refs) in &self.item_refs {
+            if !self.contains(&self.geometry_revisions, item, &refs.geometry_rev) {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingGeometryRevision {
+                        revision: refs.geometry_rev,
+                    },
+                ));
+            }
+            if !self.contains(&self.render_revisions, item, &refs.render_rev) {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingRenderRevision {
+                        revision: refs.render_rev,
+                    },
+                ));
+            }
+            for revision in &refs.assertion_revs {
+                if !self.contains(&self.assertion_revisions, item, revision) {
+                    issues.push(VerificationIssue::new(
+                        id.clone(),
+                        IssueKind::DanglingAssertionRevision {
+                            revision: *revision,
+                        },
+                    ));
+                }
+            }
+        }
+        issues
+    }
+
+    pub(crate) fn dangling_conflicts(&self) -> Vec<VerificationIssue> {
+        self.conflicts
+            .iter()
+            .filter(|(_, conflict)| !self.ids.contains(conflict))
+            .map(|(id, conflict)| {
+                VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingConflict {
+                        assertion_id: conflict.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn contains(
+        &self,
+        table: &BTreeMap<LogicalItemId, BTreeSet<u32>>,
+        item: &LogicalItemId,
+        revision: &Revision,
+    ) -> bool {
+        table
+            .get(item)
+            .is_some_and(|revisions| revisions.contains(&revision.get()))
+    }
+
     pub(crate) fn assets(&self) -> usize {
         self.assets
     }
@@ -296,9 +494,47 @@ impl LogicalAudit {
     pub(crate) fn item_count(&self) -> usize {
         self.items.len()
     }
+
+    pub(crate) fn summary(&self, root: &Path) -> ArchiveSummary {
+        let mut assertions_by_state: BTreeMap<AssertionState, usize> = BTreeMap::new();
+        for assertion in self.heads.assertions.values() {
+            *assertions_by_state.entry(assertion.state).or_insert(0) += 1;
+        }
+        let mut export_receipts_by_status: BTreeMap<ReceiptStatus, usize> = BTreeMap::new();
+        for receipt in self.heads.receipts.values() {
+            *export_receipts_by_status.entry(receipt.status).or_insert(0) += 1;
+        }
+        ArchiveSummary {
+            archive_root: fsx::archive_root(root),
+            capture_count: self.capture_count,
+            logical_item_count: self.items.len(),
+            logical_item_ids: self.items.iter().cloned().collect(),
+            assertions_by_state,
+            export_receipts_by_status,
+            geometry_revisions_by_item: self
+                .scopes
+                .iter()
+                .filter_map(|(scope, trace)| match scope {
+                    RevisionScope::Geometry(item) => Some((item.clone(), trace.revisions.clone())),
+                    _ => None,
+                })
+                .collect(),
+            preserved_blank_backs: self.heads.paired_blank_count(),
+            evaluation_runs: self.evaluation_runs,
+        }
+    }
 }
 
-fn assertion_subject(record: &platenpus_contracts::AssertionRecord) -> AssertionSubject {
+impl HeadState {
+    fn paired_blank_count(&self) -> usize {
+        self.geometry
+            .values()
+            .filter(|geometry| geometry.back_association.status == BackStatus::PairedBlank)
+            .count()
+    }
+}
+
+fn assertion_subject(record: &AssertionRecord) -> AssertionSubject {
     match (&record.value, &record.subject_key) {
         (AssertionValue::Person { .. }, Some(key)) => AssertionSubject::Face(key.clone()),
         _ => AssertionSubject::Item,
@@ -324,10 +560,9 @@ pub(crate) fn verify(root: &Path, chain: &Chain) -> Result<VerificationReport, C
         check_assets(root, record, &mut issues);
     }
     issues.extend(audit.dangling_supersedes());
-    match chain
-        .referenced_paths()
-        .and_then(|references| orphans(root, &references))
-    {
+    issues.extend(audit.dangling_references());
+    issues.extend(audit.dangling_conflicts());
+    match orphans(root, &referenced_paths(&records)) {
         Ok(found) => archive_issues.extend(
             found
                 .into_iter()
@@ -346,6 +581,14 @@ pub(crate) fn verify(root: &Path, chain: &Chain) -> Result<VerificationReport, C
         archive_issues,
         issues,
     })
+}
+
+pub(crate) fn referenced_paths(records: &[LedgerRecord]) -> BTreeSet<RelativeAssetPath> {
+    records
+        .iter()
+        .flat_map(LedgerRecord::channel_planes)
+        .map(|plane| plane.path.clone())
+        .collect()
 }
 
 fn report_damage(damage: &[LedgerDamage], archive_issues: &mut Vec<ArchiveIssue>) {
@@ -427,7 +670,7 @@ fn check_assets(root: &Path, record: &LedgerRecord, issues: &mut Vec<Verificatio
     }
 }
 
-fn asset_issue(root: &Path, plane: &ChannelPlane) -> Option<IssueKind> {
+pub(crate) fn asset_issue(root: &Path, plane: &ChannelPlane) -> Option<IssueKind> {
     let candidate = fsx::archive_root(root).join(plane.path.as_str());
     match fsx::hash_file(&candidate) {
         Ok(actual) if actual == plane.sha256 => None,

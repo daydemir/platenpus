@@ -26,6 +26,16 @@ impl Sha256Digest {
         Self::parse(format!("sha256:{hex}"))
     }
 
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(format!(
+            "sha256:{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

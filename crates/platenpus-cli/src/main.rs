@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_contracts::{
     BatchId, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp, relative_optical_density,
 };
-use platenpus_core::{IngestRequest, ingest_file, init, repair_manifest, status, verify};
+use platenpus_core::{
+    ErrorKind, IngestRequest, ingest_file, init, repair_manifest, status, verify,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -103,14 +105,20 @@ enum CliError {
 }
 
 impl CliError {
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> ErrorKind {
         match self {
             Self::Core(error) => error.kind(),
-            Self::Contract(_) => "contract",
-            Self::Json(_) => "json",
-            Self::VerificationFailed(_) => "verification_failed",
+            Self::Contract(_) => ErrorKind::Contract,
+            Self::Json(_) => ErrorKind::Json,
+            Self::VerificationFailed(_) => ErrorKind::VerificationFailed,
         }
     }
+}
+
+#[derive(Serialize)]
+struct ErrorOutput {
+    error_kind: ErrorKind,
+    message: String,
 }
 
 fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
@@ -179,14 +187,17 @@ fn main() -> ExitCode {
             let _ = error.print();
             ExitCode::SUCCESS
         }
-        Err(error) => fail("invalid_arguments", error.to_string()),
+        Err(error) => fail(ErrorKind::InvalidArguments, error.to_string()),
     }
 }
 
-fn fail(kind: &str, message: String) -> ExitCode {
-    eprintln!(
-        "{}",
-        serde_json::json!({ "error_kind": kind, "message": message })
-    );
+fn fail(kind: ErrorKind, message: String) -> ExitCode {
+    match serde_json::to_string(&ErrorOutput {
+        error_kind: kind,
+        message,
+    }) {
+        Ok(text) => eprintln!("{text}"),
+        Err(error) => eprintln!("{{\"error_kind\":\"json\",\"message\":\"{error}\"}}"),
+    }
     ExitCode::FAILURE
 }

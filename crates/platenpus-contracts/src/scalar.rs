@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -207,15 +206,18 @@ impl Contract {
 }
 
 string_newtype!(RelativeAssetPath, "path", |value| {
-    let components: Vec<Component> = Path::new(value).components().collect();
-    if components.is_empty()
-        || components
-            .iter()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(ContractError::InvalidRelativePath(value.to_owned()));
+    let portable = !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains(['\\', ':'])
+        && !value.chars().any(char::is_control)
+        && value
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    if portable {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidRelativePath(value.to_owned()))
     }
-    Ok(())
 });
 
 string_newtype!(GitSha, "git_sha", |value| {

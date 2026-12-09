@@ -218,6 +218,13 @@ impl BackAssociation {
         if self.capture_id.is_some() != self.capture_sha256.is_some() {
             return Err(ContractError::FieldValueMismatch("capture_sha256"));
         }
+        let paired = matches!(
+            self.status,
+            BackStatus::PairedAuto | BackStatus::PairedConfirmed | BackStatus::PairedBlank
+        );
+        if paired != self.capture_id.is_some() {
+            return Err(ContractError::FieldValueMismatch("capture_id"));
+        }
         if self.rotation_deg.is_some_and(|value| !value.is_finite()) {
             return Err(ContractError::FieldValueMismatch(
                 "back_association.rotation_deg",
@@ -286,10 +293,10 @@ mod tests {
 
     #[test]
     fn blank_back_detection_must_agree_with_pairing_status() {
-        let base = serde_json::json!({
+        let blank = serde_json::json!({
             "status": "paired_blank",
-            "capture_id": null,
-            "capture_sha256": null,
+            "capture_id": "cap_back_01",
+            "capture_sha256": format!("sha256:{}", "2".repeat(64)),
             "polygon_px": null,
             "rotation_deg": null,
             "pair_confidence": null,
@@ -298,15 +305,50 @@ mod tests {
             "preserved_in_archive": true,
             "candidate_alternatives": [],
         });
-        let paired: BackAssociation = serde_json::from_value(base.clone()).expect("paired blank");
+        let paired: BackAssociation = serde_json::from_value(blank.clone()).expect("paired blank");
         assert_eq!(paired.validate(), Ok(()));
-        let mut inconsistent = base;
+        let mut inconsistent = blank;
         inconsistent["blank_back_detected"] = serde_json::Value::Bool(false);
         let undetected: BackAssociation =
             serde_json::from_value(inconsistent).expect("undetected blank");
         assert_eq!(
             undetected.validate(),
             Err(ContractError::FieldValueMismatch("blank_back_detected"))
+        );
+    }
+
+    #[test]
+    fn capture_id_presence_must_agree_with_pairing_status() {
+        let paired = serde_json::json!({
+            "status": "paired_confirmed",
+            "capture_id": "cap_back_01",
+            "capture_sha256": format!("sha256:{}", "2".repeat(64)),
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "manual",
+            "blank_back_detected": false,
+            "preserved_in_archive": true,
+            "candidate_alternatives": [],
+        });
+        let valid: BackAssociation = serde_json::from_value(paired.clone()).expect("paired");
+        assert_eq!(valid.validate(), Ok(()));
+
+        let mut unpaired = paired.clone();
+        unpaired["status"] = serde_json::json!("unmatched");
+        let unpaired: BackAssociation = serde_json::from_value(unpaired).expect("unmatched");
+        assert_eq!(
+            unpaired.validate(),
+            Err(ContractError::FieldValueMismatch("capture_id"))
+        );
+
+        let mut missing = paired;
+        missing["capture_id"] = serde_json::Value::Null;
+        missing["capture_sha256"] = serde_json::Value::Null;
+        let missing: BackAssociation = serde_json::from_value(missing).expect("missing");
+        assert_eq!(
+            missing.validate(),
+            Err(ContractError::FieldValueMismatch("capture_id"))
         );
     }
 

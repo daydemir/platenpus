@@ -51,6 +51,12 @@ pub enum ReceiptStatus {
     Reconciled,
 }
 
+impl ReceiptStatus {
+    pub const fn is_settled(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Reconciled)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldTarget {

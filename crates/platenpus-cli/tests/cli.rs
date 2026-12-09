@@ -198,7 +198,13 @@ fn typed_error_kinds_are_stable_for_machine_callers() {
     let duplicate = workspace.ingest_args(&source, "cap_dup");
     workspace.value(&duplicate);
     let rejected = workspace.fails(&duplicate);
-    assert_eq!(rejected["error_kind"], "duplicate_record_id");
+    assert_eq!(rejected["error_kind"], "invariant");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .expect("message")
+            .contains("DuplicateId")
+    );
 
     let transmittance = workspace.fails(&[
         "density",
@@ -270,6 +276,16 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
     assert_eq!(receipt["record"]["acquisition_kind"], "file_ingest");
     assert!(receipt["record"]["dimensions_px"].is_null());
     assert!(receipt["record"]["actual_settings"].is_null());
+    assert_eq!(receipt["sequence"], serde_json::json!(1));
+    let anchor = receipt["entry_sha256"].as_str().expect("entry anchor");
+    assert!(anchor.starts_with("sha256:") && anchor.len() == 71);
+    assert_eq!(
+        Some(anchor),
+        platenpus_core::entries(&workspace.root)
+            .expect("entries")
+            .last()
+            .map(|entry| entry.entry_sha256.as_str())
+    );
 
     let twin = workspace.value(&workspace.ingest_args(
         &workspace.scan("dir_b", "scan.tif", b"other-bytes"),
@@ -350,7 +366,7 @@ fn bad_side_and_missing_provenance_write_nothing() {
     let workspace = Workspace::new("reject");
     workspace.value(&["init"]);
     let source = workspace.scan("incoming", "scan.tif", b"payload");
-    workspace.fails(&[
+    let bad_side = workspace.fails(&[
         "ingest",
         "--source",
         &source,
@@ -363,7 +379,8 @@ fn bad_side_and_missing_provenance_write_nothing() {
         "--captured-at",
         "2026-12-09T07:00:00Z",
     ]);
-    workspace.fails(&[
+    assert_eq!(bad_side["error_kind"], "invalid_arguments");
+    let bad_stamp = workspace.fails(&[
         "ingest",
         "--source",
         &source,
@@ -374,7 +391,9 @@ fn bad_side_and_missing_provenance_write_nothing() {
         "--captured-at",
         "not-a-timestamp",
     ]);
-    workspace.fails(&["ingest", "--source", &source, "--capture-id", "cap_bad_03"]);
+    assert_eq!(bad_stamp["error_kind"], "invalid_arguments");
+    let missing = workspace.fails(&["ingest", "--source", &source, "--capture-id", "cap_bad_03"]);
+    assert_eq!(missing["error_kind"], "invalid_arguments");
     assert_eq!(workspace.raw_file_count(), 0);
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }

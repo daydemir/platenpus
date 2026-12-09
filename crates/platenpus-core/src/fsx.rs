@@ -42,20 +42,20 @@ pub fn lock_path(root: &Path) -> PathBuf {
     archive_root(root).join(LOCK_FILE)
 }
 
-pub fn hash_bytes(bytes: &[u8]) -> Result<Sha256Digest, CoreError> {
-    digest_of(Sha256::digest(bytes))
-}
-
-fn digest_of(digest: impl AsRef<[u8]>) -> Result<Sha256Digest, CoreError> {
-    Sha256Digest::from_hex(&hex::encode(digest)).map_err(CoreError::Contract)
+pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::from_bytes(Sha256::digest(bytes).into())
 }
 
 pub fn hash_file(path: &Path) -> Result<Sha256Digest, CoreError> {
     let file = File::open(path).map_err(|source| CoreError::io(path, source))?;
-    hash_reader(path, &mut BufReader::new(file))
+    hash_copy(&mut BufReader::new(file), None, path)
 }
 
-fn hash_reader(path: &Path, reader: &mut impl Read) -> Result<Sha256Digest, CoreError> {
+fn hash_copy(
+    reader: &mut impl Read,
+    mut sink: Option<&mut File>,
+    path: &Path,
+) -> Result<Sha256Digest, CoreError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK];
     loop {
@@ -63,9 +63,13 @@ fn hash_reader(path: &Path, reader: &mut impl Read) -> Result<Sha256Digest, Core
             .read(&mut buffer)
             .map_err(|source| CoreError::io(path, source))?;
         if read == 0 {
-            return digest_of(hasher.finalize());
+            return Ok(Sha256Digest::from_bytes(hasher.finalize().into()));
         }
         hasher.update(&buffer[..read]);
+        if let Some(sink) = sink.as_deref_mut() {
+            sink.write_all(&buffer[..read])
+                .map_err(|source| CoreError::io(path, source))?;
+        }
     }
 }
 
@@ -192,11 +196,28 @@ pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
     }
 }
 
-fn temp_path(path: &Path) -> Result<PathBuf, CoreError> {
+fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
     let parent = parent_of(path)?;
     let name = file_name_str(path)?;
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     Ok(parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id())))
+}
+
+fn create_temp(path: &Path) -> Result<(PathBuf, File), CoreError> {
+    let parent = parent_of(path)?;
+    ensure_dir(parent)?;
+    loop {
+        let candidate = temp_candidate(path)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(CoreError::io(&candidate, source)),
+        }
+    }
 }
 
 fn discard(path: &Path) {
@@ -210,19 +231,11 @@ fn parent_of(path: &Path) -> Result<&Path, CoreError> {
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let parent = parent_of(path)?;
-    ensure_dir(parent)?;
-    let temp = temp_path(path)?;
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
+    let (temp, mut file) = create_temp(path)?;
+    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let written = staged
         .map_err(|source| CoreError::io(&temp, source))
-        .and_then(|mut file| {
-            file.write_all(bytes)
-                .map_err(|source| CoreError::io(&temp, source))?;
-            file.sync_all()
-                .map_err(|source| CoreError::io(&temp, source))
-        })
         .and_then(|()| fs::rename(&temp, path).map_err(|source| CoreError::io(path, source)));
     if written.is_err() {
         discard(&temp);
@@ -243,9 +256,8 @@ pub fn staged_asset(
         Err(error) => return Err(error),
     }
     let parent = parent_of(destination)?;
-    ensure_dir(parent)?;
-    let temp = temp_path(destination)?;
-    let staged = stream_verified(source, &temp, digest).and_then(|()| {
+    let (temp, output) = create_temp(destination)?;
+    let staged = stream_verified(source, &temp, output, digest).and_then(|()| {
         fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
     });
     if staged.is_err() {
@@ -255,32 +267,18 @@ pub fn staged_asset(
     sync_dir(parent)
 }
 
-fn stream_verified(source: &Path, temp: &Path, digest: &Sha256Digest) -> Result<(), CoreError> {
+fn stream_verified(
+    source: &Path,
+    temp: &Path,
+    mut output: File,
+    digest: &Sha256Digest,
+) -> Result<(), CoreError> {
     let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
-    let mut reader = BufReader::new(input);
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp)
-        .map_err(|error| CoreError::io(temp, error))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; CHUNK];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| CoreError::io(source, error))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| CoreError::io(temp, error))?;
-    }
+    let found = hash_copy(&mut BufReader::new(input), Some(&mut output), source)?;
     output
         .sync_all()
         .map_err(|error| CoreError::io(temp, error))?;
-    match digest_of(hasher.finalize())? == *digest {
+    match found == *digest {
         true => Ok(()),
         false => Err(CoreError::CorruptAsset(source.to_path_buf())),
     }
@@ -386,5 +384,71 @@ pub fn require(root: &Path) -> Result<(), CoreError> {
     match ledger_path(root).is_file() {
         true => Ok(()),
         false => Err(CoreError::NotInitialized(root.to_path_buf())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("platenpus-fsx-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("scratch");
+        path
+    }
+
+    #[test]
+    fn write_atomic_retries_past_a_stale_temp_with_its_own_pid() {
+        let dir = scratch("atomic");
+        let target = dir.join("value.json");
+        let pid = std::process::id();
+        for counter in 0..6 {
+            fs::write(
+                dir.join(format!(".value.json.{pid}.{counter}.tmp")),
+                b"{stale",
+            )
+            .expect("stale");
+        }
+        write_atomic(&target, b"fresh").expect("atomic write");
+        assert_eq!(fs::read(&target).expect("target"), b"fresh");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_asset_retries_past_a_stale_temp_with_its_own_pid() {
+        let dir = scratch("asset");
+        let source = dir.join("source.tif");
+        fs::write(&source, b"payload").expect("source");
+        let digest = hash_file(&source).expect("digest");
+        let destination = dir.join("payload.tif");
+        let pid = std::process::id();
+        for counter in 0..6 {
+            fs::write(
+                dir.join(format!(".payload.tif.{pid}.{counter}.tmp")),
+                b"{stale",
+            )
+            .expect("stale");
+        }
+        staged_asset(&destination, &source, &digest).expect("staged");
+        assert_eq!(fs::read(&destination).expect("destination"), b"payload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_verified_refuses_a_mutated_source_without_leaving_a_destination() {
+        let dir = scratch("verify");
+        let source = dir.join("source.tif");
+        fs::write(&source, b"original").expect("source");
+        let digest = hash_file(&source).expect("digest");
+        fs::write(&source, b"mutated!").expect("mutate");
+        let destination = dir.join("staged.tif");
+        assert!(matches!(
+            staged_asset(&destination, &source, &digest),
+            Err(CoreError::CorruptAsset(_))
+        ));
+        assert!(!destination.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

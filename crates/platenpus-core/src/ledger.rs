@@ -1,12 +1,11 @@
 use platenpus_contracts::{
     AssertionRecord, CaptureRecord, ChannelPlane, Contract, ContractError, EvaluationRunRecord,
-    ExportIntentAndReceipt, ItemGeometryRecord, RecordId, RelativeAssetPath, RenderRepairRecord,
+    ExportIntentAndReceipt, ItemGeometryRecord, PlaneRole, RecordId, RenderRepairRecord,
     Sha256Digest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::{CoreError, fsx};
@@ -29,14 +28,15 @@ struct SchemaProbe {
 
 impl LedgerRecord {
     pub fn to_raw(&self) -> Result<Box<RawValue>, CoreError> {
-        Ok(match self {
-            Self::Capture(record) => serde_json::value::to_raw_value(record.as_ref())?,
-            Self::Geometry(record) => serde_json::value::to_raw_value(record.as_ref())?,
-            Self::Render(record) => serde_json::value::to_raw_value(record.as_ref())?,
-            Self::Assertion(record) => serde_json::value::to_raw_value(record.as_ref())?,
-            Self::Export(record) => serde_json::value::to_raw_value(record.as_ref())?,
-            Self::Evaluation(record) => serde_json::value::to_raw_value(record.as_ref())?,
-        })
+        let raw = match self {
+            Self::Capture(record) => serde_json::value::to_raw_value(record.as_ref()),
+            Self::Geometry(record) => serde_json::value::to_raw_value(record.as_ref()),
+            Self::Render(record) => serde_json::value::to_raw_value(record.as_ref()),
+            Self::Assertion(record) => serde_json::value::to_raw_value(record.as_ref()),
+            Self::Export(record) => serde_json::value::to_raw_value(record.as_ref()),
+            Self::Evaluation(record) => serde_json::value::to_raw_value(record.as_ref()),
+        };
+        raw.map_err(CoreError::Json)
     }
 
     pub fn from_json(text: &str) -> Result<Self, CoreError> {
@@ -71,6 +71,10 @@ impl LedgerRecord {
         }
     }
 
+    pub fn validated(self) -> Result<Self, ContractError> {
+        self.validate().map(|()| self)
+    }
+
     pub fn validate(&self) -> Result<(), ContractError> {
         match self {
             Self::Capture(record) => record.validate(),
@@ -82,33 +86,74 @@ impl LedgerRecord {
         }
     }
 
-    pub fn capture_references(&self) -> Vec<(&RecordId, Option<&Sha256Digest>)> {
+    pub fn capture_references(&self) -> Vec<CaptureReference<'_>> {
         match self {
             Self::Geometry(geometry) => {
                 let mut references = Vec::new();
                 if let Some(region) = &geometry.front_region {
-                    references.push((&region.capture_id, Some(&region.capture_sha256)));
+                    references.push(CaptureReference::hashed(
+                        &region.capture_id,
+                        PlaneRole::Rgb,
+                        Some(&region.capture_sha256),
+                    ));
                 }
                 let back = &geometry.back_association;
-                if let (Some(capture_id), Some(digest)) = (&back.capture_id, &back.capture_sha256) {
-                    references.push((capture_id, Some(digest)));
+                if let Some(capture_id) = &back.capture_id {
+                    references.push(CaptureReference::hashed(
+                        capture_id,
+                        PlaneRole::Rgb,
+                        back.capture_sha256.as_ref(),
+                    ));
                 }
                 references
             }
             Self::Render(render) => {
                 let reference = &render.immutable_original_ref;
-                let mut references = vec![(&reference.capture_id, Some(&reference.rgb_sha256))];
+                let mut references = vec![CaptureReference::hashed(
+                    &reference.capture_id,
+                    PlaneRole::Rgb,
+                    Some(&reference.rgb_sha256),
+                )];
                 if let Some(ir) = &reference.ir_sha256 {
-                    references.push((&reference.capture_id, Some(ir)));
+                    references.push(CaptureReference::hashed(
+                        &reference.capture_id,
+                        PlaneRole::Ir,
+                        Some(ir),
+                    ));
                 }
                 references
             }
             Self::Assertion(assertion) => assertion
                 .evidence
                 .as_ref()
-                .map(|evidence| vec![(&evidence.capture_id, None)])
+                .map(|evidence| vec![CaptureReference::any(&evidence.capture_id)])
                 .unwrap_or_default(),
             Self::Capture(_) | Self::Export(_) | Self::Evaluation(_) => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureReference<'a> {
+    pub capture_id: &'a RecordId,
+    pub role: Option<PlaneRole>,
+    pub sha256: Option<&'a Sha256Digest>,
+}
+
+impl<'a> CaptureReference<'a> {
+    fn hashed(capture_id: &'a RecordId, role: PlaneRole, sha256: Option<&'a Sha256Digest>) -> Self {
+        Self {
+            capture_id,
+            role: Some(role),
+            sha256,
+        }
+    }
+
+    fn any(capture_id: &'a RecordId) -> Self {
+        Self {
+            capture_id,
+            role: None,
+            sha256: None,
         }
     }
 }
@@ -145,10 +190,9 @@ impl LedgerEntry {
         record: LedgerRecord,
     ) -> Result<Self, CoreError> {
         let raw = record.to_raw()?;
-        let entry_sha256 = fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &raw))?;
         Ok(Self {
+            entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &raw)),
             prev_entry_sha256,
-            entry_sha256,
             record: raw,
         })
     }
@@ -157,11 +201,8 @@ impl LedgerEntry {
         LedgerRecord::from_json(self.record.get())
     }
 
-    pub fn self_hashed(&self) -> Result<bool, CoreError> {
-        Ok(
-            fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record))?
-                == self.entry_sha256,
-        )
+    pub fn self_hashed(&self) -> bool {
+        fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record)) == self.entry_sha256
     }
 }
 
@@ -213,6 +254,16 @@ pub enum ManifestRelation {
     Current,
     Behind,
     Mismatch,
+}
+
+impl ManifestRelation {
+    pub fn usable_for_write(self) -> bool {
+        matches!(self, Self::Current)
+    }
+
+    pub fn usable_for_repair(self) -> bool {
+        matches!(self, Self::Current | Self::Behind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,15 +368,6 @@ impl Chain {
         self.entries().map(LedgerEntry::parse).collect()
     }
 
-    pub fn referenced_paths(&self) -> Result<BTreeSet<RelativeAssetPath>, CoreError> {
-        Ok(self
-            .records()?
-            .iter()
-            .flat_map(LedgerRecord::channel_planes)
-            .map(|plane| plane.path.clone())
-            .collect())
-    }
-
     pub fn damage(&self) -> Vec<LedgerDamage> {
         let head = self.manifest.declared_count();
         let mut damage = Vec::new();
@@ -375,7 +417,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
             outcome,
             anchored,
             &mut previous,
-        )?;
+        );
         anchored = matches!(chained.outcome, LineOutcome::Parsed(_));
         lines.push(chained);
     }
@@ -389,7 +431,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
             Ok(entry),
             anchored,
             &mut previous,
-        )?;
+        );
         lines.push(chained);
         fragment = None;
     }
@@ -408,25 +450,25 @@ fn chain_line(
     outcome: Result<LedgerEntry, serde_json::Error>,
     anchored: bool,
     previous: &mut Option<Sha256Digest>,
-) -> Result<ChainLine, CoreError> {
+) -> ChainLine {
     match outcome {
         Ok(entry) => {
             let previous_matches =
                 !anchored || entry.prev_entry_sha256.as_ref() == previous.as_ref();
-            let linked = previous_matches && entry.self_hashed()?;
+            let linked = previous_matches && entry.self_hashed();
             *previous = Some(entry.entry_sha256.clone());
-            Ok(ChainLine {
+            ChainLine {
                 number,
                 byte_offset,
                 outcome: LineOutcome::Parsed(entry),
                 linked,
-            })
+            }
         }
-        Err(error) => Ok(ChainLine {
+        Err(error) => ChainLine {
             number,
             byte_offset,
             outcome: LineOutcome::Unparseable(error),
             linked: false,
-        }),
+        },
     }
 }
