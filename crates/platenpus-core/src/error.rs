@@ -1,4 +1,4 @@
-use platenpus_contracts::{ContractError, RecordId};
+use platenpus_contracts::{ContractError, RecordId, Sha256Digest};
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -11,17 +11,19 @@ pub enum CoreError {
     DirtyArchive(PathBuf),
     #[error("content-addressed asset bytes do not match their digest: {0}")]
     CorruptAsset(PathBuf),
-    #[error("capture id already recorded: {0}")]
-    DuplicateCaptureId(RecordId),
+    #[error("record id already recorded: {0}")]
+    DuplicateRecordId(RecordId),
+    #[error("record references an unknown capture: {0}")]
+    DanglingCapture(RecordId),
+    #[error("record references capture {capture_id} with an unrecorded digest: {found:?}")]
+    CaptureDigestMismatch {
+        capture_id: RecordId,
+        found: Option<Sha256Digest>,
+    },
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),
-    #[error("ledger line {line} is corrupt: {source}")]
-    CorruptLedger {
-        line: usize,
-        source: serde_json::Error,
-    },
-    #[error("ledger line {0} is empty")]
-    EmptyLedgerLine(usize),
+    #[error("ledger line {line} is corrupt: {detail}")]
+    CorruptLedger { line: usize, detail: String },
     #[error("ledger ends with a torn line at byte {byte_offset} (line {line})")]
     TornLedgerTail { line: usize, byte_offset: u64 },
     #[error("ledger hash chain mismatch at line {line}")]

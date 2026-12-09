@@ -10,7 +10,7 @@ mod verify;
 pub use error::CoreError;
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
-    ArchiveIssue, ArchiveSummary, IngestReceipt, IngestRequest, IssueKind, VerificationIssue,
-    VerificationReport, append, entries, ingest_file, init, read_manifest, repair_manifest, status,
-    verify,
+    ArchiveSummary, IngestReceipt, IngestRequest, RepairReceipt, append, entries, ingest_file,
+    init, read_manifest, repair_manifest, status, verify,
 };
+pub use verify::{ArchiveIssue, IssueKind, VerificationIssue, VerificationReport};

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::{Contract, ContractError, GitSha, ProducerVersion, RecordId, Revision, Sha256Digest};
+use crate::{
+    BaselineId, Contract, ContractError, CorpusId, GitSha, MetricName, ProducerVersion, RecordId,
+    Revision, Sha256Digest,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ClimbName {
@@ -131,14 +134,14 @@ pub struct EvaluationRunRecord {
     pub revision: Revision,
     pub producer_version: ProducerVersion,
     pub climb_name: ClimbName,
-    pub corpus_id: String,
+    pub corpus_id: CorpusId,
     pub split: CorpusSplit,
-    pub baseline_id: String,
+    pub baseline_id: BaselineId,
     pub candidate_git_sha: GitSha,
     pub artifact_sha256: Sha256Digest,
     pub host_environment: Option<HostEnvironment>,
     pub hypothesis: String,
-    pub preregistered_primary_metric: String,
+    pub preregistered_primary_metric: MetricName,
     pub gates: BTreeMap<GateName, EvalGateResult>,
     pub missing_cells: Vec<String>,
     pub random_seed: Option<u64>,
@@ -162,8 +165,7 @@ impl EvaluationRunRecord {
         {
             return Err(ContractError::FieldValueMismatch("scores"));
         }
-        if self.hypothesis.trim().is_empty() || self.preregistered_primary_metric.trim().is_empty()
-        {
+        if self.hypothesis.trim().is_empty() {
             return Err(ContractError::EmptyField("hypothesis"));
         }
         if let Some(host) = &self.host_environment {

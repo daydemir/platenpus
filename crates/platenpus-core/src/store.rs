@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use crate::ledger::{MANIFEST_FORMAT_VERSION, ManifestRelation};
-use crate::{ArchiveManifest, CoreError, LedgerEntry, LedgerRecord, fsx};
+use crate::ledger::{
+    ArchiveManifest, Chain, LedgerDamage, ManifestRelation, ManifestState, read_chain,
+};
+use crate::{CoreError, LedgerEntry, LedgerRecord, VerificationReport, fsx, verify::orphans};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestRequest {
@@ -39,179 +41,10 @@ pub struct ArchiveSummary {
     pub evaluation_runs: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct VerificationIssue {
-    pub record_id: RecordId,
-    pub kind: IssueKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum IssueKind {
-    DuplicateId,
-    InvalidContract(platenpus_contracts::ContractError),
-    AssetMissing {
-        path: RelativeAssetPath,
-    },
-    AssetUnreadable {
-        path: RelativeAssetPath,
-        detail: String,
-    },
-    AssetHashMismatch {
-        path: RelativeAssetPath,
-        found: Sha256Digest,
-    },
-    NonMonotonicRevision {
-        revisions: Vec<u32>,
-    },
-    DanglingSupersedes {
-        previous: u32,
-    },
-    DanglingCapture {
-        capture_id: RecordId,
-    },
-    CaptureHashMismatch {
-        capture_id: RecordId,
-        found: Sha256Digest,
-    },
-    DuplicateReconciledExport {
-        attempt_id: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ArchiveIssue {
-    ManifestMissing,
-    ManifestUnreadable {
-        detail: String,
-    },
-    ManifestVersionUnsupported {
-        found: u32,
-        expected: u32,
-    },
-    ManifestBehindLedger {
-        manifest_seq: usize,
-        ledger_seq: usize,
-    },
-    ManifestMismatch {
-        expected_head: Option<Sha256Digest>,
-        found_head: Option<Sha256Digest>,
-        expected_count: usize,
-        found_count: usize,
-    },
-    TornLedgerTail {
-        line: usize,
-        byte_offset: u64,
-    },
-    UnparseableEntry {
-        line: usize,
-    },
-    ChainMismatch {
-        line: usize,
-    },
-    OrphanAsset {
-        path: String,
-    },
-    RawDirUnreadable {
-        detail: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct VerificationReport {
-    pub ok: bool,
-    pub records_checked: usize,
-    pub assets_checked: usize,
-    pub logical_items_checked: usize,
-    pub archive_issues: Vec<ArchiveIssue>,
-    pub issues: Vec<VerificationIssue>,
-}
-
-impl VerificationIssue {
-    pub fn new(record_id: impl Into<RecordId>, kind: IssueKind) -> Self {
-        Self {
-            record_id: record_id.into(),
-            kind,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LedgerScan {
-    lines: Vec<String>,
-    tail: Option<fsx::LedgerTail>,
-    terminated: bool,
-    length: u64,
-}
-
-impl LedgerScan {
-    pub fn depth(&self) -> usize {
-        self.lines.len()
-    }
-
-    pub fn tail(&self) -> Option<&fsx::LedgerTail> {
-        self.tail.as_ref()
-    }
-
-    pub fn missing_terminator(&self) -> bool {
-        !self.terminated && !self.lines.is_empty()
-    }
-
-    pub fn torn_tail(&self) -> Option<(usize, u64)> {
-        match self.tail() {
-            Some(tail) => Some((tail.line, tail.byte_offset)),
-            None if self.missing_terminator() => Some((self.depth(), self.length)),
-            None => None,
-        }
-    }
-
-    pub fn parse(&self) -> Result<Vec<LedgerEntry>, CoreError> {
-        self.lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| {
-                serde_json::from_str::<LedgerEntry>(line).map_err(|source| {
-                    CoreError::CorruptLedger {
-                        line: index + 1,
-                        source,
-                    }
-                })
-            })
-            .collect()
-    }
-
-    pub fn lines_with_depth(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| (index + 1, line.as_str()))
-    }
-}
-
-fn scan_ledger(root: &Path) -> Result<LedgerScan, CoreError> {
-    let text = fsx::read_ledger_text(&fsx::ledger_path(root))?;
-    let mut lines = text.lines;
-    let mut tail = text.tail;
-    if let Some(fragment) = &tail
-        && serde_json::from_str::<LedgerEntry>(&fragment.text).is_ok()
-    {
-        lines.push(fragment.text.clone());
-        tail = None;
-    }
-    Ok(LedgerScan {
-        lines,
-        tail,
-        terminated: text.terminated,
-        length: text.length,
-    })
-}
-
-fn reject_torn_tail(scan: &LedgerScan) -> Result<(), CoreError> {
-    match scan.torn_tail() {
-        Some((line, byte_offset)) => Err(CoreError::TornLedgerTail { line, byte_offset }),
-        None => Ok(()),
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairReceipt {
+    pub manifest: ArchiveManifest,
+    pub quarantined_assets: Vec<String>,
 }
 
 pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
@@ -220,7 +53,11 @@ pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
     fsx::ensure_root(root)?;
     fsx::write_atomic(&fsx::ledger_path(root), b"")?;
     fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::default())?;
-    crate::summary::summarize(root, &[])
+    crate::summary::summarize(root, &chain_entries(root)?)
+}
+
+fn chain_entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
+    Ok(read_chain(root)?.entries().cloned().collect())
 }
 
 fn reject_existing(root: &Path) -> Result<(), CoreError> {
@@ -252,170 +89,230 @@ fn reject_existing(root: &Path) -> Result<(), CoreError> {
 }
 
 pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
-    fsx::require_initialized(root)?;
+    fsx::require(root, fsx::Requirement::Manifest)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let entries = read_verified_chain(root)?;
     crate::summary::summarize(root, &entries)
 }
 
 pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
-    let scan = scan_ledger(root)?;
-    reject_torn_tail(&scan)?;
-    scan.parse()
-}
-
-fn verify_chain(entries: &[LedgerEntry]) -> Result<(), CoreError> {
-    let mut previous: Option<Sha256Digest> = None;
-    for (index, entry) in entries.iter().enumerate() {
-        if !entry.links_to(previous.as_ref())? {
-            return Err(CoreError::ChainMismatch { line: index + 1 });
-        }
-        previous = Some(entry.entry_sha256.clone());
-    }
-    Ok(())
+    read_verified_chain(root)
 }
 
 fn read_verified_chain(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
-    let entries = entries(root)?;
-    verify_chain(&entries)?;
-    Ok(entries)
-}
-
-fn manifest_relation(
-    manifest: &ArchiveManifest,
-    entries: &[LedgerEntry],
-) -> Result<ManifestRelation, CoreError> {
-    if manifest.format_version != MANIFEST_FORMAT_VERSION {
-        return Err(CoreError::UnsupportedManifestVersion {
-            found: manifest.format_version,
-            expected: MANIFEST_FORMAT_VERSION,
-        });
+    let chain = read_chain(root)?;
+    match chain.damage().as_slice() {
+        [] => {}
+        [LedgerDamage::TornTail { line, byte_offset }] => {
+            return Err(CoreError::TornLedgerTail {
+                line: *line,
+                byte_offset: *byte_offset,
+            });
+        }
+        [LedgerDamage::Unlinked { line }, ..] => {
+            return Err(CoreError::ChainMismatch { line: *line });
+        }
+        [damage @ LedgerDamage::Unparseable { .. }, ..] => return Err(damage.error()),
+        _ => {
+            let line = chain.damage()[0].line();
+            return Err(CoreError::ChainMismatch { line });
+        }
     }
-    Ok(manifest.relation(entries.len(), |index| {
-        entries.get(index).map(|entry| &entry.entry_sha256)
-    }))
+    Ok(chain.entries().cloned().collect())
 }
 
-fn preflight_manifest(root: &Path, entries: &[LedgerEntry]) -> Result<(), CoreError> {
-    let manifest = read_manifest(root)?;
-    if manifest_relation(&manifest, entries)? == ManifestRelation::Current {
-        return Ok(());
+fn preflight(chain: &Chain) -> Result<ArchiveManifest, CoreError> {
+    if let [damage, ..] = chain.damage().as_slice() {
+        return Err(damage.error());
     }
-    Err(CoreError::ManifestMismatch {
-        manifest_seq: manifest.record_count,
-        ledger_seq: entries.len(),
-    })
+    match &chain.manifest {
+        ManifestState::Parsed(manifest)
+            if manifest.relation(&chain.hashes()) == ManifestRelation::Current =>
+        {
+            Ok(manifest.clone())
+        }
+        ManifestState::Parsed(manifest) => Err(CoreError::ManifestMismatch {
+            manifest_seq: manifest.record_count,
+            ledger_seq: chain.hashes().len(),
+        }),
+        ManifestState::Missing | ManifestState::Unreadable(_) => Err(CoreError::ManifestMismatch {
+            manifest_seq: 0,
+            ledger_seq: chain.hashes().len(),
+        }),
+        ManifestState::UnsupportedVersion { found, expected } => {
+            Err(CoreError::UnsupportedManifestVersion {
+                found: *found,
+                expected: *expected,
+            })
+        }
+    }
 }
 
-fn seal_entry(entries: &[LedgerEntry], record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
-    LedgerEntry::seal(
-        entries.last().map(|entry| entry.entry_sha256.clone()),
-        record,
-    )
+fn seal_entry(chain: &Chain, record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
+    LedgerEntry::seal(chain.hashes().last().cloned(), record)
 }
 
 fn append_entry(root: &Path, entry: &LedgerEntry) -> Result<(), CoreError> {
     fsx::append_line(&fsx::ledger_path(root), &serde_json::to_string(entry)?)
 }
 
-fn write_manifest(root: &Path, sealed: &[LedgerEntry]) -> Result<(), CoreError> {
-    fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::of(sealed))
-}
-
 pub fn append(root: &Path, record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
     record.validate().map_err(CoreError::Contract)?;
-    fsx::require_initialized(root)?;
+    fsx::require(root, fsx::Requirement::Manifest)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
-    let entries = read_verified_chain(root)?;
-    preflight_manifest(root, &entries)?;
-    let entry = seal_entry(&entries, record)?;
+    let chain = read_chain(root)?;
+    preflight(&chain)?;
+    assert_fresh(&chain, &record)?;
+    let entry = seal_entry(&chain, record)?;
     append_entry(root, &entry)?;
-    let mut sealed = entries;
-    sealed.push(entry.clone());
-    write_manifest(root, &sealed)?;
+    let mut sealed = chain.hashes();
+    sealed.push(entry.entry_sha256.clone());
+    write_manifest_of_hashes(root, &sealed)?;
     Ok(entry)
+}
+
+fn write_manifest_of_hashes(root: &Path, hashes: &[Sha256Digest]) -> Result<(), CoreError> {
+    fsx::write_json_atomic(
+        &fsx::manifest_path(root),
+        &ArchiveManifest::from_hashes(hashes),
+    )
+}
+
+fn assert_fresh(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
+    let declared = declared_captures(chain);
+    if chain.entries().any(|entry| {
+        entry
+            .parse()
+            .is_ok_and(|existing| existing.id() == record.id())
+    }) {
+        return Err(CoreError::DuplicateRecordId(record.id().clone()));
+    }
+    for (capture_id, digest) in record.capture_references() {
+        let known: Vec<&Sha256Digest> = declared
+            .iter()
+            .filter(|(id, _)| id == capture_id)
+            .map(|(_, digest)| digest)
+            .collect();
+        match known.as_slice() {
+            [] => return Err(CoreError::DanglingCapture(capture_id.clone())),
+            known if digest.is_some_and(|digest| !known.contains(&digest)) => {
+                return Err(CoreError::CaptureDigestMismatch {
+                    capture_id: capture_id.clone(),
+                    found: digest.cloned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn declared_captures(chain: &Chain) -> Vec<(RecordId, Sha256Digest)> {
+    chain
+        .entries()
+        .filter_map(|entry| entry.parse().ok())
+        .filter_map(|record| match record {
+            LedgerRecord::Capture(capture) => Some(*capture),
+            _ => None,
+        })
+        .flat_map(|capture| {
+            let id = capture.id;
+            capture
+                .channel_planes
+                .into_iter()
+                .map(move |plane| (id.clone(), plane.sha256))
+        })
+        .collect()
 }
 
 pub fn read_manifest(root: &Path) -> Result<ArchiveManifest, CoreError> {
     fsx::read_json(&fsx::manifest_path(root))
 }
 
-enum ManifestDisposition {
-    Current(ArchiveManifest),
-    Rebuild,
-}
-
-fn manifest_disposition(
-    root: &Path,
-    entries: &[LedgerEntry],
-) -> Result<ManifestDisposition, CoreError> {
-    let manifest = match read_manifest(root) {
-        Ok(manifest) => manifest,
-        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ManifestDisposition::Rebuild);
-        }
-        Err(CoreError::Json(_)) => return Ok(ManifestDisposition::Rebuild),
-        Err(error) => return Err(error),
-    };
-    match manifest_relation(&manifest, entries)? {
-        ManifestRelation::Current => Ok(ManifestDisposition::Current(manifest)),
-        ManifestRelation::Behind => Ok(ManifestDisposition::Rebuild),
-        ManifestRelation::Mismatch => Err(CoreError::ManifestMismatch {
-            manifest_seq: manifest.record_count,
-            ledger_seq: entries.len(),
-        }),
-    }
-}
-
-pub fn repair_manifest(root: &Path) -> Result<ArchiveManifest, CoreError> {
-    fsx::require_ledger(root)?;
+pub fn repair_manifest(root: &Path) -> Result<RepairReceipt, CoreError> {
+    fsx::require(root, fsx::Requirement::Ledger)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
-    let scan = scan_ledger(root)?;
-    let entries = scan.parse()?;
-    verify_chain(&entries)?;
-    let disposition = manifest_disposition(root, &entries)?;
-    match scan.tail() {
-        Some(tail) => fsx::truncate_file(&fsx::ledger_path(root), tail.byte_offset)?,
-        None if scan.missing_terminator() => fsx::append_bytes(&fsx::ledger_path(root), b"\n")?,
-        None => {}
-    }
-    match disposition {
-        ManifestDisposition::Current(manifest) => Ok(manifest),
-        ManifestDisposition::Rebuild => {
-            let repaired = ArchiveManifest::of(&entries);
-            fsx::write_json_atomic(&fsx::manifest_path(root), &repaired)?;
-            Ok(repaired)
+    let chain = read_chain(root)?;
+    match chain.damage().as_slice() {
+        [] => {}
+        [LedgerDamage::TornTail { byte_offset, .. }] if *byte_offset == chain.length => {
+            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?
         }
+        [LedgerDamage::TornTail { byte_offset, .. }] => {
+            fsx::truncate_file(&fsx::ledger_path(root), *byte_offset)?
+        }
+        [damage, ..] => return Err(damage.error()),
     }
+    let hashes = chain.hashes();
+    let manifest = match &chain.manifest {
+        ManifestState::Parsed(manifest) => match manifest.relation(&hashes) {
+            ManifestRelation::Current => manifest.clone(),
+            ManifestRelation::Behind => rebuild(root, &chain)?,
+            ManifestRelation::Mismatch => {
+                return Err(CoreError::ManifestMismatch {
+                    manifest_seq: manifest.record_count,
+                    ledger_seq: hashes.len(),
+                });
+            }
+        },
+        ManifestState::Missing | ManifestState::Unreadable(_) => rebuild(root, &chain)?,
+        ManifestState::UnsupportedVersion { found, expected } => {
+            return Err(CoreError::UnsupportedManifestVersion {
+                found: *found,
+                expected: *expected,
+            });
+        }
+    };
+    let quarantined_assets = quarantine_orphans(root, &chain)?;
+    Ok(RepairReceipt {
+        manifest,
+        quarantined_assets,
+    })
+}
+
+fn rebuild(root: &Path, chain: &Chain) -> Result<ArchiveManifest, CoreError> {
+    let repaired = ArchiveManifest::from_hashes(&chain.hashes());
+    fsx::write_json_atomic(&fsx::manifest_path(root), &repaired)?;
+    Ok(repaired)
+}
+
+fn quarantine_orphans(root: &Path, chain: &Chain) -> Result<Vec<String>, CoreError> {
+    let references = crate::verify::referenced_paths(chain);
+    let found = orphans(root, &references)?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let quarantine = fsx::quarantine_dir(root);
+    fsx::ensure_dir(&quarantine)?;
+    for relative in &found {
+        let source = fsx::archive_root(root).join(relative);
+        let name = source
+            .file_name()
+            .ok_or_else(|| CoreError::NonUtf8Path(source.clone()))?;
+        std::fs::rename(&source, quarantine.join(name))
+            .map_err(|error| CoreError::io(&source, error))?;
+    }
+    fsx::sync_dir(&quarantine)?;
+    Ok(found)
 }
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt, CoreError> {
-    fsx::require_initialized(root)?;
-    let bytes = fsx::read_bytes(&request.source_path)?;
-    let digest = fsx::hash_bytes(&bytes)?;
+    fsx::require(root, fsx::Requirement::Manifest)?;
     let (original_filename, extension) = file_parts(&request.source_path)?;
+    let digest = fsx::hash_file(&request.source_path)?;
     let relative = fsx::raw_asset_path(&digest, &extension)?;
     let record = capture_record(&request, &relative, &digest, &original_filename)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
-    let entries = read_verified_chain(root)?;
-    for entry in &entries {
-        if entry.parse()?.id() == &request.capture_id {
-            return Err(CoreError::DuplicateCaptureId(request.capture_id.clone()));
-        }
-    }
-    preflight_manifest(root, &entries)?;
+    let chain = read_chain(root)?;
+    preflight(&chain)?;
+    assert_fresh(&chain, &LedgerRecord::Capture(Box::new(record.clone())))?;
     let asset = fsx::archive_root(root).join(relative.as_str());
-    let created = fsx::staged_asset(&asset, &bytes, &digest)?;
-    let entry = seal_entry(&entries, LedgerRecord::Capture(Box::new(record.clone())))?;
-    if let Err(error) = append_entry(root, &entry) {
-        if created {
-            let _ = fsx::remove_file(&asset);
-        }
-        return Err(error);
-    }
-    let mut sealed = entries;
-    sealed.push(entry);
-    write_manifest(root, &sealed)?;
+    fsx::staged_asset(&asset, &request.source_path, &digest)?;
+    let entry = seal_entry(&chain, LedgerRecord::Capture(Box::new(record.clone())))?;
+    append_entry(root, &entry)?;
+    let mut sealed = chain.hashes();
+    sealed.push(entry.entry_sha256.clone());
+    write_manifest_of_hashes(root, &sealed)?;
     Ok(IngestReceipt { record })
 }
 
@@ -474,8 +371,8 @@ fn capture_record(
 }
 
 pub fn verify(root: &Path) -> Result<VerificationReport, CoreError> {
-    fsx::require_ledger(root)?;
+    fsx::require(root, fsx::Requirement::Ledger)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
-    let scan = scan_ledger(root)?;
-    crate::verify::verify(root, &scan)
+    let chain = read_chain(root)?;
+    crate::verify::verify(root, &chain)
 }

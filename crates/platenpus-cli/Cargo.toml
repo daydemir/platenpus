@@ -20,4 +20,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+platenpus-core.workspace = true
+platenpus-contracts.workspace = true
 platenpus-fixtures.workspace = true

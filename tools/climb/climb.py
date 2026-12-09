@@ -504,6 +504,7 @@ Score Anchors:
 Grader Rules:
 {GRADER_RULES}
 
+Do NOT call any tools, read files, or run commands — all workspace source files and Tier 1 check results are already provided inline below.
 Return ONLY a single valid JSON object (no markdown fences, no prose outside JSON) with this exact schema:
 {{
   "categories": {{

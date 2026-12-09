@@ -3,8 +3,8 @@ use std::path::{Component, Path};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[serde(tag = "error", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum ContractError {
     #[error("field must not be empty: {0}")]
     EmptyField(&'static str),
@@ -95,6 +95,10 @@ string_newtype!(LogicalItemId, "logical_item_id", |_| Ok(()));
 string_newtype!(BatchId, "batch_id", |_| Ok(()));
 string_newtype!(ProducerVersion, "producer_version", |_| Ok(()));
 string_newtype!(PersonId, "local_person_id", |_| Ok(()));
+string_newtype!(CorpusId, "corpus_id", |_| Ok(()));
+string_newtype!(BaselineId, "baseline_id", |_| Ok(()));
+string_newtype!(MetricName, "preregistered_primary_metric", |_| Ok(()));
+string_newtype!(AttemptId, "attempt_id", |_| Ok(()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtcTimestamp(OffsetDateTime);

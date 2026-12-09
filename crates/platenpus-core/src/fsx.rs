@@ -1,7 +1,7 @@
 use platenpus_contracts::{RelativeAssetPath, Sha256Digest};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,9 +9,12 @@ use crate::CoreError;
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const RAW_DIR: &str = "raw";
+pub const QUARANTINE_DIR: &str = "quarantine";
 pub const LEDGER_FILE: &str = "ledger.jsonl";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const LOCK_FILE: &str = ".lock";
+
+const CHUNK: usize = 65536;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -21,6 +24,10 @@ pub fn archive_root(root: &Path) -> PathBuf {
 
 pub fn raw_dir(root: &Path) -> PathBuf {
     archive_root(root).join(RAW_DIR)
+}
+
+pub fn quarantine_dir(root: &Path) -> PathBuf {
+    archive_root(root).join(QUARANTINE_DIR)
 }
 
 pub fn ledger_path(root: &Path) -> PathBuf {
@@ -36,12 +43,30 @@ pub fn lock_path(root: &Path) -> PathBuf {
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> Result<Sha256Digest, CoreError> {
-    Sha256Digest::from_hex(&hex::encode(Sha256::digest(bytes))).map_err(CoreError::Contract)
+    digest_of(Sha256::digest(bytes))
+}
+
+fn digest_of(digest: impl AsRef<[u8]>) -> Result<Sha256Digest, CoreError> {
+    Sha256Digest::from_hex(&hex::encode(digest)).map_err(CoreError::Contract)
 }
 
 pub fn hash_file(path: &Path) -> Result<Sha256Digest, CoreError> {
-    let bytes = fs::read(path).map_err(|source| CoreError::io(path, source))?;
-    hash_bytes(&bytes)
+    let file = File::open(path).map_err(|source| CoreError::io(path, source))?;
+    hash_reader(path, &mut BufReader::new(file))
+}
+
+fn hash_reader(path: &Path, reader: &mut impl Read) -> Result<Sha256Digest, CoreError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source| CoreError::io(path, source))?;
+        if read == 0 {
+            return digest_of(hasher.finalize());
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 pub fn ensure_dir(path: &Path) -> Result<(), CoreError> {
@@ -142,15 +167,59 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     sync_dir(parent)
 }
 
-pub fn staged_asset(path: &Path, bytes: &[u8], digest: &Sha256Digest) -> Result<bool, CoreError> {
-    match hash_file(path) {
-        Ok(found) if &found == digest => return Ok(false),
-        Ok(_) => return Err(CoreError::CorruptAsset(path.to_path_buf())),
+pub fn staged_asset(
+    destination: &Path,
+    source: &Path,
+    digest: &Sha256Digest,
+) -> Result<(), CoreError> {
+    match hash_file(destination) {
+        Ok(found) if &found == digest => return Ok(()),
+        Ok(_) => return Err(CoreError::CorruptAsset(destination.to_path_buf())),
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    write_atomic(path, bytes)?;
-    Ok(true)
+    let parent = parent_of(destination)?;
+    ensure_dir(parent)?;
+    let temp = temp_path(destination)?;
+    let staged = stream_verified(source, &temp, digest).and_then(|()| {
+        fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
+    });
+    if staged.is_err() {
+        discard(&temp);
+        return staged;
+    }
+    sync_dir(parent)
+}
+
+fn stream_verified(source: &Path, temp: &Path, digest: &Sha256Digest) -> Result<(), CoreError> {
+    let input = File::open(source).map_err(|error| CoreError::io(source, error))?;
+    let mut reader = BufReader::new(input);
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)
+        .map_err(|error| CoreError::io(temp, error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| CoreError::io(source, error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| CoreError::io(temp, error))?;
+    }
+    output
+        .sync_all()
+        .map_err(|error| CoreError::io(temp, error))?;
+    match digest_of(hasher.finalize())? == *digest {
+        true => Ok(()),
+        false => Err(CoreError::CorruptAsset(source.to_path_buf())),
+    }
 }
 
 pub fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
@@ -185,62 +254,63 @@ pub fn truncate_file(path: &Path, length: u64) -> Result<(), CoreError> {
     sync_dir(parent)
 }
 
+pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
+    fs::read(path).map_err(|source| CoreError::io(path, source))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LedgerTail {
-    pub line: usize,
-    pub text: String,
+pub struct LedgerLine {
+    pub number: usize,
     pub byte_offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerFragment {
+    pub line: usize,
+    pub byte_offset: u64,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LedgerText {
-    pub lines: Vec<String>,
-    pub tail: Option<LedgerTail>,
+    pub lines: Vec<LedgerLine>,
+    pub fragment: Option<LedgerFragment>,
     pub terminated: bool,
     pub length: u64,
 }
 
 pub fn read_ledger_text(path: &Path) -> Result<LedgerText, CoreError> {
-    let text = fs::read_to_string(path).map_err(|source| CoreError::io(path, source))?;
+    let bytes = read_bytes(path)?;
     let mut ledger = LedgerText {
-        terminated: text.ends_with('\n'),
-        length: text.len() as u64,
+        terminated: bytes.last() == Some(&b'\n'),
+        length: bytes.len() as u64,
         ..LedgerText::default()
     };
+    let mut cursor = 0usize;
     let mut offset = 0u64;
-    for segment in text.split_inclusive('\n') {
-        match segment.strip_suffix('\n') {
-            Some(line) => {
-                push_line(&mut ledger.lines, line)?;
-                offset += segment.len() as u64;
-            }
-            None => {
-                ledger.tail = Some(LedgerTail {
-                    line: ledger.lines.len() + 1,
-                    text: segment.to_owned(),
-                    byte_offset: offset,
-                });
-            }
-        }
+    while let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'\n') {
+        let end = cursor + relative;
+        ledger.lines.push(LedgerLine {
+            number: ledger.lines.len() + 1,
+            byte_offset: offset,
+            bytes: bytes[cursor..end].to_vec(),
+        });
+        offset += (relative + 1) as u64;
+        cursor = end + 1;
+    }
+    if cursor < bytes.len() {
+        ledger.fragment = Some(LedgerFragment {
+            line: ledger.lines.len() + 1,
+            byte_offset: offset,
+            bytes: bytes[cursor..].to_vec(),
+        });
     }
     Ok(ledger)
 }
 
-fn push_line(lines: &mut Vec<String>, line: &str) -> Result<(), CoreError> {
-    if line.trim().is_empty() {
-        return Err(CoreError::EmptyLedgerLine(lines.len() + 1));
-    }
-    lines.push(line.to_owned());
-    Ok(())
-}
-
-pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
-    fs::read(path).map_err(|source| CoreError::io(path, source))
-}
-
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, CoreError> {
-    let bytes = read_bytes(path)?;
-    serde_json::from_slice(&bytes).map_err(CoreError::Json)
+    serde_json::from_slice(&read_bytes(path)?).map_err(CoreError::Json)
 }
 
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
@@ -249,22 +319,20 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     write_atomic(path, &bytes)
 }
 
-pub fn remove_file(path: &Path) -> Result<(), CoreError> {
-    fs::remove_file(path).map_err(|source| CoreError::io(path, source))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requirement {
+    Ledger,
+    Manifest,
 }
 
-pub fn require_initialized(root: &Path) -> Result<(), CoreError> {
-    if manifest_path(root).is_file() && ledger_path(root).is_file() {
-        Ok(())
-    } else {
-        Err(CoreError::NotInitialized(root.to_path_buf()))
-    }
-}
-
-pub fn require_ledger(root: &Path) -> Result<(), CoreError> {
-    if ledger_path(root).is_file() {
-        Ok(())
-    } else {
-        Err(CoreError::NotInitialized(root.to_path_buf()))
+pub fn require(root: &Path, requirement: Requirement) -> Result<(), CoreError> {
+    let initialized = ledger_path(root).is_file()
+        && match requirement {
+            Requirement::Ledger => true,
+            Requirement::Manifest => manifest_path(root).is_file(),
+        };
+    match initialized {
+        true => Ok(()),
+        false => Err(CoreError::NotInitialized(root.to_path_buf())),
     }
 }

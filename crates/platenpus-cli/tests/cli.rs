@@ -1,3 +1,8 @@
+use platenpus_contracts::{
+    AcquisitionKind, BatchId, CaptureRecord, ChannelPlane, CompletionState, Contract, PhysicalSide,
+    ProducerVersion, RecordId, Revision, Sha256Digest, UtcTimestamp,
+};
+use platenpus_core::{LedgerEntry, LedgerRecord};
 use platenpus_fixtures::sandbox;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -14,21 +19,7 @@ impl Workspace {
         }
     }
 
-    fn run(&self, args: &[&str]) -> (bool, Value, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
-            .arg("--root")
-            .arg(&self.root)
-            .args(args)
-            .output()
-            .expect("run platenpus");
-        (
-            output.status.success(),
-            stdout_value(&output.stdout),
-            stdout_value(&output.stderr),
-        )
-    }
-
-    fn raw(&self, args: &[&str]) -> (bool, String, String) {
+    fn invoke(&self, args: &[&str]) -> (bool, String, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
             .arg("--root")
             .arg(&self.root)
@@ -42,20 +33,21 @@ impl Workspace {
         )
     }
 
-    fn ok(&self, args: &[&str]) -> Value {
-        let (success, value, stderr) = self.run(args);
-        assert!(success, "command failed: {args:?} -> {value} / {stderr}");
-        value
+    fn value(&self, args: &[&str]) -> Value {
+        let (success, stdout, stderr) = self.invoke(args);
+        assert!(success, "command failed: {args:?} -> {stdout} / {stderr}");
+        parse(&stdout)
     }
 
     fn fails(&self, args: &[&str]) -> Value {
-        let (success, _, stderr) = self.run(args);
+        let (success, _, stderr) = self.invoke(args);
         assert!(!success, "command should fail: {args:?}");
+        let value = parse(&stderr);
         assert!(
-            stderr.get("error").and_then(Value::as_str).is_some(),
+            value.get("error").and_then(Value::as_str).is_some(),
             "stderr must be structured JSON: {stderr}"
         );
-        stderr
+        value
     }
 
     fn archive(&self) -> PathBuf {
@@ -84,10 +76,10 @@ impl Workspace {
         ]
     }
 
-    fn scan(&self, directory: &str, bytes: &[u8]) -> String {
+    fn scan(&self, directory: &str, name: &str, bytes: &[u8]) -> String {
         let dir = self.root.join(directory);
         std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("scan.tif");
+        let path = dir.join(name);
         std::fs::write(&path, bytes).expect("source");
         path.to_string_lossy().into_owned()
     }
@@ -99,11 +91,11 @@ impl Drop for Workspace {
     }
 }
 
-fn stdout_value(bytes: &[u8]) -> Value {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
+fn parse(text: &str) -> Value {
+    if text.trim().is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(bytes).expect("structured JSON")
+        serde_json::from_str(text).expect("structured JSON")
     }
 }
 
@@ -133,10 +125,10 @@ fn tool(args: &[&str]) -> (bool, String, String) {
 #[test]
 fn init_status_and_verify_round_trip() {
     let workspace = Workspace::new("roundtrip");
-    let summary = workspace.ok(&["init"]);
+    let summary = workspace.value(&["init"]);
     assert_eq!(count(&summary, "capture_count"), 0);
     assert_eq!(count(&summary, "evaluation_runs"), 0);
-    let report = workspace.ok(&["verify"]);
+    let report = workspace.value(&["verify"]);
     assert_eq!(report["ok"], Value::Bool(true));
     assert_eq!(report["issues"], Value::Array(vec![]));
     assert_clean_workspace(&workspace.root);
@@ -185,14 +177,14 @@ fn help_and_version_exit_zero_with_human_text() {
 fn unknown_subcommand_fails_with_structured_json() {
     let (success, _, stderr) = tool(&["definitely-not-a-command"]);
     assert!(!success);
-    let value = stdout_value(stderr.as_bytes());
+    let value = parse(&stderr);
     assert!(value.get("error").and_then(Value::as_str).is_some());
 }
 
 #[test]
 fn density_matches_film_physics() {
     let workspace = Workspace::new("density");
-    let one = workspace.ok(&[
+    let one = workspace.value(&[
         "density",
         "--transmittance",
         "0.087",
@@ -202,7 +194,7 @@ fn density_matches_film_physics() {
     let density = one["relative_optical_density"].as_f64().expect("density");
     assert!((density - 1.0).abs() < 1e-9);
     assert_eq!(one["epsilon"], serde_json::json!(1e-6));
-    let clear = workspace.ok(&[
+    let clear = workspace.value(&[
         "density",
         "--transmittance",
         "0.5",
@@ -222,9 +214,9 @@ fn density_matches_film_physics() {
 #[test]
 fn ingest_is_content_addressed_and_rejects_duplicates() {
     let workspace = Workspace::new("ingest");
-    workspace.ok(&["init"]);
-    let first_source = workspace.scan("dir_a", b"deterministic-source-bytes-a");
-    let receipt = workspace.ok(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    workspace.value(&["init"]);
+    let first_source = workspace.scan("dir_a", "scan.tif", b"deterministic-source-bytes-a");
+    let receipt = workspace.value(&workspace.ingest_args(&first_source, "cap_ingest_01"));
     let plane = &receipt["record"]["channel_planes"][0];
     assert!(
         plane["sha256"]
@@ -238,16 +230,18 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
     assert!(receipt["record"]["dimensions_px"].is_null());
     assert!(receipt["record"]["actual_settings"].is_null());
 
-    let twin = workspace
-        .ok(&workspace.ingest_args(&workspace.scan("dir_b", b"other-bytes"), "cap_ingest_02"));
+    let twin = workspace.value(&workspace.ingest_args(
+        &workspace.scan("dir_b", "scan.tif", b"other-bytes"),
+        "cap_ingest_02",
+    ));
     assert_ne!(twin["record"]["channel_planes"][0]["path"], plane["path"]);
     assert_eq!(
         twin["record"]["channel_planes"][0]["original_filename"],
         plane["original_filename"]
     );
     assert_eq!(workspace.raw_file_count(), 2);
-    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 2);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
     workspace.fails(&workspace.ingest_args(&first_source, "cap_ingest_01"));
     assert_eq!(workspace.raw_file_count(), 2);
 }
@@ -255,26 +249,28 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
 #[test]
 fn identical_bytes_under_a_new_capture_id_are_accepted() {
     let workspace = Workspace::new("dedup");
-    workspace.ok(&["init"]);
+    workspace.value(&["init"]);
     let payload = b"byte-identical-payload";
-    let first =
-        workspace.ok(&workspace.ingest_args(&workspace.scan("dir_a", payload), "cap_same_01"));
-    let second =
-        workspace.ok(&workspace.ingest_args(&workspace.scan("dir_b", payload), "cap_same_02"));
+    let first = workspace.value(
+        &workspace.ingest_args(&workspace.scan("dir_a", "scan.tif", payload), "cap_same_01"),
+    );
+    let second = workspace.value(
+        &workspace.ingest_args(&workspace.scan("dir_b", "scan.tif", payload), "cap_same_02"),
+    );
     assert_eq!(
         first["record"]["channel_planes"][0]["path"],
         second["record"]["channel_planes"][0]["path"]
     );
     assert_eq!(workspace.raw_file_count(), 1);
-    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 2);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
 #[test]
 fn non_utc_timestamp_is_rejected_with_no_files_written() {
     let workspace = Workspace::new("utc");
-    workspace.ok(&["init"]);
-    let source = workspace.scan("incoming", b"payload");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"payload");
     workspace.fails(&[
         "ingest",
         "--source",
@@ -289,13 +285,13 @@ fn non_utc_timestamp_is_rejected_with_no_files_written() {
         "2025-01-01T12:00:00+02:00",
     ]);
     assert_eq!(workspace.raw_file_count(), 0);
-    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 0);
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 0);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 
-    let zero = workspace.ok(&[
+    let zero = workspace.value(&[
         "ingest",
         "--source",
-        &workspace.scan("zero", b"payload-zero"),
+        &workspace.scan("zero", "scan.tif", b"payload-zero"),
         "--capture-id",
         "cap_utc_02",
         "--batch-id",
@@ -311,8 +307,8 @@ fn non_utc_timestamp_is_rejected_with_no_files_written() {
 #[test]
 fn bad_side_and_missing_provenance_write_nothing() {
     let workspace = Workspace::new("reject");
-    workspace.ok(&["init"]);
-    let source = workspace.scan("incoming", b"payload");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"payload");
     workspace.fails(&[
         "ingest",
         "--source",
@@ -339,15 +335,15 @@ fn bad_side_and_missing_provenance_write_nothing() {
     ]);
     workspace.fails(&["ingest", "--source", &source, "--capture-id", "cap_bad_03"]);
     assert_eq!(workspace.raw_file_count(), 0);
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
 #[test]
 fn tampered_asset_and_ledger_both_fail_verification() {
     let workspace = Workspace::new("tamper");
-    workspace.ok(&["init"]);
-    let source = workspace.scan("incoming", b"asset-bytes");
-    let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"asset-bytes");
+    let receipt = workspace.value(&workspace.ingest_args(&source, "cap_ingest_01"));
     let asset = workspace.archive().join(
         receipt["record"]["channel_planes"][0]["path"]
             .as_str()
@@ -356,40 +352,85 @@ fn tampered_asset_and_ledger_both_fail_verification() {
     let mut bytes = std::fs::read(&asset).expect("read");
     bytes.push(0);
     std::fs::write(&asset, bytes).expect("tamper");
-    let (success, report, _) = workspace.run(&["verify"]);
+    let (success, report, _) = workspace.invoke(&["verify"]);
     assert!(!success);
-    assert_eq!(report["issues"][0]["kind"]["kind"], "asset_hash_mismatch");
+    assert_eq!(
+        parse(&report)["issues"][0]["kind"]["kind"],
+        "asset_hash_mismatch"
+    );
 
     let ledger = workspace.archive().join("ledger.jsonl");
     let text = std::fs::read_to_string(&ledger).expect("ledger");
     std::fs::write(&ledger, text.replace("cap_ingest_01", "cap_ingest_09")).expect("tamper");
-    let (success, report, _) = workspace.run(&["verify"]);
+    let (success, report, _) = workspace.invoke(&["verify"]);
     assert!(!success);
-    assert_eq!(report["archive_issues"][0]["kind"], "chain_mismatch");
+    assert_eq!(
+        parse(&report)["archive_issues"][0]["kind"],
+        "chain_mismatch"
+    );
 }
 
 #[test]
 fn orphan_asset_is_reported_through_the_cli() {
     let workspace = Workspace::new("orphan");
-    workspace.ok(&["init"]);
+    workspace.value(&["init"]);
     std::fs::write(workspace.archive().join("raw/stray.tif"), b"stranger").expect("stray");
-    let (success, report, _) = workspace.raw(&["verify"]);
+    let (success, report, _) = workspace.invoke(&["verify"]);
     assert!(!success);
-    let value = serde_json::from_str::<Value>(&report).expect("json");
+    let value = parse(&report);
     assert_eq!(value["archive_issues"][0]["kind"], "orphan_asset");
     assert_eq!(value["archive_issues"][0]["path"], "raw/stray.tif");
 }
 
 #[test]
+fn repair_manifest_quarantines_an_orphan_and_verify_then_succeeds() {
+    let workspace = Workspace::new("quarantine");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "crash.tif", b"crash-payload");
+    let receipt = workspace.value(&workspace.ingest_args(&source, "cap_crash"));
+    let quarantined = workspace.archive().join("raw/orphan_left_by_crash.tif");
+    std::fs::write(&quarantined, b"unreferenced").expect("orphan");
+
+    let repaired = workspace.value(&["repair-manifest"]);
+    assert_eq!(
+        repaired["quarantined_assets"],
+        serde_json::json!(["raw/orphan_left_by_crash.tif"])
+    );
+    assert!(!quarantined.exists());
+    assert!(
+        workspace
+            .archive()
+            .join("quarantine/orphan_left_by_crash.tif")
+            .is_file()
+    );
+    let report = workspace.value(&["verify"]);
+    assert_eq!(report["ok"], Value::Bool(true));
+    assert_eq!(repaired["manifest"]["record_count"], serde_json::json!(1));
+    assert_eq!(
+        repaired["manifest"]["head_entry_sha256"],
+        serde_json::json!(
+            platenpus_core::entries(&workspace.root)
+                .expect("entries")
+                .last()
+                .expect("head")
+                .entry_sha256
+        )
+    );
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 1);
+    let plane = receipt["record"]["channel_planes"][0]["path"]
+        .as_str()
+        .expect("path");
+    assert!(workspace.archive().join(plane).is_file());
+}
+
+#[test]
 fn repair_manifest_recovers_a_behind_manifest() {
     let workspace = Workspace::new("repair");
-    workspace.ok(&["init"]);
-    let source = workspace.scan("incoming", b"asset-bytes");
-    let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"asset-bytes");
+    workspace.value(&workspace.ingest_args(&source, "cap_ingest_01"));
     let manifest_path = workspace.archive().join("manifest.json");
-    let manifest =
-        serde_json::from_str::<Value>(&std::fs::read_to_string(&manifest_path).expect("manifest"))
-            .expect("json");
+    let manifest = parse(&std::fs::read_to_string(&manifest_path).expect("manifest"));
     std::fs::write(
         &manifest_path,
         serde_json::json!({
@@ -400,30 +441,134 @@ fn repair_manifest_recovers_a_behind_manifest() {
         .to_string(),
     )
     .expect("write");
-    let (success, report, _) = workspace.raw(&["verify"]);
+    let (success, report, _) = workspace.invoke(&["verify"]);
     assert!(!success);
-    let value = serde_json::from_str::<Value>(&report).expect("json");
-    assert_eq!(value["archive_issues"][0]["kind"], "manifest_behind_ledger");
-    let repaired = workspace.ok(&["repair-manifest"]);
-    assert_eq!(repaired["record_count"], manifest["record_count"]);
-    assert_eq!(repaired["head_entry_sha256"], manifest["head_entry_sha256"]);
-    let value = workspace.ok(&["verify"]);
-    assert_eq!(value["ok"], Value::Bool(true));
-    assert!(
-        receipt["record"]["channel_planes"][0]["path"]
-            .as_str()
-            .is_some()
+    assert_eq!(
+        parse(&report)["archive_issues"][0]["kind"],
+        "manifest_behind_ledger"
     );
+    let repaired = workspace.value(&["repair-manifest"]);
+    assert_eq!(
+        repaired["manifest"]["record_count"],
+        manifest["record_count"]
+    );
+    assert_eq!(
+        repaired["manifest"]["head_entry_sha256"],
+        manifest["head_entry_sha256"]
+    );
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn invalid_contract_entry_serializes_a_clean_verifier_report() {
+    let workspace = Workspace::new("invalid-contract");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "scan.tif", b"payload");
+    workspace.value(&workspace.ingest_args(&source, "cap_ok"));
+    let bad = CaptureRecord {
+        schema_version: Contract::CaptureV1,
+        id: RecordId::new("cap_empty_planes").expect("id"),
+        revision: Revision::new(1).expect("revision"),
+        producer_version: ProducerVersion::new("platenpus-cli/0.1.0").expect("producer"),
+        batch_id: BatchId::new("batch_it").expect("batch"),
+        physical_side: PhysicalSide::Front,
+        pass_index: std::num::NonZeroU32::MIN,
+        acquisition_kind: AcquisitionKind::FileIngest,
+        device: None,
+        backend: None,
+        requested_settings: None,
+        actual_settings: None,
+        dimensions_px: None,
+        effective_bit_depth: None,
+        container_bit_depth: None,
+        transfer_function: None,
+        icc_profile_ref: None,
+        black_level_ref: None,
+        white_level_ref: None,
+        channel_planes: Vec::<ChannelPlane>::new(),
+        completion_state: CompletionState::Completed,
+        captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").expect("stamp"),
+    };
+    let previous = platenpus_core::entries(&workspace.root)
+        .expect("entries")
+        .last()
+        .map(|entry| entry.entry_sha256.clone());
+    let entry = LedgerEntry::seal(previous, LedgerRecord::Capture(Box::new(bad))).expect("seal");
+    let ledger = workspace.archive().join("ledger.jsonl");
+    let mut text = std::fs::read_to_string(&ledger).expect("ledger");
+    text.push_str(&serde_json::to_string(&entry).expect("entry"));
+    text.push('\n');
+    std::fs::write(&ledger, &text).expect("append");
+    let head = serde_json::from_str::<Value>(text.lines().last().expect("tail")).expect("json");
+    std::fs::write(
+        workspace.archive().join("manifest.json"),
+        serde_json::json!({
+            "format_version": 1,
+            "head_entry_sha256": head["entry_sha256"],
+            "record_count": 2,
+        })
+        .to_string(),
+    )
+    .expect("manifest");
+
+    let (success, report, _) = workspace.invoke(&["verify"]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(value["issues"][0]["kind"]["kind"], "invalid_contract");
+    assert_eq!(value["issues"][0]["kind"]["error"], "empty_field");
+    assert_eq!(value["issues"][0]["kind"]["detail"], "channel_planes");
+    assert_eq!(value["archive_issues"], Value::Array(vec![]));
+}
+
+#[test]
+fn torn_multibyte_tail_repairs_without_utf8_errors() {
+    let workspace = Workspace::new("torn-utf8");
+    workspace.value(&["init"]);
+    let source = workspace.scan("incoming", "Şükrü.tif", b"non-ascii-name-payload");
+    workspace.value(&workspace.ingest_args(&source, "cap_sukru"));
+    let ledger = workspace.archive().join("ledger.jsonl");
+    let mut text = std::fs::read(&ledger).expect("ledger");
+    let head = serde_json::from_slice::<Value>(&text).expect("entry json");
+    let head_hash = head["entry_sha256"].as_str().expect("hash").to_owned();
+    let mut torn = serde_json::to_vec(&LedgerEntry {
+        prev_entry_sha256: Sha256Digest::from_hex(head_hash.trim_start_matches("sha256:")).ok(),
+        entry_sha256: Sha256Digest::from_hex(&"a".repeat(64)).expect("digest"),
+        record: serde_json::value::to_raw_value(&serde_json::json!({
+            "original_filename": "Şükrü.tif",
+        }))
+        .expect("raw"),
+    })
+    .expect("torn");
+    torn.truncate(torn.len() - 3);
+    let offset = text.len() as u64;
+    text.extend_from_slice(&torn);
+    std::fs::write(&ledger, &text).expect("torn");
+
+    let (success, report, stderr) = workspace.invoke(&["verify"]);
+    assert!(!success, "verify must fail on a torn tail: {stderr}");
+    let value = parse(&report);
+    assert_eq!(value["archive_issues"][0]["kind"], "torn_ledger_tail");
+    assert_eq!(value["archive_issues"][0]["line"], serde_json::json!(2));
+    assert_eq!(
+        value["archive_issues"][0]["byte_offset"],
+        serde_json::json!(offset)
+    );
+
+    workspace.value(&["repair-manifest"]);
+    let report = workspace.value(&["verify"]);
+    assert_eq!(report["ok"], Value::Bool(true));
+    assert!(workspace.raw_file_count() == 1);
 }
 
 #[test]
 fn concurrent_ingest_processes_keep_the_archive_sound() {
     let workspace = Workspace::new("race");
-    workspace.ok(&["init"]);
+    workspace.value(&["init"]);
     let handles: Vec<_> = (0..4)
         .map(|index| {
             let source = workspace.scan(
                 &format!("dir_{index}"),
+                "scan.tif",
                 format!("payload-{index}").as_bytes(),
             );
             let root = workspace.root.clone();
@@ -457,21 +602,21 @@ fn concurrent_ingest_processes_keep_the_archive_sound() {
     for handle in handles {
         handle.join().expect("join");
     }
-    assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 4);
+    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 4);
     assert_eq!(workspace.raw_file_count(), 4);
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
 #[test]
 fn stale_manifest_temp_does_not_brick_the_cli() {
     let workspace = Workspace::new("stale");
-    workspace.ok(&["init"]);
+    workspace.value(&["init"]);
     std::fs::write(
         workspace.archive().join(".manifest.json.4242.0.tmp"),
         b"{partial",
     )
     .expect("stale");
-    let source = workspace.scan("incoming", b"after-crash");
-    workspace.ok(&workspace.ingest_args(&source, "cap_after"));
-    assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
+    let source = workspace.scan("incoming", "scan.tif", b"after-crash");
+    workspace.value(&workspace.ingest_args(&source, "cap_after"));
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }

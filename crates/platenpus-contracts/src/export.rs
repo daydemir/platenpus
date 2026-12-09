@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::{
-    Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId, RelativeAssetPath,
-    Revision, Sha256Digest,
+    AttemptId, Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId,
+    RelativeAssetPath, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -110,7 +110,7 @@ pub struct ExportIntentAndReceipt {
     pub id: RecordId,
     pub revision: Revision,
     pub producer_version: ProducerVersion,
-    pub attempt_id: String,
+    pub attempt_id: AttemptId,
     pub destination: Destination,
     pub logical_item_id: LogicalItemId,
     pub item_revision_refs: ItemRevisionRefs,
@@ -128,9 +128,6 @@ impl ExportIntentAndReceipt {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
-        if self.attempt_id.trim().is_empty() {
-            return Err(ContractError::EmptyField("attempt_id"));
-        }
         match (self.status, &self.retained_payload_path, &self.remote_id) {
             (ReceiptStatus::UncertainLostAck, None, _) => {
                 Err(ContractError::FieldValueMismatch("retained_payload_path"))

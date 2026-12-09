@@ -111,6 +111,7 @@ pub struct AssertionRecord {
     pub producer_version: ProducerVersion,
     pub logical_item_id: LogicalItemId,
     pub subject_kind: SubjectKind,
+    pub subject_key: Option<RecordId>,
     pub field_name: FieldName,
     pub value: AssertionValue,
     pub evidence: Option<Evidence>,
@@ -129,6 +130,16 @@ impl AssertionRecord {
             return Err(ContractError::FieldValueMismatch("confidence"));
         }
         self.field_name.accepts(&self.value)?;
+        match (self.subject_kind, &self.subject_key) {
+            (SubjectKind::FaceRegion, Some(_)) => {}
+            (SubjectKind::FaceRegion, None) => {
+                return Err(ContractError::EmptyField("subject_key"));
+            }
+            (SubjectKind::Item | SubjectKind::InscriptionSpan, None) => {}
+            (SubjectKind::Item | SubjectKind::InscriptionSpan, Some(_)) => {
+                return Err(ContractError::FieldValueMismatch("subject_key"));
+            }
+        }
         match (self.state, self.superseded_revision) {
             (AssertionState::Confirmed | AssertionState::Suggested, None) => Ok(()),
             (_, Some(previous)) if previous.get() < self.revision.get() => Ok(()),
@@ -189,6 +200,7 @@ mod tests {
             producer_version: ProducerVersion::new("test/1").unwrap(),
             logical_item_id: LogicalItemId::new("item_P1").unwrap(),
             subject_kind: SubjectKind::Item,
+            subject_key: None,
             field_name,
             value,
             evidence: None,

@@ -289,7 +289,7 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
   "type": "object",
   "required": [
     "schema_version", "id", "revision", "producer_version", "logical_item_id",
-    "subject_kind", "field_name", "value", "provenance", "state"
+    "subject_kind", "subject_key", "field_name", "value", "provenance", "state"
   ],
   "properties": {
     "schema_version": { "const": "assertion.v1" },
@@ -298,6 +298,10 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
     "producer_version": { "type": "string" },
     "logical_item_id": { "type": "string" },
     "subject_kind": { "enum": ["item", "face_region", "inscription_span"] },
+    "subject_key": {
+      "type": ["string", "null"],
+      "description": "Stable face identity anchor (the face-cluster id). Required for face_region, null otherwise. Supersede lineage for faces is keyed on this value, never on box_px."
+    },
     "field_name": {
       "enum": [
         "exposure_date_edtf", "lab_processing_date_edtf", "depicted_place",
@@ -740,6 +744,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "producer_version": "openscan-enrich/0.1.0",
     "logical_item_id": "item_P2",
     "subject_kind": "face_region",
+    "subject_key": "face_mehmet_01",
     "field_name": "person_identity",
     "value": { "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": { "side": "front", "capture_id": "cap_front_01", "literal_transcription": null, "region_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
@@ -755,6 +760,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "producer_version": "openscan-ui/0.1.0",
     "logical_item_id": "item_P2",
     "subject_kind": "face_region",
+    "subject_key": "face_mehmet_01",
     "field_name": "person_identity",
     "value": { "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": null,
@@ -770,6 +776,7 @@ This complete JSON sequence traces **3 physical prints (`P1`, `P2`, `P3`)** scan
     "producer_version": "openscan-ui/0.1.0",
     "logical_item_id": "item_P2",
     "subject_kind": "face_region",
+    "subject_key": "face_mehmet_01",
     "field_name": "person_identity",
     "value": { "local_person_id": "person_ali", "display_name": "Ali Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" },
     "evidence": null,

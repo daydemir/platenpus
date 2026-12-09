@@ -27,10 +27,19 @@ fn append_raw_line(root: &Path, entry: &platenpus_core::LedgerEntry) {
         lines.push(serde_json::to_string(entry).expect("entry"));
         lines
     });
-    let all: Vec<_> = entries(root).expect("entries");
+    let text = std::fs::read_to_string(root.join("archive/ledger.jsonl")).expect("ledger");
+    let count = text.lines().count();
+    let head = serde_json::from_str::<serde_json::Value>(text.lines().last().expect("tail"))
+        .expect("entry json")["entry_sha256"]
+        .clone();
     std::fs::write(
         root.join("archive/manifest.json"),
-        serde_json::to_string(&platenpus_core::ArchiveManifest::of(&all)).expect("manifest"),
+        serde_json::json!({
+            "format_version": 1,
+            "head_entry_sha256": head,
+            "record_count": count,
+        })
+        .to_string(),
     )
     .expect("manifest");
 }
@@ -180,10 +189,18 @@ fn injected_unknown_field_breaks_the_chain() {
     });
     let report = verify(&boxed.root).expect("verify");
     assert!(!report.ok);
-    assert!(report.archive_issues.iter().any(|issue| matches!(
-        issue,
-        ArchiveIssue::ChainMismatch { line: 3 } | ArchiveIssue::UnparseableEntry { line: 3 }
-    )));
+    assert!(
+        report
+            .archive_issues
+            .contains(&ArchiveIssue::ChainMismatch { line: 3 }),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .archive_issues
+            .contains(&ArchiveIssue::UnparseableEntry { line: 3 }),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -240,6 +257,34 @@ fn torn_ledger_tail_is_detected_and_repaired() {
     assert!(report.ok, "{report:?}");
     assert_eq!(report.records_checked, 16);
     assert_eq!(status(&boxed.root).expect("status").capture_count, 2);
+}
+
+#[test]
+fn zeroed_terminated_line_beyond_the_manifest_head_is_a_torn_tail() {
+    let boxed = WorkedBox::seeded("zeroed-pages");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let mut text = std::fs::read(&ledger).expect("ledger");
+    let offset = text.len() as u64;
+    text.extend_from_slice(&[0u8; 64]);
+    text.push(b'\n');
+    std::fs::write(&ledger, &text).expect("zeroed tail");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        archive_kinds(&report),
+        [&ArchiveIssue::TornLedgerTail {
+            line: 17,
+            byte_offset: offset,
+        }]
+    );
+    assert!(report.issues.is_empty());
+    assert_eq!(report.records_checked, 17);
+    repair_manifest(&boxed.root).expect("repair");
+    assert_eq!(
+        std::fs::read(&ledger).expect("ledger"),
+        &text[..offset as usize]
+    );
+    assert!(verify(&boxed.root).expect("verify").ok);
 }
 
 #[test]
@@ -310,12 +355,15 @@ fn swapped_ledger_lines_break_the_chain() {
     });
     let report = verify(&boxed.root).expect("verify");
     assert!(!report.ok);
-    assert!(
-        report
-            .archive_issues
-            .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::ChainMismatch { .. }))
+    assert_eq!(
+        archive_kinds(&report),
+        [
+            &ArchiveIssue::ChainMismatch { line: 3 },
+            &ArchiveIssue::ChainMismatch { line: 4 },
+            &ArchiveIssue::ChainMismatch { line: 5 },
+        ]
     );
+    assert!(report.issues.is_empty());
 }
 
 #[test]
@@ -371,39 +419,64 @@ fn validly_chained_invalid_contract_is_not_a_chain_mismatch() {
     )));
 }
 
+fn seal_malformed(root: &Path, text: &str) {
+    let previous = platenpus_core::entries(root)
+        .expect("entries")
+        .last()
+        .map(|entry| entry.entry_sha256.clone());
+    let record = LedgerRecord::from_json(text).expect("record");
+    let entry = platenpus_core::LedgerEntry::seal(previous, record).expect("seal");
+    append_raw_line(root, &entry);
+}
+
+#[test]
+fn append_rejects_duplicate_ids_and_dangling_captures_before_writing() {
+    let boxed = WorkedBox::seeded("append-guard");
+    let duplicate = platenpus_fixtures::geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&duplicate).expect("geometry")
+        ),
+        Err(CoreError::DuplicateRecordId(_))
+    ));
+    let dangling = platenpus_fixtures::geometry("geom_p1_rev3", 3, "item_P1", &boxed.front_sha)
+        .replace("cap_front_01", "cap_missing");
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&dangling).expect("geometry")
+        ),
+        Err(CoreError::DanglingCapture(_))
+    ));
+    let wrong_digest = Sha256Digest::from_hex(&"9".repeat(64)).expect("digest");
+    let mismatch = platenpus_fixtures::geometry("geom_p9_rev1", 1, "item_P9", &wrong_digest);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&mismatch).expect("geometry")
+        ),
+        Err(CoreError::CaptureDigestMismatch { .. })
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), 16);
+    assert!(verify(&boxed.root).expect("verify").ok);
+}
+
 #[test]
 fn duplicate_id_and_dangling_capture_are_reported() {
     let boxed = WorkedBox::seeded("references");
     let dangling = platenpus_fixtures::geometry("geom_p1_rev3", 3, "item_P1", &boxed.front_sha)
         .replace("cap_front_01", "cap_missing");
-    append(
+    seal_malformed(&boxed.root, &dangling);
+    seal_malformed(
         &boxed.root,
-        LedgerRecord::from_json(&dangling).expect("geometry"),
-    )
-    .expect("append dangling");
-    append(
-        &boxed.root,
-        LedgerRecord::from_json(&platenpus_fixtures::geometry(
-            "geom_p2_rev2",
-            2,
-            "item_P2",
-            &boxed.front_sha,
-        ))
-        .expect("geometry"),
-    )
-    .expect("append duplicate id");
+        &platenpus_fixtures::geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha),
+    );
     let wrong_digest = Sha256Digest::from_hex(&"9".repeat(64)).expect("digest");
-    append(
+    seal_malformed(
         &boxed.root,
-        LedgerRecord::from_json(&platenpus_fixtures::geometry(
-            "geom_p9_rev1",
-            1,
-            "item_P9",
-            &wrong_digest,
-        ))
-        .expect("geometry"),
-    )
-    .expect("append wrong digest");
+        &platenpus_fixtures::geometry("geom_p9_rev1", 1, "item_P9", &wrong_digest),
+    );
     let report = verify(&boxed.root).expect("verify");
     assert!(!report.ok);
     assert!(
@@ -444,16 +517,60 @@ fn non_monotonic_revision_across_records_of_one_item_is_reported() {
 #[test]
 fn multiple_faces_on_one_photo_do_not_collide_on_revision() {
     let boxed = WorkedBox::seeded("multi-face");
-    for (record_id, person, box_px) in [
-        ("asrt_p2_face_b", "person_b", [100.0, 100.0, 200.0, 200.0]),
-        ("asrt_p2_face_c", "person_c", [900.0, 700.0, 1200.0, 1100.0]),
+    for (record_id, key, person, box_px) in [
+        (
+            "asrt_p2_face_b",
+            "face_b",
+            "person_b",
+            [100.0, 100.0, 200.0, 200.0],
+        ),
+        (
+            "asrt_p2_face_c",
+            "face_c",
+            "person_c",
+            [900.0, 700.0, 1200.0, 1100.0],
+        ),
     ] {
-        let text = platenpus_fixtures::person_assertion(record_id, 1, "item_P2", person, box_px);
+        let text = platenpus_fixtures::person_assertion(
+            record_id, 1, "item_P2", key, person, box_px, None,
+        );
         append(
             &boxed.root,
             LedgerRecord::from_json(&text).expect("assertion"),
         )
         .expect("append face");
+    }
+    let report = verify(&boxed.root).expect("verify");
+    assert!(report.ok, "{report:?}");
+}
+
+#[test]
+fn adjusted_face_box_keeps_the_faces_supersede_lineage() {
+    let boxed = WorkedBox::seeded("face-revision");
+    let first = platenpus_fixtures::person_assertion(
+        "asrt_p2_face_mehmet_rev1",
+        1,
+        "item_P2",
+        "face_mehmet",
+        "person_mehmet",
+        [980.0, 740.0, 1340.0, 1180.0],
+        None,
+    );
+    let adjusted = platenpus_fixtures::person_assertion(
+        "asrt_p2_face_mehmet_rev2",
+        2,
+        "item_P2",
+        "face_mehmet",
+        "person_mehmet",
+        [990.0, 745.0, 1350.0, 1185.0],
+        Some(1),
+    );
+    for text in [first, adjusted] {
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&text).expect("assertion"),
+        )
+        .expect("append face revision");
     }
     let report = verify(&boxed.root).expect("verify");
     assert!(report.ok, "{report:?}");
@@ -493,7 +610,7 @@ fn duplicate_reconciled_export_is_reported() {
     assert!(!report.ok);
     assert!(report.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::DuplicateReconciledExport { ref attempt_id } if attempt_id == "batch_exp_duplicate"
+        IssueKind::DuplicateReconciledExport { ref attempt_id } if attempt_id.as_str() == "batch_exp_duplicate"
     )));
 }
 
@@ -550,7 +667,8 @@ fn manifest_behind_ledger_is_repairable() {
         }
     ));
     let repaired = repair_manifest(&boxed.root).expect("repair");
-    assert_eq!(repaired, manifest);
+    assert_eq!(repaired.manifest, manifest);
+    assert!(repaired.quarantined_assets.is_empty());
     assert_eq!(read_manifest(&boxed.root).expect("manifest"), manifest);
     assert!(verify(&boxed.root).expect("verify").ok);
 }
@@ -564,7 +682,10 @@ fn repair_manifest_rebuilds_a_deleted_manifest() {
         verify(&boxed.root).expect("verify").archive_issues[0],
         ArchiveIssue::ManifestMissing
     ));
-    assert_eq!(repair_manifest(&boxed.root).expect("repair"), manifest);
+    assert_eq!(
+        repair_manifest(&boxed.root).expect("repair").manifest,
+        manifest
+    );
     assert!(verify(&boxed.root).expect("verify").ok);
 }
 
@@ -834,7 +955,7 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
             &boxed.root,
             ingest(&boxed.root, "other.tif", b"abc", "cap_ingest_01")
         ),
-        Err(CoreError::DuplicateCaptureId(_))
+        Err(CoreError::DuplicateRecordId(_))
     ));
     assert!(verify(&boxed.root).expect("verify").ok);
 }
@@ -892,22 +1013,15 @@ fn corrupt_existing_asset_bytes_are_refused() {
         ),
         Err(CoreError::CorruptAsset(_))
     ));
-    assert!(!verify(&boxed.root).expect("verify").ok);
-}
-
-#[test]
-fn failed_ingest_never_leaves_an_orphan_asset() {
-    let boxed = WorkedBox::seeded("orphan-fail");
-    let missing = ingest(&boxed.root, "gone.tif", b"payload", "cap_ingest_missing");
-    std::fs::remove_file(&missing.source_path).expect("remove source");
-    assert!(ingest_file(&boxed.root, missing).is_err());
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
     assert_eq!(
-        std::fs::read_dir(boxed.root.join("archive/raw"))
-            .expect("raw")
-            .count(),
-        2
+        archive_kinds(&report),
+        [&ArchiveIssue::OrphanAsset {
+            path: platenpus_fixtures::asset_path(&digest),
+        }]
     );
-    assert!(verify(&boxed.root).expect("verify").ok);
+    assert!(report.issues.is_empty());
 }
 
 #[cfg(unix)]
