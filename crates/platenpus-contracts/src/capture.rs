@@ -61,13 +61,6 @@ pub enum MediaSource {
     AdfDuplex,
     TpuNegative,
     TpuPositive,
-    File,
-}
-
-impl MediaSource {
-    pub const fn is_file(self) -> bool {
-        matches!(self, Self::File)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -339,15 +332,10 @@ impl CaptureRecord {
                         .as_ref()
                         .is_none_or(|device| device.transport.is_file())
             }
-            false => {
-                self.device
-                    .as_ref()
-                    .is_none_or(|device| !device.transport.is_file())
-                    && self
-                        .requested_settings
-                        .as_ref()
-                        .is_none_or(|settings| !settings.media_source.is_file())
-            }
+            false => self
+                .device
+                .as_ref()
+                .is_none_or(|device| !device.transport.is_file()),
         };
         if !transport_coherent {
             return Err(ContractError::FieldValueMismatch(Field::AcquisitionKind));
@@ -572,26 +560,15 @@ mod tests {
     }
 
     #[test]
-    fn a_hardware_capture_can_never_claim_a_file_transport_or_file_media_source() {
-        for mutate in [
-            (|record: &mut CaptureRecord| {
-                if let Some(device) = record.device.as_mut() {
-                    device.transport = Transport::File;
-                }
-            }) as fn(&mut CaptureRecord),
-            |record: &mut CaptureRecord| {
-                if let Some(settings) = record.requested_settings.as_mut() {
-                    settings.media_source = MediaSource::File;
-                }
-            },
-        ] {
-            let mut record = hardware();
-            mutate(&mut record);
-            assert_eq!(
-                record.validate(),
-                Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
-            );
+    fn a_hardware_capture_can_never_claim_a_file_transport() {
+        let mut record = hardware();
+        if let Some(device) = record.device.as_mut() {
+            device.transport = Transport::File;
         }
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
+        );
     }
 
     #[test]
@@ -613,7 +590,7 @@ mod tests {
         requested.requested_settings = Some(RequestedSettings {
             dpi: 600.0,
             bit_depth_per_channel: BitDepth::Bit16,
-            media_source: MediaSource::File,
+            media_source: MediaSource::Platen,
             request_ir: false,
             exposure_ev: None,
         });

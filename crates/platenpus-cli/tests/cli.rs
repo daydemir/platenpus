@@ -869,69 +869,131 @@ fn a_torn_multibyte_tail_repairs_without_utf8_errors() {
 }
 
 #[test]
-fn stage_places_a_sidecar_at_its_content_address_read_only() {
-    let workspace = Workspace::new("stage");
+fn append_attaches_a_preview_atomically_read_only_under_one_lock() {
+    let workspace = Workspace::new("attach-preview");
     workspace.init();
-    let source = workspace.scan("sidecars", "preview.jpg", b"staged-preview-bytes");
-    let staged = workspace.value(&["stage", "--dir", "preview", "--file", &source]);
-    let digest = digest_of(b"staged-preview-bytes");
-    assert_eq!(staged["sha256"], json!(digest));
-    assert_eq!(
-        staged["path"],
-        json!(format!("preview/{}.jpg", digest.hex()))
-    );
+    let receipt = workspace.ingest("scan.tif", b"attach-preview-payload", "cap_attach");
+    let capture_sha = receipt["record"]["channel_planes"][0]["sha256"]
+        .as_str()
+        .expect("sha")
+        .to_owned();
+    let capture_digest = Sha256Digest::from_hex(&capture_sha["sha256:".len()..]).expect("digest");
+    let geometry = record_value(&geometry_record(
+        "geom_attach_rev1",
+        1,
+        "item_attach",
+        Fact::new("cap_attach", &capture_digest),
+        None,
+    ));
+    let path = workspace.record("geometry.json", &geometry);
+    workspace.value(&["append", "--record", &path]);
+
+    let preview_bytes = platenpus_fixtures::PREVIEW_BYTES;
+    let preview = workspace.scan("sidecars", "preview.jpg", preview_bytes);
+    let render = record_value(&render_record(
+        "ren_attach_rev1",
+        1,
+        "item_attach",
+        "cap_attach",
+        &capture_digest,
+        1,
+    ));
+    let mut attached = render.clone();
+    attached["preview_path"] = json!(platenpus_fixtures::preview_path());
+    let path = workspace.record("render.json", &attached);
+    let sealed = workspace.value(&[
+        "append",
+        "--record",
+        &path,
+        "--attach",
+        &format!("preview={preview}"),
+    ]);
+    assert_eq!(sealed["record"]["preview_path"], attached["preview_path"]);
+
     let stored = workspace
         .archive()
-        .join(staged["path"].as_str().expect("path"));
-    assert_eq!(
-        std::fs::read(&stored).expect("stored"),
-        b"staged-preview-bytes"
-    );
+        .join(sealed["record"]["preview_path"].as_str().expect("path"));
+    assert_eq!(std::fs::read(&stored).expect("stored"), preview_bytes);
     assert!(
         std::fs::metadata(&stored)
-            .expect("stored metadata")
+            .expect("metadata")
             .permissions()
             .readonly(),
-        "a staged sidecar is read-only"
+        "an attached sidecar is installed read-only"
     );
-    assert_eq!(
-        workspace.value(&["stage", "--dir", "export_spool", "--file", &source])["path"],
-        json!(format!("export_spool/{}.jpg", digest.hex()))
-    );
-    assert_eq!(
-        workspace.value(&["stage", "--dir", "profiles", "--file", &source])["path"],
-        json!(format!("profiles/{}.icc", digest.hex()))
-    );
-    let found = workspace.verify_fail();
-    assert_eq!(
-        found["archive_issues"],
-        json!([
-            { "kind": "orphan_asset", "path": format!("export_spool/{}.jpg", digest.hex()) },
-            { "kind": "orphan_asset", "path": format!("preview/{}.jpg", digest.hex()) },
-            { "kind": "orphan_asset", "path": format!("profiles/{}.icc", digest.hex()) },
-        ]),
-        "a staged sidecar stays a truthful orphan until a record references it"
-    );
-
-    let uninitialized = Workspace::new("stage-uninitialized");
-    let source = uninitialized.scan("sidecars", "preview.jpg", b"staged-preview-bytes");
-    uninitialized.fails_with(
-        &["stage", "--dir", "preview", "--file", &source],
-        "not_initialized",
-    );
-    uninitialized.fails_with(
-        &["stage", "--dir", "raw", "--file", &source],
-        "invalid_arguments",
-    );
+    workspace.assert_ok();
+    assert_eq!(workspace.staged_count(), 1, "no orphan window");
 }
 
 #[test]
-fn stage_refuses_a_rolled_back_or_future_archive_without_writing_anything() {
+fn an_unreferenced_attachment_is_refused_with_nothing_written() {
+    let workspace = Workspace::new("attach-unreferenced");
+    workspace.init();
+    let receipt = workspace.ingest("scan.tif", b"attach-unreferenced", "cap_attach_orphan");
+    assert_eq!(receipt["sequence"], json!(1));
+    let preview = workspace.scan("sidecars", "preview.jpg", b"orphan-preview");
+    let geometry = record_value(&geometry_record(
+        "geom_attach_orphan",
+        1,
+        "item_attach_orphan",
+        Fact::new(
+            "cap_attach_orphan",
+            &Sha256Digest::from_hex(
+                receipt["record"]["channel_planes"][0]["sha256"]
+                    .as_str()
+                    .expect("sha")["sha256:".len()..]
+                    .trim(),
+            )
+            .expect("digest"),
+        ),
+        None,
+    ));
+    let path = workspace.record("geometry.json", &geometry);
+    let refused = workspace.fails_with(
+        &[
+            "append",
+            "--record",
+            &path,
+            "--attach",
+            &format!("preview={preview}"),
+        ],
+        "invariant",
+    );
+    assert_eq!(refused["issue"]["kind"], "unreferenced_attachment");
+    assert_eq!(workspace.staged_count(), 0);
+    workspace.assert_ok();
+}
+
+#[test]
+fn an_attach_argument_names_a_typed_sidecar_directory() {
+    let workspace = Workspace::new("attach-args");
+    workspace.init();
+    let source = workspace.scan("sidecars", "preview.jpg", b"arg-preview");
+    let record = workspace.scan("records", "empty.json", b"{}");
+    for malformed in [
+        format!("raw={source}"),
+        "preview=".to_owned(),
+        source.clone(),
+    ] {
+        workspace.fails_with(
+            &["append", "--record", &record, "--attach", &malformed],
+            "invalid_arguments",
+        );
+    }
+    assert_eq!(workspace.staged_count(), 0);
+}
+
+#[test]
+fn attach_refuses_a_rolled_back_or_future_archive_without_writing_anything() {
     for label in ["rollback", "future"] {
-        let workspace = Workspace::new(&format!("stage-{label}"));
+        let workspace = Workspace::new(&format!("attach-{label}"));
         workspace.init();
-        workspace.ingest("scan.tif", b"stage-preflight", "cap_stage_preflight");
-        workspace.ingest("scan.tif", b"stage-preflight-2", "cap_stage_preflight_two");
+        workspace.ingest("scan.tif", b"attach-preflight", "cap_attach_preflight");
+        workspace.ingest(
+            "scan.tif",
+            b"attach-preflight-2",
+            "cap_attach_preflight_two",
+        );
         match label {
             "rollback" => {
                 let text = std::fs::read_to_string(workspace.ledger()).expect("ledger");
@@ -947,8 +1009,18 @@ fn stage_refuses_a_rolled_back_or_future_archive_without_writing_anything() {
             .expect("future manifest"),
         }
         let before = workspace.staged_count();
-        let source = workspace.scan("sidecars", "preview.jpg", b"never-staged-bytes");
-        let refused = workspace.fails(&["stage", "--dir", "preview", "--file", &source]);
+        let preview = workspace.scan("sidecars", "preview.jpg", b"never-attached-bytes");
+        let path = workspace.record(
+            "eval.json",
+            &record_value(&evaluation_record("eval_attach_preflight")),
+        );
+        let refused = workspace.fails(&[
+            "append",
+            "--record",
+            &path,
+            "--attach",
+            &format!("preview={preview}"),
+        ]);
         assert_eq!(refused["error_kind"], "archive", "{label}: {refused}");
         assert!(
             matches!(

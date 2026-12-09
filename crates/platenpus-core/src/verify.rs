@@ -92,6 +92,8 @@ pub enum IssueKind {
     DuplicateSettledExport { attempt_id: AttemptId },
     #[error("asset path is not content addressed: {path}")]
     NonContentAddressedAsset { path: RelativeAssetPath },
+    #[error("attachment is not referenced by the appended record: {path}")]
+    UnreferencedAttachment { path: RelativeAssetPath },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -334,14 +336,6 @@ impl LogicalAudit {
                 );
             }
             LedgerRecord::Evaluation(_) => self.evaluation_runs += 1,
-        }
-        for (dir, path, sha256) in asset_refs(record) {
-            if !content_addressed(dir, &path, &sha256) {
-                issues.push(VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::NonContentAddressedAsset { path },
-                ));
-            }
         }
         for reference in record.capture_references() {
             self.resolve(&id, reference, &mut issues);
@@ -606,16 +600,20 @@ pub(crate) fn verify(
             ));
         }
         issues.extend(audit.observe(record));
-        let checked = checked_assets(root, record);
-        assets_checked += checked.checked;
-        issues.extend(checked.issues);
+        let (verified, found) = asset_issues(root, record, &[]);
+        assets_checked += verified;
+        issues.extend(
+            found
+                .into_iter()
+                .map(|kind| VerificationIssue::new(record.id().clone(), kind)),
+        );
     }
     issues.extend(audit.final_issues());
     let head_entry_sha256 = valid_hashes.last().cloned();
     let record_count = valid_hashes.len();
     let scan = stray_assets(root, &referenced_paths(records.iter().copied()));
-    let scan = match scan {
-        Ok(scan) => scan,
+    let mut scanned = match scan {
+        Ok(scanned) => scanned,
         Err(error) => {
             archive_issues.push(ArchiveIssue::ArchiveUnreadable {
                 cause: UnreadableCause::of(&error),
@@ -633,26 +631,7 @@ pub(crate) fn verify(
             };
         }
     };
-    archive_issues.extend(
-        scan.orphans
-            .into_iter()
-            .map(|path| ArchiveIssue::OrphanAsset { path }),
-    );
-    archive_issues.extend(
-        scan.unexpected
-            .into_iter()
-            .map(|path| ArchiveIssue::UnexpectedDirectory { path }),
-    );
-    archive_issues.extend(
-        scan.unexpected_entries
-            .into_iter()
-            .map(|path| ArchiveIssue::UnexpectedEntry { path }),
-    );
-    archive_issues.extend(
-        scan.non_portable
-            .into_iter()
-            .map(|path_lossy| ArchiveIssue::NonPortableEntry { path_lossy }),
-    );
+    archive_issues.append(&mut scanned);
     let ok = issues.is_empty() && archive_issues.is_empty();
     VerificationReport {
         ok,
@@ -728,37 +707,30 @@ fn content_addressed(
         .is_ok_and(|expected| expected == *path)
 }
 
-pub(crate) fn record_assets_issue(root: &Path, record: &LedgerRecord) -> Option<IssueKind> {
-    asset_refs(record)
-        .into_iter()
-        .find_map(
-            |(dir, path, sha256)| match content_addressed(dir, &path, &sha256) {
-                false => Some(IssueKind::NonContentAddressedAsset { path }),
-                true => digest_issue(root, &path, &sha256),
+pub(crate) fn asset_issues(
+    root: &Path,
+    record: &LedgerRecord,
+    staged: &[(RelativeAssetPath, Sha256Digest)],
+) -> (usize, Vec<IssueKind>) {
+    let mut verified = 0;
+    let mut issues = Vec::new();
+    for (dir, path, sha256) in asset_refs(record) {
+        if !content_addressed(dir, &path, &sha256) {
+            issues.push(IssueKind::NonContentAddressedAsset { path });
+            continue;
+        }
+        let staged_now = staged
+            .iter()
+            .any(|(staged_path, staged_sha)| *staged_path == path && *staged_sha == sha256);
+        match staged_now {
+            true => verified += 1,
+            false => match digest_issue(root, &path, &sha256) {
+                None => verified += 1,
+                Some(kind) => issues.push(kind),
             },
-        )
-}
-
-struct CheckedAssets {
-    checked: usize,
-    issues: Vec<VerificationIssue>,
-}
-
-fn checked_assets(root: &Path, record: &LedgerRecord) -> CheckedAssets {
-    let record_id = record.id();
-    let findings = asset_refs(record);
-    let addressed: Vec<_> = findings
-        .into_iter()
-        .filter(|(dir, path, sha256)| content_addressed(*dir, path, sha256))
-        .collect();
-    CheckedAssets {
-        checked: addressed.len(),
-        issues: addressed
-            .into_iter()
-            .filter_map(|(_, path, sha256)| digest_issue(root, &path, &sha256))
-            .map(|kind| VerificationIssue::new(record_id.clone(), kind))
-            .collect(),
+        }
     }
+    (verified, issues)
 }
 
 fn digest_issue(
@@ -795,46 +767,46 @@ fn digest_issue(
     }
 }
 
-pub(crate) struct StrayScan {
-    pub orphans: Vec<RelativeAssetPath>,
-    pub unexpected: Vec<RelativeAssetPath>,
-    pub unexpected_entries: Vec<RelativeAssetPath>,
-    pub non_portable: Vec<String>,
-}
-
-impl StrayScan {
-    pub fn surviving(&self) -> bool {
-        !(self.orphans.is_empty()
-            && self.unexpected.is_empty()
-            && self.unexpected_entries.is_empty()
-            && self.non_portable.is_empty())
-    }
-}
-
 pub(crate) fn stray_assets(
     root: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-) -> std::io::Result<StrayScan> {
+) -> std::io::Result<Vec<ArchiveIssue>> {
     let archive = fsx::archive_root(root);
-    let mut scan = StrayScan {
-        orphans: Vec::new(),
-        unexpected: Vec::new(),
-        unexpected_entries: Vec::new(),
-        non_portable: Vec::new(),
-    };
-    walk_archive(&archive, &archive, references, &mut scan)?;
-    scan.orphans.sort_unstable();
-    scan.unexpected.sort_unstable();
-    scan.unexpected_entries.sort_unstable();
-    scan.non_portable.sort_unstable();
-    Ok(scan)
+    let mut issues = Vec::new();
+    walk_archive(&archive, &archive, references, &mut issues)?;
+    issues.sort_by(|left, right| {
+        stray_rank(left)
+            .cmp(&stray_rank(right))
+            .then_with(|| stray_path(left).cmp(stray_path(right)))
+    });
+    Ok(issues)
+}
+
+fn stray_rank(issue: &ArchiveIssue) -> u8 {
+    match issue {
+        ArchiveIssue::OrphanAsset { .. } => 0,
+        ArchiveIssue::UnexpectedDirectory { .. } => 1,
+        ArchiveIssue::UnexpectedEntry { .. } => 2,
+        ArchiveIssue::NonPortableEntry { .. } => 3,
+        _ => 4,
+    }
+}
+
+fn stray_path(issue: &ArchiveIssue) -> &str {
+    match issue {
+        ArchiveIssue::OrphanAsset { path }
+        | ArchiveIssue::UnexpectedDirectory { path }
+        | ArchiveIssue::UnexpectedEntry { path } => path.as_str(),
+        ArchiveIssue::NonPortableEntry { path_lossy } => path_lossy,
+        _ => "",
+    }
 }
 
 fn walk_archive(
     archive: &Path,
     directory: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-    scan: &mut StrayScan,
+    issues: &mut Vec<ArchiveIssue>,
 ) -> std::io::Result<()> {
     let listing = match std::fs::read_dir(directory) {
         Ok(listing) => listing,
@@ -847,7 +819,7 @@ fn walk_archive(
         let relative = match relative_path(archive, &path) {
             Ok(relative) => relative,
             Err(lossy) => {
-                scan.non_portable.push(lossy);
+                issues.push(ArchiveIssue::NonPortableEntry { path_lossy: lossy });
                 continue;
             }
         };
@@ -857,15 +829,15 @@ fn walk_archive(
                 continue;
             }
             if classify_directory(&relative) {
-                scan.unexpected.push(relative);
+                issues.push(ArchiveIssue::UnexpectedDirectory { path: relative });
             } else {
-                walk_archive(archive, &path, references, scan)?;
+                walk_archive(archive, &path, references, issues)?;
             }
         } else if !file_type.is_file() {
-            scan.unexpected_entries.push(relative);
+            issues.push(ArchiveIssue::UnexpectedEntry { path: relative });
         } else if !references.contains(&relative) && !fsx::BOOKKEEPING.contains(&relative.as_str())
         {
-            scan.orphans.push(relative);
+            issues.push(ArchiveIssue::OrphanAsset { path: relative });
         }
     }
     Ok(())

@@ -32,7 +32,7 @@ pub struct IngestRequest {
 pub struct SealedReceipt {
     pub entry_sha256: Sha256Digest,
     pub sequence: usize,
-    pub record: JsonRecord,
+    record: JsonRecord,
 }
 
 impl SealedReceipt {
@@ -191,7 +191,11 @@ fn preflight(chain: &Chain) -> Result<ChainAudit, CoreError> {
     }
 }
 
-pub fn append(root: &Path, record: LedgerRecord) -> Result<SealedReceipt, CoreError> {
+pub fn append(
+    root: &Path,
+    record: LedgerRecord,
+    attachments: &[Attachment],
+) -> Result<SealedReceipt, CoreError> {
     let record = record.validated().map_err(CoreError::Contract)?;
     let (_lock, chain, audit) = locked_and_preflighted(root)?;
     if let LedgerRecord::Capture(capture) = &record {
@@ -202,9 +206,40 @@ pub fn append(root: &Path, record: LedgerRecord) -> Result<SealedReceipt, CoreEr
     if let Some(receipt) = settled(root, &chain, &record)? {
         return Ok(receipt);
     }
+    let staged = attachments
+        .iter()
+        .map(|attachment| stage(root, &attachment.path, attachment.dir.asset_dir()))
+        .collect::<Result<Vec<_>, _>>()?;
     admit(&chain, &record)?;
-    check_assets(root, &record)?;
+    let staged_refs = staged_refs(&staged);
+    check_assets(root, &record, &staged_refs)?;
+    require_attached(&record, &staged_refs)?;
+    for asset in staged {
+        asset.install()?;
+    }
     commit_locked(root, &audit.hashes, record)
+}
+
+fn require_attached(
+    record: &LedgerRecord,
+    staged: &[(RelativeAssetPath, Sha256Digest)],
+) -> Result<(), CoreError> {
+    match staged
+        .iter()
+        .find(|(path, _)| !crate::verify::referenced_paths([record]).contains(path))
+    {
+        None => Ok(()),
+        Some((path, _)) => Err(CoreError::Invariant(IssueKind::UnreferencedAttachment {
+            path: path.clone(),
+        })),
+    }
+}
+
+fn staged_refs(staged: &[StagedAsset]) -> Vec<(RelativeAssetPath, Sha256Digest)> {
+    staged
+        .iter()
+        .map(|asset| (asset.path.clone(), asset.sha256().clone()))
+        .collect()
 }
 
 fn commit_locked(
@@ -239,7 +274,7 @@ fn settled(
         return Err(CoreError::Invariant(IssueKind::DuplicateId));
     }
     existing.validate().map_err(CoreError::Contract)?;
-    check_assets(root, existing)?;
+    check_assets(root, existing, &[])?;
     Ok(Some(SealedReceipt::seal(sequence, entry)))
 }
 
@@ -249,10 +284,14 @@ fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
     fail_fast(audit.final_issues())
 }
 
-fn check_assets(root: &Path, record: &LedgerRecord) -> Result<(), CoreError> {
-    match crate::verify::record_assets_issue(root, record) {
+fn check_assets(
+    root: &Path,
+    record: &LedgerRecord,
+    staged: &[(RelativeAssetPath, Sha256Digest)],
+) -> Result<(), CoreError> {
+    match crate::verify::asset_issues(root, record, staged).1.first() {
         None => Ok(()),
-        Some(issue) => Err(CoreError::Invariant(issue)),
+        Some(issue) => Err(CoreError::Invariant(issue.clone())),
     }
 }
 
@@ -263,16 +302,16 @@ pub fn repair_manifest(
     let _lock = locked(root)?;
     let chain = read_chain(root)?;
     let audit = chain.audit();
-    let action = repairable_action(&audit)?;
     let surviving = chain.records();
     let references = crate::verify::referenced_paths(surviving.iter().copied());
     let scan = crate::verify::stray_assets(root, &references)
         .map_err(|source| CoreError::io(fsx::archive_root(root), source))?;
-    verify_anchor(&chain, anchor.as_ref(), scan.surviving())?;
+    repairable(&audit)?;
+    verify_anchor(&chain, anchor.as_ref(), !scan.is_empty())?;
     preflight_repair(root, &surviving, &scan)?;
-    let ledger_action = apply_repair(root, action)?;
+    let ledger_action = repair_ledger(root, &audit)?;
     assert_repaired(&read_chain(root)?.audit())?;
-    let quarantined_assets = quarantine_orphans(root, &scan.orphans)?;
+    let quarantined_assets = quarantine_orphans(root, &scan)?;
     let manifest = ArchiveManifest::from_hashes(&audit.hashes);
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
     Ok(RepairReceipt {
@@ -285,27 +324,18 @@ pub fn repair_manifest(
 fn preflight_repair(
     root: &Path,
     surviving: &[&LedgerRecord],
-    scan: &crate::verify::StrayScan,
+    scan: &[ArchiveIssue],
 ) -> Result<(), CoreError> {
     audited(surviving.iter().copied())?;
     for record in surviving {
-        check_assets(root, record)?;
+        check_assets(root, record, &[])?;
     }
-    if let Some(path) = scan.unexpected.first() {
-        return Err(CoreError::Archive(ArchiveIssue::UnexpectedDirectory {
-            path: path.clone(),
-        }));
-    }
-    if let Some(path) = scan.unexpected_entries.first() {
-        return Err(CoreError::Archive(ArchiveIssue::UnexpectedEntry {
-            path: path.clone(),
-        }));
-    }
-    match scan.non_portable.first() {
+    match scan
+        .iter()
+        .find(|issue| !matches!(issue, ArchiveIssue::OrphanAsset { .. }))
+    {
         None => Ok(()),
-        Some(path_lossy) => Err(CoreError::Archive(ArchiveIssue::NonPortableEntry {
-            path_lossy: path_lossy.clone(),
-        })),
+        Some(issue) => Err(CoreError::Archive(issue.clone())),
     }
 }
 
@@ -330,45 +360,36 @@ fn verify_anchor(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LedgerAction {
-    None,
-    Terminate,
-    Truncate { byte_offset: u64 },
+fn repairable(audit: &ChainAudit) -> Result<(), CoreError> {
+    match audit.damage.as_slice() {
+        []
+        | [ArchiveIssue::UnterminatedLedgerTail { .. }]
+        | [ArchiveIssue::TornLedgerTail { .. }] => refuse_manifest(audit),
+        [issue, ..] => Err(CoreError::Archive(issue.clone())),
+    }
 }
 
-fn repairable_action(audit: &ChainAudit) -> Result<LedgerAction, CoreError> {
-    let action = repair_action(audit)?;
+fn repair_ledger(root: &Path, audit: &ChainAudit) -> Result<LedgerRepair, CoreError> {
+    match audit.damage.as_slice() {
+        [] => Ok(LedgerRepair::None),
+        [ArchiveIssue::UnterminatedLedgerTail { .. }] => {
+            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
+            Ok(LedgerRepair::Terminated)
+        }
+        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => truncate_to(root, *byte_offset),
+        [issue, ..] => Err(CoreError::Archive(issue.clone())),
+    }
+}
+
+fn refuse_manifest(audit: &ChainAudit) -> Result<(), CoreError> {
     match &audit.manifest {
         Some(
             ArchiveIssue::ManifestBehindLedger { .. }
             | ArchiveIssue::ManifestMissing
             | ArchiveIssue::ManifestUnreadable { .. },
         )
-        | None => Ok(action),
+        | None => Ok(()),
         Some(issue) => Err(CoreError::Archive(issue.clone())),
-    }
-}
-
-fn repair_action(audit: &ChainAudit) -> Result<LedgerAction, CoreError> {
-    match audit.damage.as_slice() {
-        [] => Ok(LedgerAction::None),
-        [ArchiveIssue::UnterminatedLedgerTail { .. }] => Ok(LedgerAction::Terminate),
-        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => Ok(LedgerAction::Truncate {
-            byte_offset: *byte_offset,
-        }),
-        [issue, ..] => Err(CoreError::Archive(issue.clone())),
-    }
-}
-
-fn apply_repair(root: &Path, action: LedgerAction) -> Result<LedgerRepair, CoreError> {
-    match action {
-        LedgerAction::None => Ok(LedgerRepair::None),
-        LedgerAction::Terminate => {
-            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
-            Ok(LedgerRepair::Terminated)
-        }
-        LedgerAction::Truncate { byte_offset } => truncate_to(root, byte_offset),
     }
 }
 
@@ -398,15 +419,22 @@ fn assert_repaired(audit: &ChainAudit) -> Result<(), CoreError> {
 
 fn quarantine_orphans(
     root: &Path,
-    found: &[RelativeAssetPath],
+    found: &[ArchiveIssue],
 ) -> Result<Vec<RelativeAssetPath>, CoreError> {
-    if found.is_empty() {
+    let orphans: Vec<&RelativeAssetPath> = found
+        .iter()
+        .filter_map(|issue| match issue {
+            ArchiveIssue::OrphanAsset { path } => Some(path),
+            _ => None,
+        })
+        .collect();
+    if orphans.is_empty() {
         return Ok(Vec::new());
     }
     let quarantine = fsx::quarantine_dir(root);
     fsx::ensure_dir(&quarantine)?;
-    let mut quarantined = Vec::with_capacity(found.len());
-    for relative in found {
+    let mut quarantined = Vec::with_capacity(orphans.len());
+    for relative in orphans {
         let source = fsx::archive_root(root).join(relative.as_str());
         let moved = fsx::move_new(&source, &quarantine)?;
         quarantined.push(quarantine_relative(fsx::file_name_str(&moved)?)?);
@@ -542,18 +570,31 @@ impl SidecarDir {
             Self::ExportSpool => fsx::AssetDir::ExportSpool,
         }
     }
+
+    pub const fn name(self) -> &'static str {
+        self.asset_dir().name()
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Profiles, Self::Preview, Self::ExportSpool]
+            .into_iter()
+            .find(|dir| dir.name() == name)
+    }
 }
 
-pub fn stage_sidecar(
-    root: &Path,
-    dir: SidecarDir,
-    source: &Path,
-) -> Result<AssetDigestRef, CoreError> {
-    let (_lock, _chain, _audit) = locked_and_preflighted(root)?;
-    let staged = stage(root, source, dir.asset_dir())?;
-    let digest_ref = staged.digest_ref();
-    staged.install()?;
-    Ok(digest_ref)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub dir: SidecarDir,
+    pub path: PathBuf,
+}
+
+impl Attachment {
+    pub fn new(dir: SidecarDir, path: impl Into<PathBuf>) -> Self {
+        Self {
+            dir,
+            path: path.into(),
+        }
+    }
 }
 
 pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationReport, CoreError> {

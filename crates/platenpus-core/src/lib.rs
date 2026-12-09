@@ -10,8 +10,8 @@ mod verify;
 pub use error::{CoreError, ErrorKind};
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
-    ArchiveSummary, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt, SidecarDir, append,
-    entries, ingest_file, init, records, repair_manifest, stage_sidecar, status, verify,
+    ArchiveSummary, Attachment, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt,
+    SidecarDir, append, entries, ingest_file, init, records, repair_manifest, status, verify,
 };
 pub use verify::{
     ArchiveIssue, IoErrorKind, IssueKind, UnreadableCause, VerificationIssue, VerificationReport,

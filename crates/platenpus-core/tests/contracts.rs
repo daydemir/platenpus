@@ -137,17 +137,24 @@ fn capture_rejects_file_ingest_that_declares_hardware_measurements() {
     );
 
     let mut hardware_transport = requested.clone();
-    hardware_transport.requested_settings = Some(platenpus_contracts::RequestedSettings {
-        dpi: 600.0,
-        bit_depth_per_channel: platenpus_contracts::BitDepth::Bit16,
-        media_source: platenpus_contracts::MediaSource::File,
-        request_ir: false,
-        exposure_ev: None,
-    });
+    hardware_transport.requested_settings = None;
+    if let Some(device) = hardware_transport.device.as_mut() {
+        device.transport = platenpus_contracts::Transport::Ica;
+    }
     assert_eq!(
         hardware_transport.validate(),
         Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
     );
+
+    let mut measured_hardware = hardware_capture();
+    measured_hardware.requested_settings = Some(platenpus_contracts::RequestedSettings {
+        dpi: 600.0,
+        bit_depth_per_channel: platenpus_contracts::BitDepth::Bit16,
+        media_source: platenpus_contracts::MediaSource::Platen,
+        request_ir: false,
+        exposure_ev: None,
+    });
+    assert_eq!(measured_hardware.validate(), Ok(()));
 
     let boxed = WorkedBox::seeded("file-claim");
     let ingested = capture_with(
@@ -472,7 +479,7 @@ fn append_and_verify_reject_non_finite_levels_before_writing() {
         Err(ContractError::FieldValueMismatch(Field::BlackLevelRef))
     );
     assert!(matches!(
-        append(&boxed.root, record),
+        append(&boxed.root, record, &[]),
         Err(CoreError::Contract(ContractError::FieldValueMismatch(
             Field::BlackLevelRef
         )))
@@ -510,6 +517,7 @@ fn render_references_only_the_ir_plane_it_measured() {
     append(
         &boxed.root,
         LedgerRecord::from_json(&render.to_string()).expect("render"),
+        &[],
     )
     .expect("IR plane digest is declared");
 
@@ -524,7 +532,8 @@ fn render_references_only_the_ir_plane_it_measured() {
         assert!(matches!(
             append(
                 &boxed.root,
-                LedgerRecord::from_json(&wrong.to_string()).expect("render")
+                LedgerRecord::from_json(&wrong.to_string()).expect("render"),
+                &[],
             ),
             Err(CoreError::Invariant(IssueKind::CaptureHashMismatch { .. }))
         ));

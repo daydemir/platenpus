@@ -351,15 +351,12 @@ struct ManifestVersionProbe {
 }
 
 pub fn read_manifest_state(root: &Path) -> ManifestState {
-    let bytes = match fsx::read_bytes(&fsx::manifest_path(root)) {
+    let bytes = match std::fs::read(fsx::manifest_path(root)) {
         Ok(bytes) => bytes,
-        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return ManifestState::Missing;
         }
-        Err(CoreError::Io { source, .. }) => {
-            return ManifestState::Unreadable(UnreadableCause::of(&source));
-        }
-        Err(_) => return ManifestState::Unreadable(UnreadableCause::InvalidJson),
+        Err(source) => return ManifestState::Unreadable(UnreadableCause::of(&source)),
     };
     let probe: ManifestVersionProbe = match serde_json::from_slice(&bytes) {
         Ok(probe) => probe,

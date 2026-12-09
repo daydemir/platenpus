@@ -3,15 +3,15 @@ use platenpus_contracts::{
     ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
-    ArchiveIssue, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair, SidecarDir,
-    VerificationIssue, VerificationReport, append, entries, ingest_file, init, records,
-    repair_manifest, stage_sidecar, status, verify,
+    ArchiveIssue, Attachment, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair,
+    SidecarDir, VerificationIssue, VerificationReport, append, entries, ingest_file, init, records,
+    repair_manifest, status, verify,
 };
 use platenpus_fixtures::{
-    Fact, WorkedBox, archive_kinds, asset_path, capture_value, captured, digest_of,
-    evaluation_record, export_record, geometry, geometry_record, ingest, kinds, known_anchor,
-    record_value, remove_asset, render_record, rewrite_ledger, sandbox, set_mode, stored_manifest,
-    tamper, write_manifest,
+    Fact, WorkedBox, archive_kinds, assertion_record, asset_path, capture_value, captured,
+    digest_of, evaluation_record, export_record, geometry, geometry_record, ingest, kinds,
+    known_anchor, record_value, remove_asset, render_record, rewrite_ledger, sandbox, set_mode,
+    stored_manifest, tamper, write_manifest,
 };
 use std::path::{Path, PathBuf};
 
@@ -58,7 +58,7 @@ fn rewrite_torn(root: &Path, bytes: &[u8]) {
 }
 
 fn append_record(root: &Path, text: &str) -> Result<(), CoreError> {
-    append(root, LedgerRecord::from_json(text).expect("record")).map(|_| ())
+    append(root, LedgerRecord::from_json(text).expect("record"), &[]).map(|_| ())
 }
 
 #[test]
@@ -508,10 +508,10 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
         report(&sidecar.root).issues,
         expected
             .into_iter()
-            .map(|(record, path)| VerificationIssue::new(
+            .map(|(record, relative)| VerificationIssue::new(
                 id(record),
                 IssueKind::AssetMissing {
-                    path: path_of(&path)
+                    path: path(&relative),
                 },
             ))
             .collect::<Vec<_>>()
@@ -549,10 +549,6 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
 
 fn payload_path_in(boxed: &WorkedBox) -> std::path::PathBuf {
     boxed.root.join("archive").join(&boxed.payload_path)
-}
-
-fn path_of(value: &str) -> RelativeAssetPath {
-    RelativeAssetPath::new(value).expect("path")
 }
 
 #[test]
@@ -704,9 +700,9 @@ fn a_rolled_back_ledger_is_refused_by_every_reader_and_writer() {
 }
 
 #[test]
-fn a_damaged_archive_refuses_staging_before_any_byte_is_written() {
+fn a_damaged_archive_refuses_an_attached_append_before_any_byte_is_written() {
     for label in ["rollback", "future"] {
-        let boxed = WorkedBox::seeded(&format!("stage-preflight-{label}"));
+        let boxed = WorkedBox::seeded(&format!("attach-preflight-{label}"));
         match label {
             "rollback" => rewrite_ledger(&boxed.root, |mut lines| {
                 lines.pop();
@@ -715,9 +711,21 @@ fn a_damaged_archive_refuses_staging_before_any_byte_is_written() {
             _ => write_manifest(&boxed.root, 2, None, 0),
         }
         let before = staging_snapshot(&boxed.root);
-        let source = boxed.root.join("fresh-sidecar.jpg");
-        std::fs::write(&source, b"never-staged-bytes").expect("source");
-        let refused = stage_sidecar(&boxed.root, SidecarDir::Preview, &source);
+        let source =
+            platenpus_fixtures::sidecar_source(&boxed.root, "fresh-preview.jpg", b"never-staged");
+        let record = platenpus_fixtures::render_record(
+            "ren_attach_preflight",
+            9,
+            "item_P1",
+            "cap_front_01",
+            &boxed.front_sha,
+            1,
+        );
+        let refused = append(
+            &boxed.root,
+            record,
+            &[Attachment::new(SidecarDir::Preview, &source)],
+        );
         assert!(
             matches!(
                 refused,
@@ -893,7 +901,7 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
     .expect("idempotent retry after a lost ack");
     assert_eq!(retried.entry_sha256, first.entry_sha256);
     assert_eq!(retried.sequence, first.sequence);
-    assert_eq!(retried.record.get(), first.record.get());
+    assert_eq!(retried.record_raw().get(), first.record_raw().get());
 
     assert!(matches!(
         ingest_file(
@@ -1176,12 +1184,16 @@ fn a_terminated_damaged_line_is_never_truncated() {
                 .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. })),
             "{label}"
         );
-        assert!(matches!(
-            boxed.repair(),
-            Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
-                line: 3
-            }))
-        ));
+        let outcome = boxed.repair();
+        assert!(
+            matches!(
+                outcome,
+                Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
+                    line: 3
+                }))
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), damaged);
     }
 }
@@ -1379,7 +1391,7 @@ fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
 #[test]
 fn an_append_only_evaluation_run_is_counted_by_status() {
     let boxed = WorkedBox::seeded("evaluation-only");
-    append(&boxed.root, evaluation_record("eval_after")).expect("append evaluation");
+    append(&boxed.root, evaluation_record("eval_after"), &[]).expect("append evaluation");
     let summary = boxed.summary();
     assert_eq!(summary.evaluation_runs, 2);
     assert_eq!(summary.capture_count, 2);
@@ -1402,7 +1414,8 @@ fn append_never_admits_an_unmeasured_capture() {
         assert!(matches!(
             append(
                 &boxed.root,
-                LedgerRecord::from_json(&capture.to_string()).expect("capture")
+                LedgerRecord::from_json(&capture.to_string()).expect("capture"),
+                &[],
             ),
             Err(CoreError::Invariant(
                 IssueKind::UnmeasuredCaptureAppend { .. }
@@ -1458,6 +1471,7 @@ fn append_rejects_dangling_render_and_assertion_revisions_before_writing() {
         match append(
             &boxed.root,
             LedgerRecord::from_json(&value.to_string()).expect("record"),
+            &[],
         ) {
             Err(CoreError::Invariant(kind)) => assert!(expected(&kind), "{kind:?}"),
             other => panic!("dangling revisions must be refused: {other:?}"),
@@ -1851,7 +1865,8 @@ fn settled_export_uniqueness_spans_succeeded_and_reconciled() {
                 "item_P2",
                 DestinationKind::GooglePhotos,
                 ReceiptStatus::Succeeded,
-            )
+            ),
+            &[],
         ),
         Err(CoreError::Invariant(
             IssueKind::DuplicateSettledExport { .. }
@@ -1869,6 +1884,7 @@ fn settled_export_uniqueness_spans_succeeded_and_reconciled() {
     append(
         &boxed.root,
         LedgerRecord::from_json(&other_side).expect("export"),
+        &[],
     )
     .expect("a different side selection settles independently");
     assert!(boxed.report().ok);
@@ -1940,7 +1956,7 @@ fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
         ),
         export_record("exp_ingest_attempt1", 1, "item_ingest", 1, 1, Vec::new()),
     ] {
-        append(&boxed.root, record).expect("ingested originals link through");
+        append(&boxed.root, record, &[]).expect("ingested originals link through");
     }
     let found = boxed.report();
     assert!(found.ok, "{found:?}");
@@ -2303,11 +2319,13 @@ fn append_retries_idempotently_and_rejects_a_conflicting_payload() {
     let first = append(
         &boxed.root,
         LedgerRecord::from_json(&text).expect("geometry"),
+        &[],
     )
     .expect("append");
     let retried = append(
         &boxed.root,
         LedgerRecord::from_json(&text).expect("geometry"),
+        &[],
     )
     .expect("idempotent retry after a lost ack");
     assert_eq!(retried, first);
@@ -2593,7 +2611,8 @@ fn a_sidecar_in_the_wrong_directory_is_refused_by_append_and_verify() {
             matches!(
                 append(
                     &boxed.root,
-                    LedgerRecord::from_json(&value.to_string()).expect("render")
+                    LedgerRecord::from_json(&value.to_string()).expect("render"),
+                    &[],
                 ),
                 Err(CoreError::Invariant(
                     IssueKind::NonContentAddressedAsset { .. }
@@ -2666,10 +2685,13 @@ fn a_read_only_archive_without_a_lock_never_creates_one() {
         &boxed.root,
         ingest(&boxed.root, "no-lock.tif", b"no-lock-bytes", "cap_no_lock"),
     );
-    let staged = stage_sidecar(
+    let staged = append(
         &boxed.root,
-        SidecarDir::Preview,
-        &platenpus_fixtures::sidecar_source(&boxed.root, "no-lock.jpg", b"no-lock"),
+        evaluation_record("eval_no_lock"),
+        &[Attachment::new(
+            SidecarDir::Preview,
+            platenpus_fixtures::sidecar_source(&boxed.root, "no-lock.jpg", b"no-lock"),
+        )],
     );
     set_mode(&archive, 0o755);
     assert!(found.ok, "{found:?}");
@@ -2698,7 +2720,7 @@ fn a_read_only_archive_without_a_lock_never_creates_one() {
             .expect("preview dir")
             .count(),
         1,
-        "a refused stage must leave no temp behind"
+        "a refused append must leave no attachment temp behind"
     );
 }
 
@@ -2748,5 +2770,134 @@ fn a_quarantine_failure_is_recoverable_by_a_second_repair() {
     let repaired = boxed.repair().expect("second repair converges");
     assert_eq!(repaired.quarantined_assets, [path("quarantine/orphan.tif")]);
     assert!(!orphan.exists());
+    assert!(boxed.report().ok);
+}
+
+fn every_offset_repairs(label: &str, behind: bool) {
+    let boxed = WorkedBox::seeded(label);
+    let seeded = std::fs::read(boxed.ledger()).expect("ledger");
+    let (prefix, line, declared) = match behind {
+        true => {
+            let start = seeded[..seeded.len() - 1]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map(|index| index + 1)
+                .expect("a final line");
+            (
+                seeded[..start].to_vec(),
+                seeded[start..].to_vec(),
+                SEEDED - 1,
+            )
+        }
+        false => {
+            let sealed = LedgerEntry::seal(
+                Some(known_anchor(&boxed.root)),
+                assertion_record("asrt_offset_drill", 1, "item_P1", None),
+            )
+            .expect("seal");
+            let mut line = serde_json::to_vec(&sealed).expect("line");
+            line.push(b'\n');
+            (seeded.clone(), line, SEEDED)
+        }
+    };
+    let head = boxed
+        .entries()
+        .get(declared - 1)
+        .map(|entry| entry.entry_sha256().clone())
+        .expect("declared head");
+    write_manifest(&boxed.root, 1, Some(&head), declared);
+    let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+    let offset = prefix.len() as u64;
+
+    for cut in 1..line.len() {
+        std::fs::write(boxed.ledger(), &prefix).expect("restore ledger");
+        std::fs::write(boxed.manifest(), &manifest).expect("restore manifest");
+        let _ = std::fs::remove_dir_all(boxed.root.join("archive/quarantine"));
+        let mut torn = prefix.clone();
+        torn.extend_from_slice(&line[..cut]);
+        std::fs::write(boxed.ledger(), &torn).expect("torn ledger");
+
+        let found = boxed.report();
+        assert!(!found.ok, "{label} offset {cut} must be visible");
+        assert!(
+            found.archive_issues.iter().any(|issue| match issue {
+                ArchiveIssue::UnterminatedLedgerTail { .. } => true,
+                ArchiveIssue::TornLedgerTail { byte_offset, .. } => *byte_offset == offset,
+                _ => false,
+            }),
+            "{label} offset {cut}: {:?}",
+            found.archive_issues
+        );
+
+        let whole = cut + 1 == line.len();
+        let repaired = boxed.repair().expect("repair");
+        let expected = match whole {
+            true => LedgerRepair::Terminated,
+            false => LedgerRepair::Truncated {
+                byte_offset: offset,
+                bytes: cut as u64,
+                quarantined_path: path(&format!("quarantine/ledger-tail-{offset}.bin")),
+            },
+        };
+        assert_eq!(repaired.ledger_action, expected, "{label} offset {cut}");
+
+        let healed = boxed.report();
+        assert!(healed.ok, "{label} offset {cut}: {healed:?}");
+        assert_eq!(
+            healed.record_count,
+            match whole {
+                true => declared + 1,
+                false => declared,
+            },
+            "{label} offset {cut}"
+        );
+        let mut expected_ledger = prefix.clone();
+        if whole {
+            expected_ledger.extend_from_slice(&line);
+        }
+        assert_eq!(
+            std::fs::read(boxed.ledger()).expect("ledger"),
+            expected_ledger,
+            "{label} offset {cut}"
+        );
+    }
+}
+
+#[test]
+fn every_partial_write_offset_of_a_new_entry_is_repairable() {
+    every_offset_repairs("every-offset", false);
+}
+
+#[test]
+fn every_partial_write_offset_over_a_one_behind_manifest_is_repairable() {
+    every_offset_repairs("every-offset-behind", true);
+}
+
+#[test]
+fn a_read_only_orphan_is_quarantined_portably() {
+    let boxed = WorkedBox::seeded("read-only-orphan");
+    let orphan = boxed.root.join("archive/raw/orphan.tif");
+    std::fs::write(&orphan, b"read-only-orphan-bytes").expect("orphan");
+    let mut permissions = std::fs::metadata(&orphan).expect("meta").permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&orphan, permissions).expect("readonly");
+    assert!(
+        boxed
+            .report()
+            .archive_issues
+            .contains(&ArchiveIssue::OrphanAsset {
+                path: path("raw/orphan.tif"),
+            })
+    );
+
+    let repaired = boxed
+        .repair()
+        .expect("repair quarantines a read-only orphan");
+    assert_eq!(repaired.quarantined_assets, [path("quarantine/orphan.tif")]);
+    assert!(!orphan.exists());
+    assert_eq!(
+        std::fs::read(boxed.root.join("archive/quarantine/orphan.tif")).expect("quarantined"),
+        b"read-only-orphan-bytes"
+    );
     assert!(boxed.report().ok);
 }

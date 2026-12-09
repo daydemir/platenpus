@@ -93,24 +93,24 @@ pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
-    hash_reader(&mut BufReader::new(File::open(path)?), None)
+    let mut reader = BufReader::new(File::open(path)?);
+    digest(&mut reader, std::convert::identity, |_: &[u8]| Ok(()))
 }
 
-fn hash_reader(
+fn digest<E>(
     reader: &mut impl Read,
-    mut sink: Option<&mut File>,
-) -> std::io::Result<Sha256Digest> {
+    read_error: impl Fn(std::io::Error) -> E,
+    mut sink: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<Sha256Digest, E> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK];
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = reader.read(&mut buffer).map_err(&read_error)?;
         if read == 0 {
             return Ok(Sha256Digest::from_bytes(hasher.finalize().into()));
         }
         hasher.update(&buffer[..read]);
-        if let Some(file) = sink.as_mut() {
-            file.write_all(&buffer[..read])?;
-        }
+        sink(&buffer[..read])?;
     }
 }
 
@@ -246,23 +246,58 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreEr
 pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
     ensure_dir(dir)?;
     let name = file_name_str(source)?.to_owned();
-    let mut index = 0;
-    let candidate = loop {
-        let candidate = dir.join(suffixed(&name, index)?);
-        match fs::hard_link(source, &candidate) {
-            Ok(()) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
-            Err(source_error) => return Err(CoreError::io(&candidate, source_error)),
-        }
-    };
-    sync_dir(dir)?;
-    let removed = fs::remove_file(source);
-    if let Err(error) = removed {
-        discard(&candidate);
-        return Err(CoreError::io(source, error));
+    let read_only = fs::metadata(source)
+        .map_err(|error| CoreError::io(source, error))?
+        .permissions()
+        .readonly();
+    let (destination, mut output) = create_new_suffixed(dir, &name)?;
+    let written = stream_hash(source, &destination, &mut output);
+    drop(output);
+    let finished = written
+        .and_then(|digest| verify_installed(&destination, &digest))
+        .and_then(|()| match read_only {
+            true => set_read_only(&destination),
+            false => Ok(()),
+        })
+        .and_then(|()| sync_dir(dir));
+    if let Err(error) = finished {
+        discard(&destination);
+        return Err(error);
     }
+    remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
-    Ok(candidate)
+    Ok(destination)
+}
+
+fn verify_installed(destination: &Path, expected: &Sha256Digest) -> Result<(), CoreError> {
+    match hash_file(destination).map_err(|error| CoreError::io(destination, error))? {
+        found if found == *expected => Ok(()),
+        _ => Err(CoreError::CorruptAsset(destination.to_path_buf())),
+    }
+}
+
+pub fn remove_file_clearing_readonly(path: &Path) -> Result<(), CoreError> {
+    clear_read_only(path)?;
+    fs::remove_file(path).map_err(|error| CoreError::io(path, error))
+}
+
+fn clear_read_only(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = fs::metadata(path)
+            .map_err(|error| CoreError::io(path, error))?
+            .permissions();
+        if !permissions.readonly() {
+            return Ok(());
+        }
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
+    }
 }
 
 fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
@@ -290,7 +325,7 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), CoreError> {
 }
 
 fn discard(path: &Path) {
-    let _ = fs::remove_file(path);
+    let _ = remove_file_clearing_readonly(path);
 }
 
 fn parent_of(path: &Path) -> Result<&Path, CoreError> {
@@ -315,9 +350,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 
 #[derive(Debug)]
 pub struct StagedBytes {
-    temp: Option<PathBuf>,
+    temp: PathBuf,
     digest: Sha256Digest,
     destination: PathBuf,
+    installed: bool,
 }
 
 impl StagedBytes {
@@ -326,25 +362,23 @@ impl StagedBytes {
     }
 
     pub fn install(mut self) -> Result<(), CoreError> {
-        let temp = match &self.temp {
-            Some(temp) => temp.clone(),
-            None => return Err(CoreError::CorruptAsset(self.destination.clone())),
-        };
         if staged_current(&self.destination, &self.digest)? {
+            remove_file_clearing_readonly(&self.temp)?;
+            self.installed = true;
             return Ok(());
         }
-        set_read_only(&temp)?;
-        fs::rename(&temp, &self.destination)
+        set_read_only(&self.temp)?;
+        fs::rename(&self.temp, &self.destination)
             .map_err(|source| CoreError::io(&self.destination, source))?;
-        self.temp = None;
+        self.installed = true;
         sync_dir(parent_of(&self.destination)?)
     }
 }
 
 impl Drop for StagedBytes {
     fn drop(&mut self) {
-        if let Some(temp) = &self.temp {
-            discard(temp);
+        if !self.installed {
+            let _ = remove_file_clearing_readonly(&self.temp);
         }
     }
 }
@@ -360,12 +394,13 @@ pub fn stage(
     drop(output);
     match hashed {
         Ok(digest) => Ok(StagedBytes {
-            temp: Some(temp),
+            temp,
             destination: dir.join(name_for(&digest)),
             digest,
+            installed: false,
         }),
         Err(error) => {
-            discard(&temp);
+            let _ = remove_file_clearing_readonly(&temp);
             Err(error)
         }
     }
@@ -396,8 +431,15 @@ fn set_read_only(path: &Path) -> Result<(), CoreError> {
 fn stream_hash(source: &Path, temp: &Path, output: &mut File) -> Result<Sha256Digest, CoreError> {
     let mut input =
         BufReader::new(File::open(source).map_err(|error| CoreError::io(source, error))?);
-    let digest =
-        hash_reader(&mut input, Some(output)).map_err(|error| CoreError::io(temp, error))?;
+    let digest = digest(
+        &mut input,
+        |error| CoreError::io(source, error),
+        |chunk| {
+            output
+                .write_all(chunk)
+                .map_err(|error| CoreError::io(temp, error))
+        },
+    )?;
     output
         .sync_all()
         .map_err(|error| CoreError::io(temp, error))?;

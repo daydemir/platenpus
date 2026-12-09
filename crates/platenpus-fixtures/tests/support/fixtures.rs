@@ -2,8 +2,8 @@ use platenpus_contracts::{
     BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };
 use platenpus_core::{
-    ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt, SidecarDir, append,
-    ingest_file, init, stage_sidecar,
+    ArchiveManifest, Attachment, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt,
+    SidecarDir, append, ingest_file, init,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -60,18 +60,8 @@ impl WorkedBox {
         let back = tiff_rgb(0x22, 0x40);
         let front_sha = digest_of(&front);
         let back_sha = digest_of(&back);
-        let staged_preview = stage_sidecar(
-            &root,
-            SidecarDir::Preview,
-            &sidecar_source(&root, "preview.jpg", PREVIEW_BYTES),
-        )
-        .expect("preview sidecar");
-        let staged_payload = stage_sidecar(
-            &root,
-            SidecarDir::ExportSpool,
-            &sidecar_source(&root, "payload.jpg", PAYLOAD_BYTES),
-        )
-        .expect("retained payload sidecar");
+        let preview = sidecar_source(&root, "preview.jpg", PREVIEW_BYTES);
+        let payload = sidecar_source(&root, "payload.jpg", PAYLOAD_BYTES);
         let profile = root.join("incoming-profile.icc");
         std::fs::write(&profile, ICC_BYTES).expect("profile");
         for request in [
@@ -89,14 +79,15 @@ impl WorkedBox {
         }
         let _ = std::fs::remove_file(&profile);
         for record in records(&front_sha, &back_sha, &digest_of(PAYLOAD_BYTES)) {
-            append(&root, record).expect("append");
+            let attachments = sidecar_attachments(&record, &preview, &payload);
+            append(&root, record, &attachments).expect("append");
         }
         Self {
             root,
             front_sha,
             back_sha,
-            preview_path: staged_preview.path.as_str().to_owned(),
-            payload_path: staged_payload.path.as_str().to_owned(),
+            preview_path: preview_path(),
+            payload_path: payload_path(),
         }
     }
 
@@ -268,6 +259,22 @@ pub fn records(
         .map(|line| boxed.fill(line))
         .map(|line| LedgerRecord::from_json(&line).expect("record"))
         .collect()
+}
+
+pub fn sidecar_attachments(
+    record: &LedgerRecord,
+    preview: &Path,
+    payload: &Path,
+) -> Vec<Attachment> {
+    match record {
+        LedgerRecord::Render(render) if render.preview_path.is_some() => {
+            vec![Attachment::new(SidecarDir::Preview, preview)]
+        }
+        LedgerRecord::Export(receipt) if receipt.retained_payload_path.is_some() => {
+            vec![Attachment::new(SidecarDir::ExportSpool, payload)]
+        }
+        _ => Vec::new(),
+    }
 }
 
 struct Template {
