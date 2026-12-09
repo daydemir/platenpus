@@ -116,21 +116,10 @@ impl LedgerEntry {
         LedgerRecord::from_json(self.record.get())
     }
 
-    pub fn verify_chain_link(&self, expected_prev: Option<&Sha256Digest>) -> Result<(), CoreError> {
-        let local = self
-            .parse()
-            .map_err(|_| CoreError::ChainMismatch(self.entry_sha256.as_str().to_owned()))?;
-        local
-            .validate()
-            .map_err(|_| CoreError::ChainMismatch(local.id().as_str().to_owned()))?;
-        let linked = self.prev_entry_sha256.as_ref() == expected_prev
+    pub fn links_to(&self, expected_prev: Option<&Sha256Digest>) -> Result<bool, CoreError> {
+        Ok(self.prev_entry_sha256.as_ref() == expected_prev
             && fsx::hash_bytes(&chain_preimage(&self.prev_entry_sha256, &self.record))?
-                == self.entry_sha256;
-        if linked {
-            Ok(())
-        } else {
-            Err(CoreError::ChainMismatch(local.id().as_str().to_owned()))
-        }
+                == self.entry_sha256)
     }
 }
 
@@ -159,8 +148,35 @@ impl ArchiveManifest {
         }
     }
 
-    pub fn matches(&self, entries: &[LedgerEntry]) -> bool {
-        self.head_entry_sha256 == entries.last().map(|entry| entry.entry_sha256.clone())
-            && self.record_count == entries.len()
+    fn head_matches<'a>(
+        &self,
+        count: usize,
+        hash_at: &impl Fn(usize) -> Option<&'a Sha256Digest>,
+    ) -> bool {
+        match count {
+            0 => self.head_entry_sha256.is_none(),
+            _ => self.head_entry_sha256.as_ref() == hash_at(count - 1),
+        }
     }
+
+    pub fn relation<'a>(
+        &self,
+        count: usize,
+        hash_at: impl Fn(usize) -> Option<&'a Sha256Digest>,
+    ) -> ManifestRelation {
+        if self.record_count == count && self.head_matches(count, &hash_at) {
+            ManifestRelation::Current
+        } else if self.record_count < count && self.head_matches(self.record_count, &hash_at) {
+            ManifestRelation::Behind
+        } else {
+            ManifestRelation::Mismatch
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestRelation {
+    Current,
+    Behind,
+    Mismatch,
 }

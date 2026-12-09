@@ -22,8 +22,17 @@ pub enum CoreError {
     },
     #[error("ledger line {0} is empty")]
     EmptyLedgerLine(usize),
-    #[error("ledger hash chain mismatch at record: {0}")]
-    ChainMismatch(String),
+    #[error("ledger ends with a torn line at byte {byte_offset} (line {line})")]
+    TornLedgerTail { line: usize, byte_offset: u64 },
+    #[error("ledger hash chain mismatch at line {line}")]
+    ChainMismatch { line: usize },
+    #[error("manifest format version {found} is unsupported, expected {expected}")]
+    UnsupportedManifestVersion { found: u32, expected: u32 },
+    #[error("manifest holds {manifest_seq} record(s) but the ledger holds {ledger_seq}")]
+    ManifestMismatch {
+        manifest_seq: usize,
+        ledger_seq: usize,
+    },
     #[error("source file has no usable extension: {0}")]
     MissingFileExtension(PathBuf),
     #[error("path is not valid UTF-8: {0}")]

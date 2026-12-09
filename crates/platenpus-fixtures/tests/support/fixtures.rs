@@ -51,10 +51,6 @@ impl WorkedBox {
             .join(format!("{}.tif", digest.hex()))
     }
 
-    pub fn ledger(&self) -> PathBuf {
-        self.root.join("archive/ledger.jsonl")
-    }
-
     pub fn manifest(&self) -> PathBuf {
         self.root.join("archive/manifest.json")
     }
@@ -138,12 +134,6 @@ pub fn geometry(id: &str, revision: u32, item: &str, digest: &Sha256Digest) -> S
     )
 }
 
-pub fn render(digest: &Sha256Digest) -> String {
-    format!(
-        r#"{{"schema_version":"render_repair.v1","id":"ren_p3_rev1","revision":1,"producer_version":"platenpus-color/0.1.0","logical_item_id":"item_P3","immutable_original_ref":{{"capture_id":"cap_front_01","item_geometry_revision":1,"rgb_sha256":"{digest}","ir_sha256":null}},"working_space":"linear_srgb","film_physics":null,"ir_registration":null,"operations":[],"repair_safety":{{"candidate_mask_sha256":null,"actual_changed_mask_sha256":null,"changed_fraction":0.0,"outside_mask_byte_identical":true,"user_protected_regions_px":[],"user_overrides":[]}},"output_artifacts":{{"master_rgb_tiff_sha256":"{digest}","master_ir_tiff_sha256":null,"master_icc_profile":"sRGB","preview_srgb_sha256":"{digest}"}},"preview_path":null}}"#
-    )
-}
-
 pub fn assertion(id: &str, revision: u32, item: &str, superseded: Option<u32>) -> String {
     let superseded = match superseded {
         Some(value) => value.to_string(),
@@ -151,6 +141,18 @@ pub fn assertion(id: &str, revision: u32, item: &str, superseded: Option<u32>) -
     };
     format!(
         r#"{{"schema_version":"assertion.v1","id":"{id}","revision":{revision},"producer_version":"platenpus-enrich/0.1.0","logical_item_id":"{item}","subject_kind":"item","field_name":"caption_text","value":{{"kind":"text","text":"caption"}},"evidence":null,"provenance":{{"asserted_by":"user","model_id":null,"confidence":1.0}},"state":"confirmed","superseded_revision":{superseded},"conflicts_with_assertion_ids":[]}}"#
+    )
+}
+
+pub fn person_assertion(
+    id: &str,
+    revision: u32,
+    item: &str,
+    person: &str,
+    box_px: [f64; 4],
+) -> String {
+    format!(
+        r#"{{"schema_version":"assertion.v1","id":"{id}","revision":{revision},"producer_version":"platenpus-enrich/0.1.0","logical_item_id":"{item}","subject_kind":"face_region","field_name":"person_identity","value":{{"kind":"person","local_person_id":"{person}","display_name":"{person}","box_px":{box_px:?},"coordinate_space":"canonical_oriented"}},"evidence":null,"provenance":{{"asserted_by":"user","model_id":null,"confidence":1.0}},"state":"confirmed","superseded_revision":null,"conflicts_with_assertion_ids":[]}}"#
     )
 }
 

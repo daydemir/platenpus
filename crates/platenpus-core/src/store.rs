@@ -5,8 +5,10 @@ use platenpus_contracts::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use crate::ledger::{MANIFEST_FORMAT_VERSION, ManifestRelation};
 use crate::{ArchiveManifest, CoreError, LedgerEntry, LedgerRecord, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,10 +23,6 @@ pub struct IngestRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IngestReceipt {
-    pub capture_id: RecordId,
-    pub path: RelativeAssetPath,
-    pub original_filename: String,
-    pub sha256: Sha256Digest,
     pub record: CaptureRecord,
 }
 
@@ -63,9 +61,6 @@ pub enum IssueKind {
         path: RelativeAssetPath,
         found: Sha256Digest,
     },
-    OrphanAsset {
-        path: RelativeAssetPath,
-    },
     NonMonotonicRevision {
         revisions: Vec<u32>,
     },
@@ -82,10 +77,6 @@ pub enum IssueKind {
     DuplicateReconciledExport {
         attempt_id: String,
     },
-    ChainMismatch {
-        entry_sha256: Sha256Digest,
-    },
-    BlankBackNotRecorded,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -109,6 +100,22 @@ pub enum ArchiveIssue {
         expected_count: usize,
         found_count: usize,
     },
+    TornLedgerTail {
+        line: usize,
+        byte_offset: u64,
+    },
+    UnparseableEntry {
+        line: usize,
+    },
+    ChainMismatch {
+        line: usize,
+    },
+    OrphanAsset {
+        path: String,
+    },
+    RawDirUnreadable {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -130,77 +137,189 @@ impl VerificationIssue {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LedgerScan {
+    lines: Vec<String>,
+    tail: Option<fsx::LedgerTail>,
+    terminated: bool,
+    length: u64,
+}
+
+impl LedgerScan {
+    pub fn depth(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn tail(&self) -> Option<&fsx::LedgerTail> {
+        self.tail.as_ref()
+    }
+
+    pub fn missing_terminator(&self) -> bool {
+        !self.terminated && !self.lines.is_empty()
+    }
+
+    pub fn torn_tail(&self) -> Option<(usize, u64)> {
+        match self.tail() {
+            Some(tail) => Some((tail.line, tail.byte_offset)),
+            None if self.missing_terminator() => Some((self.depth(), self.length)),
+            None => None,
+        }
+    }
+
+    pub fn parse(&self) -> Result<Vec<LedgerEntry>, CoreError> {
+        self.lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                serde_json::from_str::<LedgerEntry>(line).map_err(|source| {
+                    CoreError::CorruptLedger {
+                        line: index + 1,
+                        source,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub fn lines_with_depth(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (index + 1, line.as_str()))
+    }
+}
+
+fn scan_ledger(root: &Path) -> Result<LedgerScan, CoreError> {
+    let text = fsx::read_ledger_text(&fsx::ledger_path(root))?;
+    let mut lines = text.lines;
+    let mut tail = text.tail;
+    if let Some(fragment) = &tail
+        && serde_json::from_str::<LedgerEntry>(&fragment.text).is_ok()
+    {
+        lines.push(fragment.text.clone());
+        tail = None;
+    }
+    Ok(LedgerScan {
+        lines,
+        tail,
+        terminated: text.terminated,
+        length: text.length,
+    })
+}
+
+fn reject_torn_tail(scan: &LedgerScan) -> Result<(), CoreError> {
+    match scan.torn_tail() {
+        Some((line, byte_offset)) => Err(CoreError::TornLedgerTail { line, byte_offset }),
+        None => Ok(()),
+    }
+}
+
 pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
+    let _lock = fsx::ArchiveLock::acquire(root)?;
     reject_existing(root)?;
     fsx::ensure_root(root)?;
-    let _lock = fsx::ArchiveLock::acquire(root)?;
     fsx::write_atomic(&fsx::ledger_path(root), b"")?;
     fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::default())?;
-    status(root)
+    crate::summary::summarize(root, &[])
 }
 
 fn reject_existing(root: &Path) -> Result<(), CoreError> {
     let archive = fsx::archive_root(root);
-    let mut entries = match std::fs::read_dir(&archive) {
-        Ok(entries) => entries,
+    let listing = match std::fs::read_dir(&archive) {
+        Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(source) => return Err(CoreError::io(&archive, source)),
     };
-    let Some(entry) = entries.next() else {
-        return Ok(());
-    };
-    let name = entry
-        .map_err(|source| CoreError::io(&archive, source))?
-        .file_name();
-    if matches!(name.to_str(), Some(fsx::LEDGER_FILE | fsx::MANIFEST_FILE)) {
-        Err(CoreError::AlreadyInitialized(archive))
-    } else {
-        Err(CoreError::DirtyArchive(archive.join(name)))
+    let mut names = listing
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .map_err(|source| CoreError::io(&archive, source))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.retain(|name| name != fsx::LOCK_FILE);
+    if names
+        .iter()
+        .any(|name| name == fsx::LEDGER_FILE || name == fsx::MANIFEST_FILE)
+    {
+        return Err(CoreError::AlreadyInitialized(archive));
+    }
+    names.sort_unstable();
+    match names.first() {
+        Some(name) => Err(CoreError::DirtyArchive(archive.join(name))),
+        None => Ok(()),
     }
 }
 
 pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
     fsx::require_initialized(root)?;
-    Ok(crate::summary::summarize(root, &entries(root)?))
+    let _lock = fsx::ArchiveLock::acquire(root)?;
+    let entries = read_verified_chain(root)?;
+    crate::summary::summarize(root, &entries)
 }
 
 pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
-    fsx::read_lines(&fsx::ledger_path(root))?
-        .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            serde_json::from_str::<LedgerEntry>(line).map_err(|source| CoreError::CorruptLedger {
-                line: index + 1,
-                source,
-            })
-        })
-        .collect()
+    let scan = scan_ledger(root)?;
+    reject_torn_tail(&scan)?;
+    scan.parse()
+}
+
+fn verify_chain(entries: &[LedgerEntry]) -> Result<(), CoreError> {
+    let mut previous: Option<Sha256Digest> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.links_to(previous.as_ref())? {
+            return Err(CoreError::ChainMismatch { line: index + 1 });
+        }
+        previous = Some(entry.entry_sha256.clone());
+    }
+    Ok(())
 }
 
 fn read_verified_chain(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
     let entries = entries(root)?;
-    let mut previous: Option<Sha256Digest> = None;
-    for entry in &entries {
-        entry.verify_chain_link(previous.as_ref())?;
-        previous = Some(entry.entry_sha256.clone());
-    }
+    verify_chain(&entries)?;
     Ok(entries)
 }
 
-fn seal_locked(
-    root: &Path,
-    record: LedgerRecord,
+fn manifest_relation(
+    manifest: &ArchiveManifest,
     entries: &[LedgerEntry],
-) -> Result<LedgerEntry, CoreError> {
-    let entry = LedgerEntry::seal(
+) -> Result<ManifestRelation, CoreError> {
+    if manifest.format_version != MANIFEST_FORMAT_VERSION {
+        return Err(CoreError::UnsupportedManifestVersion {
+            found: manifest.format_version,
+            expected: MANIFEST_FORMAT_VERSION,
+        });
+    }
+    Ok(manifest.relation(entries.len(), |index| {
+        entries.get(index).map(|entry| &entry.entry_sha256)
+    }))
+}
+
+fn preflight_manifest(root: &Path, entries: &[LedgerEntry]) -> Result<(), CoreError> {
+    let manifest = read_manifest(root)?;
+    if manifest_relation(&manifest, entries)? == ManifestRelation::Current {
+        return Ok(());
+    }
+    Err(CoreError::ManifestMismatch {
+        manifest_seq: manifest.record_count,
+        ledger_seq: entries.len(),
+    })
+}
+
+fn seal_entry(entries: &[LedgerEntry], record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
+    LedgerEntry::seal(
         entries.last().map(|entry| entry.entry_sha256.clone()),
         record,
-    )?;
-    fsx::append_line(&fsx::ledger_path(root), &serde_json::to_string(&entry)?)?;
-    let mut sealed = entries.to_vec();
-    sealed.push(entry.clone());
-    fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::of(&sealed))?;
-    Ok(entry)
+    )
+}
+
+fn append_entry(root: &Path, entry: &LedgerEntry) -> Result<(), CoreError> {
+    fsx::append_line(&fsx::ledger_path(root), &serde_json::to_string(entry)?)
+}
+
+fn write_manifest(root: &Path, sealed: &[LedgerEntry]) -> Result<(), CoreError> {
+    fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::of(sealed))
 }
 
 pub fn append(root: &Path, record: LedgerRecord) -> Result<LedgerEntry, CoreError> {
@@ -208,24 +327,66 @@ pub fn append(root: &Path, record: LedgerRecord) -> Result<LedgerEntry, CoreErro
     fsx::require_initialized(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let entries = read_verified_chain(root)?;
-    seal_locked(root, record, &entries)
+    preflight_manifest(root, &entries)?;
+    let entry = seal_entry(&entries, record)?;
+    append_entry(root, &entry)?;
+    let mut sealed = entries;
+    sealed.push(entry.clone());
+    write_manifest(root, &sealed)?;
+    Ok(entry)
 }
 
 pub fn read_manifest(root: &Path) -> Result<ArchiveManifest, CoreError> {
     fsx::read_json(&fsx::manifest_path(root))
 }
 
+enum ManifestDisposition {
+    Current(ArchiveManifest),
+    Rebuild,
+}
+
+fn manifest_disposition(
+    root: &Path,
+    entries: &[LedgerEntry],
+) -> Result<ManifestDisposition, CoreError> {
+    let manifest = match read_manifest(root) {
+        Ok(manifest) => manifest,
+        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ManifestDisposition::Rebuild);
+        }
+        Err(CoreError::Json(_)) => return Ok(ManifestDisposition::Rebuild),
+        Err(error) => return Err(error),
+    };
+    match manifest_relation(&manifest, entries)? {
+        ManifestRelation::Current => Ok(ManifestDisposition::Current(manifest)),
+        ManifestRelation::Behind => Ok(ManifestDisposition::Rebuild),
+        ManifestRelation::Mismatch => Err(CoreError::ManifestMismatch {
+            manifest_seq: manifest.record_count,
+            ledger_seq: entries.len(),
+        }),
+    }
+}
+
 pub fn repair_manifest(root: &Path) -> Result<ArchiveManifest, CoreError> {
     fsx::require_ledger(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
-    let entries = read_verified_chain(root)?;
-    let repaired = ArchiveManifest::of(&entries);
-    let current = read_manifest(root).ok();
-    if current.as_ref() == Some(&repaired) {
-        return Ok(repaired);
+    let scan = scan_ledger(root)?;
+    let entries = scan.parse()?;
+    verify_chain(&entries)?;
+    let disposition = manifest_disposition(root, &entries)?;
+    match scan.tail() {
+        Some(tail) => fsx::truncate_file(&fsx::ledger_path(root), tail.byte_offset)?,
+        None if scan.missing_terminator() => fsx::append_bytes(&fsx::ledger_path(root), b"\n")?,
+        None => {}
     }
-    fsx::write_json_atomic(&fsx::manifest_path(root), &repaired)?;
-    Ok(repaired)
+    match disposition {
+        ManifestDisposition::Current(manifest) => Ok(manifest),
+        ManifestDisposition::Rebuild => {
+            let repaired = ArchiveManifest::of(&entries);
+            fsx::write_json_atomic(&fsx::manifest_path(root), &repaired)?;
+            Ok(repaired)
+        }
+    }
 }
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt, CoreError> {
@@ -237,32 +398,25 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
     let record = capture_record(&request, &relative, &digest, &original_filename)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let entries = read_verified_chain(root)?;
-    if entries
-        .iter()
-        .filter_map(|entry| entry.parse().ok())
-        .any(|entry| entry.id() == &request.capture_id)
-    {
-        return Err(CoreError::DuplicateCaptureId(request.capture_id.clone()));
+    for entry in &entries {
+        if entry.parse()?.id() == &request.capture_id {
+            return Err(CoreError::DuplicateCaptureId(request.capture_id.clone()));
+        }
     }
+    preflight_manifest(root, &entries)?;
     let asset = fsx::archive_root(root).join(relative.as_str());
     let created = fsx::staged_asset(&asset, &bytes, &digest)?;
-    if let Err(error) = seal_locked(
-        root,
-        LedgerRecord::Capture(Box::new(record.clone())),
-        &entries,
-    ) {
+    let entry = seal_entry(&entries, LedgerRecord::Capture(Box::new(record.clone())))?;
+    if let Err(error) = append_entry(root, &entry) {
         if created {
-            fsx::remove_file(&asset)?;
+            let _ = fsx::remove_file(&asset);
         }
         return Err(error);
     }
-    Ok(IngestReceipt {
-        capture_id: request.capture_id,
-        path: relative,
-        original_filename,
-        sha256: digest,
-        record,
-    })
+    let mut sealed = entries;
+    sealed.push(entry);
+    write_manifest(root, &sealed)?;
+    Ok(IngestReceipt { record })
 }
 
 fn file_parts(source: &Path) -> Result<(String, String), CoreError> {
@@ -291,7 +445,7 @@ fn capture_record(
         producer_version: request.producer_version.clone(),
         batch_id: request.batch_id.clone(),
         physical_side: request.side,
-        pass_index: 1,
+        pass_index: NonZeroU32::MIN,
         acquisition_kind: AcquisitionKind::FileIngest,
         device: None,
         backend: None,
@@ -321,6 +475,7 @@ fn capture_record(
 
 pub fn verify(root: &Path) -> Result<VerificationReport, CoreError> {
     fsx::require_ledger(root)?;
-    let entries = entries(root)?;
-    Ok(crate::verify::verify(root, &entries))
+    let _lock = fsx::ArchiveLock::acquire(root)?;
+    let scan = scan_ledger(root)?;
+    crate::verify::verify(root, &scan)
 }

@@ -45,5 +45,5 @@ pub use render::{
 };
 pub use scalar::{
     BatchId, Contract, ContractError, GitSha, LogicalItemId, PersonId, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, UtcTimestamp, parse_utc_timestamp,
+    RelativeAssetPath, Revision, UtcTimestamp,
 };

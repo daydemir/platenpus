@@ -52,7 +52,7 @@ pub enum AssertionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssertionValue {
     Date {
         edtf: EdtfDate,
@@ -272,6 +272,16 @@ mod tests {
                 Err(ContractError::FieldValueMismatch("value"))
             );
         }
+    }
+
+    #[test]
+    fn assertion_values_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<AssertionValue>(
+                r#"{"kind":"text","text":"caption","precision":"day"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

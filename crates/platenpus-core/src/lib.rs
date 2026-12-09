@@ -14,4 +14,3 @@ pub use store::{
     VerificationReport, append, entries, ingest_file, init, read_manifest, repair_manifest, status,
     verify,
 };
-pub use summary::summarize;

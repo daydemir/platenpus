@@ -103,19 +103,6 @@ fn assertions_render_and_receipts_match_their_frozen_contracts() {
 }
 
 #[test]
-fn worked_box_verifies_end_to_end() {
-    let boxed = WorkedBox::seeded("verify");
-    let report = verify(&boxed.root).expect("verify");
-    assert!(report.ok, "{report:?}");
-    assert_eq!(report.records_checked, 16);
-    assert_eq!(report.assets_checked, 2);
-    assert_eq!(report.logical_items_checked, 3);
-    assert!(report.issues.is_empty() && report.archive_issues.is_empty());
-    assert!(boxed.raw(&boxed.front_sha).is_file());
-    assert!(boxed.raw(&boxed.back_sha).is_file());
-}
-
-#[test]
 fn ingest_records_never_fabricate_unmeasured_metadata() {
     let boxed = WorkedBox::seeded("ingest-none");
     let request = ingest(&boxed.root, "incoming.tif", b"abc", "cap_ingest_01");
@@ -125,8 +112,16 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
     assert!(receipt.record.actual_settings.is_none());
     assert!(receipt.record.effective_bit_depth.is_none());
     assert!(receipt.record.transfer_function.is_none());
-    assert!(receipt.path.as_str().starts_with("raw/"));
-    assert_eq!(receipt.original_filename, "incoming.tif");
+    assert!(
+        receipt.record.channel_planes[0]
+            .path
+            .as_str()
+            .starts_with("raw/")
+    );
+    assert_eq!(
+        receipt.record.channel_planes[0].original_filename,
+        "incoming.tif"
+    );
     let report = verify(&boxed.root).expect("verify");
     assert!(report.ok);
     assert!(report.issues.is_empty());

@@ -1,20 +1,26 @@
 use platenpus_contracts::{
-    BackStatus, ChannelPlane, DestinationKind, FieldName, LogicalItemId, ReceiptStatus, RecordId,
-    Sha256Digest,
+    AssertionValue, ChannelPlane, DestinationKind, FieldName, LogicalItemId, ReceiptStatus,
+    RecordId, Sha256Digest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::ledger::MANIFEST_FORMAT_VERSION;
+use crate::ledger::{MANIFEST_FORMAT_VERSION, ManifestRelation};
 use crate::{
-    ArchiveIssue, ArchiveManifest, CoreError, IssueKind, LedgerEntry, LedgerRecord,
-    VerificationIssue, VerificationReport, fsx, store,
+    ArchiveIssue, CoreError, IssueKind, LedgerEntry, LedgerRecord, VerificationIssue,
+    VerificationReport, fsx, store,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AssertionSubject {
+    Item,
+    Face([u64; 4]),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RevisionScope {
     Geometry(LogicalItemId),
-    Assertion(LogicalItemId, FieldName),
+    Assertion(LogicalItemId, FieldName, AssertionSubject),
     Render(LogicalItemId),
     Export(LogicalItemId, DestinationKind),
     Evaluation(RecordId),
@@ -58,27 +64,15 @@ impl Tracker {
             .push(VerificationIssue::new(record_id.clone(), kind));
     }
 
-    fn fail_unparsed(&mut self, digest: &Sha256Digest, kind: IssueKind) {
-        if let Ok(record_id) = RecordId::new(digest.as_str()) {
-            self.fail(&record_id, kind);
-        }
+    fn fail_line(&mut self, line: usize) {
+        self.archive_issues
+            .push(ArchiveIssue::UnparseableEntry { line });
     }
 
     fn track(&mut self, record_id: &RecordId, scope: RevisionScope, revision: u32) {
         let trace = self.scopes.entry(scope).or_default();
         trace.revisions.push(revision);
         trace.record_ids.push(record_id.clone());
-    }
-
-    fn track_supersede(
-        &mut self,
-        record_id: &RecordId,
-        scope: RevisionScope,
-        previous: Option<u32>,
-    ) {
-        if let Some(previous) = previous {
-            self.supersedes.push((record_id.clone(), scope, previous));
-        }
     }
 
     fn resolve(&mut self, record_id: &RecordId, capture_id: &RecordId, digest: &Sha256Digest) {
@@ -101,49 +95,92 @@ impl Tracker {
     }
 }
 
-pub fn verify(root: &Path, entries: &[LedgerEntry]) -> VerificationReport {
+pub fn verify(root: &Path, scan: &store::LedgerScan) -> Result<VerificationReport, CoreError> {
     let mut tracker = Tracker::new();
-    let chain_valid = check_chain(entries, &mut tracker);
-    check_manifest(root, entries, chain_valid, &mut tracker);
-    for entry in entries {
-        check_record(root, entry, &mut tracker);
+    if let Some((line, byte_offset)) = scan.torn_tail() {
+        tracker
+            .archive_issues
+            .push(ArchiveIssue::TornLedgerTail { line, byte_offset });
+    }
+    let decoded = decode(scan, &mut tracker);
+    let chain_valid = check_chain(&decoded, &mut tracker)?;
+    let chain = chain_entries(&decoded);
+    check_manifest(root, &chain, chain_valid, &mut tracker);
+    let records = parse_records(&decoded, &mut tracker);
+    for record in &records {
+        check_record(root, record, &mut tracker);
     }
     check_revisions(&mut tracker);
-    check_references(entries, &mut tracker);
-    check_export_duplicates(entries, &mut tracker);
+    check_references(&records, &mut tracker);
+    check_export_duplicates(&records, &mut tracker);
     let references = tracker.references.clone();
     check_orphans(root, &references, &mut tracker);
     let ok = tracker.issues.is_empty() && tracker.archive_issues.is_empty();
-    VerificationReport {
+    Ok(VerificationReport {
         ok,
-        records_checked: entries.len(),
+        records_checked: scan.depth(),
         assets_checked: tracker.assets,
         logical_items_checked: tracker.items.len(),
         archive_issues: tracker.archive_issues,
         issues: tracker.issues,
-    }
+    })
 }
 
-fn check_chain(entries: &[LedgerEntry], tracker: &mut Tracker) -> bool {
+fn decode(scan: &store::LedgerScan, tracker: &mut Tracker) -> Vec<Option<LedgerEntry>> {
+    scan.lines_with_depth()
+        .map(
+            |(line, text)| match serde_json::from_str::<LedgerEntry>(text) {
+                Ok(entry) => Some(entry),
+                Err(_) => {
+                    tracker.fail_line(line);
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn check_chain(decoded: &[Option<LedgerEntry>], tracker: &mut Tracker) -> Result<bool, CoreError> {
     let mut previous: Option<Sha256Digest> = None;
+    let mut anchored = true;
     let mut valid = true;
-    for entry in entries {
-        if entry.verify_chain_link(previous.as_ref()).is_err() {
+    for (index, entry) in decoded.iter().enumerate() {
+        let Some(entry) = entry else {
             valid = false;
-            let kind = IssueKind::ChainMismatch {
-                entry_sha256: entry.entry_sha256.clone(),
-            };
-            match entry.parse() {
-                Ok(record) => tracker.fail(record.id(), kind),
-                Err(_) => tracker.fail_unparsed(&entry.entry_sha256, kind),
-            }
+            anchored = false;
+            continue;
+        };
+        if anchored && !entry.links_to(previous.as_ref())? {
+            valid = false;
+            tracker
+                .archive_issues
+                .push(ArchiveIssue::ChainMismatch { line: index + 1 });
         }
+        anchored = true;
         previous = Some(entry.entry_sha256.clone());
     }
-    valid
+    Ok(valid)
 }
 
-fn check_manifest(root: &Path, entries: &[LedgerEntry], chain_valid: bool, tracker: &mut Tracker) {
+fn chain_entries(decoded: &[Option<LedgerEntry>]) -> Vec<&LedgerEntry> {
+    decoded.iter().filter_map(Option::as_ref).collect()
+}
+
+fn parse_records(decoded: &[Option<LedgerEntry>], tracker: &mut Tracker) -> Vec<LedgerRecord> {
+    decoded
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry.as_ref()?.parse() {
+            Ok(record) => Some(record),
+            Err(_) => {
+                tracker.fail_line(index + 1);
+                None
+            }
+        })
+        .collect()
+}
+
+fn check_manifest(root: &Path, chain: &[&LedgerEntry], chain_valid: bool, tracker: &mut Tracker) {
     let manifest = match store::read_manifest(root) {
         Ok(manifest) => manifest,
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -168,45 +205,37 @@ fn check_manifest(root: &Path, entries: &[LedgerEntry], chain_valid: bool, track
             });
         return;
     }
-    if manifest.matches(entries) {
-        return;
-    }
-    if chain_valid && manifest_is_prefix(&manifest, entries) {
-        tracker
-            .archive_issues
-            .push(ArchiveIssue::ManifestBehindLedger {
-                manifest_seq: manifest.record_count,
-                ledger_seq: entries.len(),
+    match manifest.relation(chain.len(), |index| {
+        chain.get(index).map(|entry| &entry.entry_sha256)
+    }) {
+        ManifestRelation::Current => {}
+        ManifestRelation::Behind if chain_valid => {
+            tracker
+                .archive_issues
+                .push(ArchiveIssue::ManifestBehindLedger {
+                    manifest_seq: manifest.record_count,
+                    ledger_seq: chain.len(),
+                });
+        }
+        ManifestRelation::Behind | ManifestRelation::Mismatch => {
+            tracker.archive_issues.push(ArchiveIssue::ManifestMismatch {
+                expected_head: manifest.head_entry_sha256.clone(),
+                found_head: chain.last().map(|entry| entry.entry_sha256.clone()),
+                expected_count: manifest.record_count,
+                found_count: chain.len(),
             });
-        return;
-    }
-    tracker.archive_issues.push(ArchiveIssue::ManifestMismatch {
-        expected_head: manifest.head_entry_sha256.clone(),
-        found_head: entries.last().map(|entry| entry.entry_sha256.clone()),
-        expected_count: manifest.record_count,
-        found_count: entries.len(),
-    });
-}
-
-fn manifest_is_prefix(manifest: &ArchiveManifest, entries: &[LedgerEntry]) -> bool {
-    if manifest.record_count >= entries.len() {
-        return false;
-    }
-    match manifest.head_entry_sha256.as_ref() {
-        None => manifest.record_count == 0,
-        Some(head) => {
-            entries
-                .get(manifest.record_count.wrapping_sub(1))
-                .map(|entry| &entry.entry_sha256 == head)
-                == Some(true)
         }
     }
 }
 
-fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
-    let Ok(record) = entry.parse() else {
-        return;
-    };
+fn assertion_subject(value: &AssertionValue) -> AssertionSubject {
+    match value {
+        AssertionValue::Person { box_px, .. } => AssertionSubject::Face(box_px.map(f64::to_bits)),
+        _ => AssertionSubject::Item,
+    }
+}
+
+fn check_record(root: &Path, record: &LedgerRecord, tracker: &mut Tracker) {
     let id = record.id().clone();
     if let Err(error) = record.validate() {
         tracker.fail(&id, IssueKind::InvalidContract(error));
@@ -214,7 +243,7 @@ fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
     if !tracker.ids.insert(id.clone()) {
         tracker.fail(&id, IssueKind::DuplicateId);
     }
-    let item = match &record {
+    match record {
         LedgerRecord::Capture(capture) => {
             let digests = capture
                 .channel_planes
@@ -227,30 +256,28 @@ fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
                 tracker.references.insert(plane.path.as_str().to_owned());
                 check_asset(root, &capture.id, plane, tracker);
             }
-            return;
         }
         LedgerRecord::Geometry(geometry) => {
-            let back = &geometry.back_association;
-            if back.status == BackStatus::PairedBlank && !back.blank_back_detected {
-                tracker.fail(&geometry.id, IssueKind::BlankBackNotRecorded);
-            }
             tracker.track(
                 &geometry.id,
                 RevisionScope::Geometry(geometry.logical_item_id.clone()),
                 geometry.revision.get(),
             );
-            geometry.logical_item_id.clone()
+            tracker.items.insert(geometry.logical_item_id.clone());
         }
         LedgerRecord::Assertion(assertion) => {
-            let scope =
-                RevisionScope::Assertion(assertion.logical_item_id.clone(), assertion.field_name);
-            tracker.track(&assertion.id, scope.clone(), assertion.revision.get());
-            tracker.track_supersede(
-                &assertion.id,
-                scope,
-                assertion.superseded_revision.map(|revision| revision.get()),
+            let scope = RevisionScope::Assertion(
+                assertion.logical_item_id.clone(),
+                assertion.field_name,
+                assertion_subject(&assertion.value),
             );
-            assertion.logical_item_id.clone()
+            tracker.track(&assertion.id, scope.clone(), assertion.revision.get());
+            if let Some(previous) = assertion.superseded_revision {
+                tracker
+                    .supersedes
+                    .push((assertion.id.clone(), scope, previous.get()));
+            }
+            tracker.items.insert(assertion.logical_item_id.clone());
         }
         LedgerRecord::Render(render) => {
             tracker.track(
@@ -258,7 +285,7 @@ fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
                 RevisionScope::Render(render.logical_item_id.clone()),
                 render.revision.get(),
             );
-            render.logical_item_id.clone()
+            tracker.items.insert(render.logical_item_id.clone());
         }
         LedgerRecord::Export(receipt) => {
             tracker.track(
@@ -266,7 +293,7 @@ fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
                 RevisionScope::Export(receipt.logical_item_id.clone(), receipt.destination.kind),
                 receipt.revision.get(),
             );
-            receipt.logical_item_id.clone()
+            tracker.items.insert(receipt.logical_item_id.clone());
         }
         LedgerRecord::Evaluation(evaluation) => {
             tracker.track(
@@ -274,10 +301,8 @@ fn check_record(root: &Path, entry: &LedgerEntry, tracker: &mut Tracker) {
                 RevisionScope::Evaluation(evaluation.id.clone()),
                 evaluation.revision.get(),
             );
-            return;
         }
-    };
-    tracker.items.insert(item);
+    }
 }
 
 fn check_asset(root: &Path, capture_id: &RecordId, plane: &ChannelPlane, tracker: &mut Tracker) {
@@ -333,12 +358,9 @@ fn check_revisions(tracker: &mut Tracker) {
     }
 }
 
-fn check_references(entries: &[LedgerEntry], tracker: &mut Tracker) {
-    for entry in entries {
-        let Ok(record) = entry.parse() else {
-            continue;
-        };
-        match &record {
+fn check_references(records: &[LedgerRecord], tracker: &mut Tracker) {
+    for record in records {
+        match record {
             LedgerRecord::Geometry(geometry) => {
                 if let Some(region) = &geometry.front_region {
                     tracker.resolve(&geometry.id, &region.capture_id, &region.capture_sha256);
@@ -369,10 +391,10 @@ fn check_references(entries: &[LedgerEntry], tracker: &mut Tracker) {
     }
 }
 
-fn check_export_duplicates(entries: &[LedgerEntry], tracker: &mut Tracker) {
+fn check_export_duplicates(records: &[LedgerRecord], tracker: &mut Tracker) {
     let mut reconciled: BTreeSet<(LogicalItemId, DestinationKind)> = BTreeSet::new();
-    for entry in entries {
-        let Ok(LedgerRecord::Export(receipt)) = entry.parse() else {
+    for record in records {
+        let LedgerRecord::Export(receipt) = record else {
             continue;
         };
         if receipt.status == ReceiptStatus::Reconciled
@@ -394,28 +416,27 @@ fn check_orphans(root: &Path, references: &BTreeSet<String>, tracker: &mut Track
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
         Err(error) => {
-            tracker
-                .archive_issues
-                .push(ArchiveIssue::ManifestUnreadable {
-                    detail: error.to_string(),
-                });
+            tracker.archive_issues.push(ArchiveIssue::RawDirUnreadable {
+                detail: error.to_string(),
+            });
             return;
         }
     };
-    for entry in listing.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
+    for entry in listing {
+        let name = match entry {
+            Ok(entry) => entry.file_name().to_string_lossy().into_owned(),
+            Err(error) => {
+                tracker.archive_issues.push(ArchiveIssue::RawDirUnreadable {
+                    detail: error.to_string(),
+                });
+                continue;
+            }
         };
         let relative = format!("{}/{name}", fsx::RAW_DIR);
-        if references.contains(&relative) {
-            continue;
-        }
-        let Ok(path) = platenpus_contracts::RelativeAssetPath::new(relative) else {
-            continue;
-        };
-        if let Ok(record_id) = RecordId::new(name) {
-            tracker.fail(&record_id, IssueKind::OrphanAsset { path });
+        if !references.contains(&relative) {
+            tracker
+                .archive_issues
+                .push(ArchiveIssue::OrphanAsset { path: relative });
         }
     }
 }

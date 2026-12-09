@@ -225,22 +225,26 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
     workspace.ok(&["init"]);
     let first_source = workspace.scan("dir_a", b"deterministic-source-bytes-a");
     let receipt = workspace.ok(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    let plane = &receipt["record"]["channel_planes"][0];
     assert!(
-        receipt["sha256"]
+        plane["sha256"]
             .as_str()
             .expect("digest")
             .starts_with("sha256:")
     );
-    assert_eq!(receipt["original_filename"], "scan.tif");
-    assert!(receipt["path"].as_str().expect("path").starts_with("raw/"));
+    assert_eq!(plane["original_filename"], "scan.tif");
+    assert!(plane["path"].as_str().expect("path").starts_with("raw/"));
     assert_eq!(receipt["record"]["acquisition_kind"], "file_ingest");
     assert!(receipt["record"]["dimensions_px"].is_null());
     assert!(receipt["record"]["actual_settings"].is_null());
 
     let twin = workspace
         .ok(&workspace.ingest_args(&workspace.scan("dir_b", b"other-bytes"), "cap_ingest_02"));
-    assert_ne!(twin["path"], receipt["path"]);
-    assert_eq!(twin["original_filename"], receipt["original_filename"]);
+    assert_ne!(twin["record"]["channel_planes"][0]["path"], plane["path"]);
+    assert_eq!(
+        twin["record"]["channel_planes"][0]["original_filename"],
+        plane["original_filename"]
+    );
     assert_eq!(workspace.raw_file_count(), 2);
     assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
     assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
@@ -257,7 +261,10 @@ fn identical_bytes_under_a_new_capture_id_are_accepted() {
         workspace.ok(&workspace.ingest_args(&workspace.scan("dir_a", payload), "cap_same_01"));
     let second =
         workspace.ok(&workspace.ingest_args(&workspace.scan("dir_b", payload), "cap_same_02"));
-    assert_eq!(first["path"], second["path"]);
+    assert_eq!(
+        first["record"]["channel_planes"][0]["path"],
+        second["record"]["channel_planes"][0]["path"]
+    );
     assert_eq!(workspace.raw_file_count(), 1);
     assert_eq!(count(&workspace.ok(&["status"]), "capture_count"), 2);
     assert_eq!(workspace.ok(&["verify"])["ok"], Value::Bool(true));
@@ -341,9 +348,11 @@ fn tampered_asset_and_ledger_both_fail_verification() {
     workspace.ok(&["init"]);
     let source = workspace.scan("incoming", b"asset-bytes");
     let receipt = workspace.ok(&workspace.ingest_args(&source, "cap_ingest_01"));
-    let asset = workspace
-        .archive()
-        .join(receipt["path"].as_str().expect("path"));
+    let asset = workspace.archive().join(
+        receipt["record"]["channel_planes"][0]["path"]
+            .as_str()
+            .expect("path"),
+    );
     let mut bytes = std::fs::read(&asset).expect("read");
     bytes.push(0);
     std::fs::write(&asset, bytes).expect("tamper");
@@ -356,7 +365,7 @@ fn tampered_asset_and_ledger_both_fail_verification() {
     std::fs::write(&ledger, text.replace("cap_ingest_01", "cap_ingest_09")).expect("tamper");
     let (success, report, _) = workspace.run(&["verify"]);
     assert!(!success);
-    assert_eq!(report["issues"][0]["kind"]["kind"], "chain_mismatch");
+    assert_eq!(report["archive_issues"][0]["kind"], "chain_mismatch");
 }
 
 #[test]
@@ -367,8 +376,8 @@ fn orphan_asset_is_reported_through_the_cli() {
     let (success, report, _) = workspace.raw(&["verify"]);
     assert!(!success);
     let value = serde_json::from_str::<Value>(&report).expect("json");
-    assert_eq!(value["issues"][0]["kind"]["kind"], "orphan_asset");
-    assert_eq!(value["issues"][0]["kind"]["path"], "raw/stray.tif");
+    assert_eq!(value["archive_issues"][0]["kind"], "orphan_asset");
+    assert_eq!(value["archive_issues"][0]["path"], "raw/stray.tif");
 }
 
 #[test]
@@ -400,7 +409,11 @@ fn repair_manifest_recovers_a_behind_manifest() {
     assert_eq!(repaired["head_entry_sha256"], manifest["head_entry_sha256"]);
     let value = workspace.ok(&["verify"]);
     assert_eq!(value["ok"], Value::Bool(true));
-    assert!(receipt["path"].as_str().is_some());
+    assert!(
+        receipt["record"]["channel_planes"][0]["path"]
+            .as_str()
+            .is_some()
+    );
 }
 
 #[test]

@@ -87,11 +87,17 @@ impl Drop for ArchiveLock {
     }
 }
 
+#[cfg(unix)]
 pub fn sync_dir(path: &Path) -> Result<(), CoreError> {
     let directory = File::open(path).map_err(|source| CoreError::io(path, source))?;
     directory
         .sync_all()
         .map_err(|source| CoreError::io(path, source))
+}
+
+#[cfg(not(unix))]
+pub fn sync_dir(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
 }
 
 fn temp_path(path: &Path) -> Result<PathBuf, CoreError> {
@@ -143,30 +149,15 @@ pub fn staged_asset(path: &Path, bytes: &[u8], digest: &Sha256Digest) -> Result<
         Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let parent = parent_of(path)?;
-    ensure_dir(parent)?;
-    let temp = temp_path(path)?;
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|source| CoreError::io(&temp, source))
-        .and_then(|mut file| {
-            file.write_all(bytes)
-                .map_err(|source| CoreError::io(&temp, source))?;
-            file.sync_all()
-                .map_err(|source| CoreError::io(&temp, source))
-        })
-        .and_then(|()| fs::rename(&temp, path).map_err(|source| CoreError::io(path, source)));
-    if let Err(error) = written {
-        discard(&temp);
-        return Err(error);
-    }
-    sync_dir(parent)?;
+    write_atomic(path, bytes)?;
     Ok(true)
 }
 
 pub fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
+    append_bytes(path, format!("{line}\n").as_bytes())
+}
+
+pub fn append_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let parent = parent_of(path)?;
     ensure_dir(parent)?;
     let mut file = OpenOptions::new()
@@ -174,25 +165,73 @@ pub fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
         .append(true)
         .open(path)
         .map_err(|source| CoreError::io(path, source))?;
-    file.write_all(format!("{line}\n").as_bytes())
+    file.write_all(bytes)
         .map_err(|source| CoreError::io(path, source))?;
     file.sync_data()
         .map_err(|source| CoreError::io(path, source))?;
     sync_dir(parent)
 }
 
-pub fn read_lines(path: &Path) -> Result<Vec<String>, CoreError> {
+pub fn truncate_file(path: &Path, length: u64) -> Result<(), CoreError> {
+    let parent = parent_of(path)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|source| CoreError::io(path, source))?;
+    file.set_len(length)
+        .map_err(|source| CoreError::io(path, source))?;
+    file.sync_all()
+        .map_err(|source| CoreError::io(path, source))?;
+    sync_dir(parent)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerTail {
+    pub line: usize,
+    pub text: String,
+    pub byte_offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LedgerText {
+    pub lines: Vec<String>,
+    pub tail: Option<LedgerTail>,
+    pub terminated: bool,
+    pub length: u64,
+}
+
+pub fn read_ledger_text(path: &Path) -> Result<LedgerText, CoreError> {
     let text = fs::read_to_string(path).map_err(|source| CoreError::io(path, source))?;
-    text.lines()
-        .enumerate()
-        .map(|(index, line)| {
-            if line.trim().is_empty() {
-                Err(CoreError::EmptyLedgerLine(index + 1))
-            } else {
-                Ok(line.to_owned())
+    let mut ledger = LedgerText {
+        terminated: text.ends_with('\n'),
+        length: text.len() as u64,
+        ..LedgerText::default()
+    };
+    let mut offset = 0u64;
+    for segment in text.split_inclusive('\n') {
+        match segment.strip_suffix('\n') {
+            Some(line) => {
+                push_line(&mut ledger.lines, line)?;
+                offset += segment.len() as u64;
             }
-        })
-        .collect()
+            None => {
+                ledger.tail = Some(LedgerTail {
+                    line: ledger.lines.len() + 1,
+                    text: segment.to_owned(),
+                    byte_offset: offset,
+                });
+            }
+        }
+    }
+    Ok(ledger)
+}
+
+fn push_line(lines: &mut Vec<String>, line: &str) -> Result<(), CoreError> {
+    if line.trim().is_empty() {
+        return Err(CoreError::EmptyLedgerLine(lines.len() + 1));
+    }
+    lines.push(line.to_owned());
+    Ok(())
 }
 
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {

@@ -88,10 +88,6 @@ impl PointPx {
         }
         Ok(Self([x, y]))
     }
-
-    pub fn validate(&self) -> Result<(), ContractError> {
-        Self::from_pair(self.0).map(|_| ())
-    }
 }
 
 impl TryFrom<[f64; 2]> for PointPx {
@@ -122,10 +118,6 @@ impl AffineMatrix {
             return Err(ContractError::FieldValueMismatch("source_to_canonical_3x3"));
         }
         Ok(Self(values))
-    }
-
-    pub fn validate(&self) -> Result<(), ContractError> {
-        Self::new(self.0).map(|_| ())
     }
 
     pub const fn values(self) -> [f64; 9] {
@@ -192,10 +184,7 @@ impl FrontRegion {
         if self.polygon_px.len() < 4 || !self.rotation_deg.is_finite() {
             return Err(ContractError::FieldValueMismatch("polygon_px"));
         }
-        for point in &self.polygon_px {
-            point.validate()?;
-        }
-        self.source_to_canonical_3x3.validate()
+        Ok(())
     }
 }
 
@@ -223,7 +212,7 @@ pub struct BackAssociation {
 
 impl BackAssociation {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.blank_back_detected && self.status != BackStatus::PairedBlank {
+        if self.blank_back_detected != (self.status == BackStatus::PairedBlank) {
             return Err(ContractError::FieldValueMismatch("blank_back_detected"));
         }
         if self.capture_id.is_some() != self.capture_sha256.is_some() {
@@ -287,6 +276,32 @@ mod tests {
         assert_eq!(
             polygon(points),
             Err(ContractError::FieldValueMismatch("polygon_px"))
+        );
+    }
+
+    #[test]
+    fn blank_back_detection_must_agree_with_pairing_status() {
+        let base = serde_json::json!({
+            "status": "paired_blank",
+            "capture_id": null,
+            "capture_sha256": null,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "none",
+            "blank_back_detected": true,
+            "preserved_in_archive": true,
+            "candidate_alternatives": [],
+        });
+        let paired: BackAssociation = serde_json::from_value(base.clone()).expect("paired blank");
+        assert_eq!(paired.validate(), Ok(()));
+        let mut inconsistent = base;
+        inconsistent["blank_back_detected"] = serde_json::Value::Bool(false);
+        let undetected: BackAssociation =
+            serde_json::from_value(inconsistent).expect("undetected blank");
+        assert_eq!(
+            undetected.validate(),
+            Err(ContractError::FieldValueMismatch("blank_back_detected"))
         );
     }
 

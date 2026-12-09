@@ -228,7 +228,7 @@ pub struct CaptureRecord {
     pub producer_version: ProducerVersion,
     pub batch_id: BatchId,
     pub physical_side: PhysicalSide,
-    pub pass_index: u32,
+    pub pass_index: NonZeroU32,
     pub acquisition_kind: AcquisitionKind,
     pub device: Option<Device>,
     pub backend: Option<Backend>,
@@ -251,9 +251,6 @@ impl CaptureRecord {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
-        if self.pass_index == 0 {
-            return Err(ContractError::InvalidRevision);
-        }
         if self.channel_planes.is_empty() {
             return Err(ContractError::EmptyField("channel_planes"));
         }
@@ -273,5 +270,39 @@ impl CaptureRecord {
             actual.validate()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_pass_index_can_never_deserialize() {
+        let text = r#"{
+            "schema_version": "capture.v1",
+            "id": "cap_zero",
+            "revision": 1,
+            "producer_version": "platenpus-cli/0.1.0",
+            "batch_id": "batch_zero",
+            "physical_side": "front",
+            "pass_index": 0,
+            "acquisition_kind": "file_ingest",
+            "device": null,
+            "backend": null,
+            "requested_settings": null,
+            "actual_settings": null,
+            "dimensions_px": null,
+            "effective_bit_depth": null,
+            "container_bit_depth": null,
+            "transfer_function": null,
+            "icc_profile_ref": null,
+            "black_level_ref": null,
+            "white_level_ref": null,
+            "channel_planes": [],
+            "completion_state": "completed",
+            "captured_at_utc": "2026-12-08T10:01:12Z"
+        }"#;
+        assert!(serde_json::from_str::<CaptureRecord>(text).is_err());
     }
 }

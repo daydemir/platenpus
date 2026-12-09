@@ -2,8 +2,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_contracts::{
-    BatchId, ContractError, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp,
-    relative_optical_density,
+    BatchId, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp, relative_optical_density,
 };
 use platenpus_core::{IngestRequest, ingest_file, init, repair_manifest, status, verify};
 use serde::Serialize;
@@ -62,7 +61,7 @@ enum Command {
         batch_id: BatchId,
         #[arg(long, value_enum, value_name = "SIDE")]
         side: SideArg,
-        #[arg(long, value_parser = parse_timestamp, value_name = "RFC3339")]
+        #[arg(long, value_name = "RFC3339")]
         captured_at: UtcTimestamp,
     },
     #[command(about = "Verify ledger hash chain, manifest and every asset")]
@@ -80,10 +79,6 @@ enum Command {
         #[arg(long, default_value_t = 1e-6)]
         epsilon: f64,
     },
-}
-
-fn parse_timestamp(text: &str) -> Result<UtcTimestamp, ContractError> {
-    UtcTimestamp::parse(text)
 }
 
 #[derive(Serialize)]

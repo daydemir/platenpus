@@ -96,21 +96,17 @@ string_newtype!(BatchId, "batch_id", |_| Ok(()));
 string_newtype!(ProducerVersion, "producer_version", |_| Ok(()));
 string_newtype!(PersonId, "local_person_id", |_| Ok(()));
 
-pub fn parse_utc_timestamp(text: &str) -> Result<OffsetDateTime, ContractError> {
-    let timestamp = OffsetDateTime::parse(text, &Rfc3339)
-        .map_err(|_| ContractError::InvalidTimestamp(text.to_owned()))?;
-    if timestamp.offset() != UtcOffset::UTC {
-        return Err(ContractError::InvalidTimestamp(text.to_owned()));
-    }
-    Ok(timestamp)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtcTimestamp(OffsetDateTime);
 
 impl UtcTimestamp {
     pub fn parse(text: &str) -> Result<Self, ContractError> {
-        parse_utc_timestamp(text).map(Self)
+        let timestamp = OffsetDateTime::parse(text, &Rfc3339)
+            .map_err(|_| ContractError::InvalidTimestamp(text.to_owned()))?;
+        match timestamp.offset() {
+            offset if offset == UtcOffset::UTC => Ok(Self(timestamp)),
+            _ => Err(ContractError::InvalidTimestamp(text.to_owned())),
+        }
     }
 
     pub const fn as_datetime(self) -> OffsetDateTime {
@@ -238,7 +234,7 @@ mod tests {
     fn utc_parser_accepts_zulu_and_zero_offset() {
         for text in ["2026-12-09T07:00:00Z", "2026-12-09T07:00:00+00:00"] {
             assert_eq!(
-                parse_utc_timestamp(text).map(|value| value.offset()),
+                UtcTimestamp::parse(text).map(|value| value.as_datetime().offset()),
                 Ok(UtcOffset::UTC)
             );
         }
@@ -254,7 +250,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                parse_utc_timestamp(text),
+                UtcTimestamp::parse(text),
                 Err(ContractError::InvalidTimestamp(text.to_owned()))
             );
         }
