@@ -1,38 +1,27 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::{Parser, Subcommand, ValueEnum, value_parser};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{Parser, Subcommand, value_parser};
 use platenpus_contracts::{
     BatchId, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp, relative_optical_density,
 };
 use platenpus_core::{
-    ErrorKind, IngestRequest, ingest_file, init, repair_manifest, status, verify,
+    ArchiveIssue, CoreError, ErrorKind, IngestRequest, ingest_file, init, repair_manifest, status,
+    verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum SideArg {
-    Front,
-    Back,
-    DuplexFront,
-    DuplexBack,
-    FilmStrip,
-    Unknown,
-}
+const UNREPRESENTABLE_ERROR: &str =
+    r#"{"error_kind":"json","message":"error output could not be serialized"}"#;
 
-impl From<SideArg> for PhysicalSide {
-    fn from(value: SideArg) -> Self {
-        match value {
-            SideArg::Front => Self::Front,
-            SideArg::Back => Self::Back,
-            SideArg::DuplexFront => Self::DuplexFront,
-            SideArg::DuplexBack => Self::DuplexBack,
-            SideArg::FilmStrip => Self::FilmStrip,
-            SideArg::Unknown => Self::Unknown,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliErrorKind {
+    InvalidArguments,
+    VerificationFailed,
 }
 
 #[derive(Parser)]
@@ -60,8 +49,13 @@ enum Command {
         capture_id: RecordId,
         #[arg(long, value_parser = value_parser!(BatchId))]
         batch_id: BatchId,
-        #[arg(long, value_enum, value_name = "SIDE")]
-        side: SideArg,
+        #[arg(
+            long,
+            value_name = "SIDE",
+            value_parser = PossibleValuesParser::new(PhysicalSide::ALL_NAMES)
+                .try_map(|text| text.parse::<PhysicalSide>())
+        )]
+        side: PhysicalSide,
         #[arg(long, value_name = "RFC3339")]
         captured_at: UtcTimestamp,
     },
@@ -95,34 +89,83 @@ struct DensityOutput {
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error(transparent)]
-    Core(#[from] platenpus_core::CoreError),
+    Core(#[from] CoreError),
     #[error(transparent)]
     Contract(#[from] platenpus_contracts::ContractError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
+    #[error("{0}")]
+    InvalidArguments(String),
 }
 
-impl CliError {
-    fn kind(&self) -> ErrorKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKindOutput {
+    Cli(CliErrorKind),
+    Core(ErrorKind),
+}
+
+impl Serialize for ErrorKindOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Core(error) => error.kind(),
-            Self::Contract(_) => ErrorKind::Contract,
-            Self::Json(_) => ErrorKind::Json,
-            Self::VerificationFailed(_) => ErrorKind::VerificationFailed,
+            Self::Cli(kind) => kind.serialize(serializer),
+            Self::Core(kind) => kind.serialize(serializer),
         }
     }
 }
 
 #[derive(Serialize)]
-struct ErrorOutput {
-    error_kind: ErrorKind,
+struct ErrorOutput<'a> {
+    error_kind: ErrorKindOutput,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<&'a platenpus_core::IssueKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_issue: Option<&'a ArchiveIssue>,
+}
+
+impl ErrorOutput<'_> {
+    fn new(kind: ErrorKindOutput, message: String) -> Self {
+        Self {
+            error_kind: kind,
+            message,
+            issue: None,
+            archive_issue: None,
+        }
+    }
+}
+
+impl CliError {
+    fn output(&self) -> ErrorOutput<'_> {
+        match self {
+            Self::Core(error) => ErrorOutput {
+                error_kind: ErrorKindOutput::Core(error.kind()),
+                message: error.to_string(),
+                issue: error.issue(),
+                archive_issue: error.archive_issue(),
+            },
+            Self::Contract(_) => {
+                ErrorOutput::new(ErrorKindOutput::Core(ErrorKind::Contract), self.to_string())
+            }
+            Self::Json(_) => {
+                ErrorOutput::new(ErrorKindOutput::Core(ErrorKind::Json), self.to_string())
+            }
+            Self::VerificationFailed(_) => ErrorOutput::new(
+                ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),
+                self.to_string(),
+            ),
+            Self::InvalidArguments(_) => ErrorOutput::new(
+                ErrorKindOutput::Cli(CliErrorKind::InvalidArguments),
+                self.to_string(),
+            ),
+        }
+    }
 }
 
 fn emit<T: Serialize>(value: &T) -> Result<(), CliError> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    let text = serde_json::to_string_pretty(value)?;
+    println!("{text}");
     Ok(())
 }
 
@@ -135,12 +178,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Verify => {
             let report = verify(root)?;
             emit(&report)?;
-            if report.ok {
-                Ok(())
-            } else {
-                Err(CliError::VerificationFailed(
+            match report.ok {
+                true => Ok(()),
+                false => Err(CliError::VerificationFailed(
                     report.issues.len() + report.archive_issues.len(),
-                ))
+                )),
             }
         }
         Command::Ingest {
@@ -155,7 +197,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 source_path: source,
                 capture_id,
                 batch_id,
-                side: side.into(),
+                side,
                 captured_at_utc: captured_at,
                 producer_version: ProducerVersion::new(PRODUCER_VERSION)?,
             },
@@ -181,23 +223,20 @@ fn main() -> ExitCode {
     match Cli::try_parse() {
         Ok(cli) => match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(error.kind(), error.to_string()),
+            Err(error) => fail(&error.output()),
         },
         Err(error) if !error.use_stderr() => {
             let _ = error.print();
             ExitCode::SUCCESS
         }
-        Err(error) => fail(ErrorKind::InvalidArguments, error.to_string()),
+        Err(error) => fail(&CliError::InvalidArguments(error.to_string()).output()),
     }
 }
 
-fn fail(kind: ErrorKind, message: String) -> ExitCode {
-    match serde_json::to_string(&ErrorOutput {
-        error_kind: kind,
-        message,
-    }) {
+fn fail(output: &ErrorOutput<'_>) -> ExitCode {
+    match serde_json::to_string(output) {
         Ok(text) => eprintln!("{text}"),
-        Err(error) => eprintln!("{{\"error_kind\":\"json\",\"message\":\"{error}\"}}"),
+        Err(_) => eprintln!("{UNREPRESENTABLE_ERROR}"),
     }
     ExitCode::FAILURE
 }

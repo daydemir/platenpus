@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::path::Path;
 
+use crate::verify::ArchiveIssue;
 use crate::{CoreError, fsx};
 use fsx::LedgerLine;
 
@@ -93,7 +94,7 @@ impl LedgerRecord {
                 if let Some(region) = &geometry.front_region {
                     references.push(CaptureReference::hashed(
                         &region.capture_id,
-                        PlaneRole::Rgb,
+                        PlaneMatcher::Primary,
                         Some(&region.capture_sha256),
                     ));
                 }
@@ -101,7 +102,7 @@ impl LedgerRecord {
                 if let Some(capture_id) = &back.capture_id {
                     references.push(CaptureReference::hashed(
                         capture_id,
-                        PlaneRole::Rgb,
+                        PlaneMatcher::Primary,
                         back.capture_sha256.as_ref(),
                     ));
                 }
@@ -111,13 +112,13 @@ impl LedgerRecord {
                 let reference = &render.immutable_original_ref;
                 let mut references = vec![CaptureReference::hashed(
                     &reference.capture_id,
-                    PlaneRole::Rgb,
+                    PlaneMatcher::Primary,
                     Some(&reference.rgb_sha256),
                 )];
                 if let Some(ir) = &reference.ir_sha256 {
                     references.push(CaptureReference::hashed(
                         &reference.capture_id,
-                        PlaneRole::Ir,
+                        PlaneMatcher::Ir,
                         Some(ir),
                     ));
                 }
@@ -133,18 +134,42 @@ impl LedgerRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaneMatcher {
+    Any,
+    Primary,
+    Ir,
+}
+
+impl PlaneMatcher {
+    pub const fn matches(self, role: PlaneRole) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Primary => matches!(
+                role,
+                PlaneRole::Rgb | PlaneRole::Gray | PlaneRole::RawOriginal
+            ),
+            Self::Ir => matches!(role, PlaneRole::Ir),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureReference<'a> {
     pub capture_id: &'a RecordId,
-    pub role: Option<PlaneRole>,
+    pub matcher: PlaneMatcher,
     pub sha256: Option<&'a Sha256Digest>,
 }
 
 impl<'a> CaptureReference<'a> {
-    fn hashed(capture_id: &'a RecordId, role: PlaneRole, sha256: Option<&'a Sha256Digest>) -> Self {
+    fn hashed(
+        capture_id: &'a RecordId,
+        matcher: PlaneMatcher,
+        sha256: Option<&'a Sha256Digest>,
+    ) -> Self {
         Self {
             capture_id,
-            role: Some(role),
+            matcher,
             sha256,
         }
     }
@@ -152,7 +177,7 @@ impl<'a> CaptureReference<'a> {
     fn any(capture_id: &'a RecordId) -> Self {
         Self {
             capture_id,
-            role: None,
+            matcher: PlaneMatcher::Any,
             sha256: None,
         }
     }
@@ -256,16 +281,6 @@ pub enum ManifestRelation {
     Mismatch,
 }
 
-impl ManifestRelation {
-    pub fn usable_for_write(self) -> bool {
-        matches!(self, Self::Current)
-    }
-
-    pub fn usable_for_repair(self) -> bool {
-        matches!(self, Self::Current | Self::Behind)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestState {
     Missing,
@@ -303,7 +318,7 @@ impl ManifestState {
 #[derive(Debug)]
 pub enum LineOutcome {
     Parsed(LedgerEntry),
-    Unparseable(serde_json::Error),
+    Unparseable,
 }
 
 #[derive(Debug)]
@@ -312,36 +327,13 @@ pub struct ChainLine {
     pub byte_offset: u64,
     pub outcome: LineOutcome,
     pub linked: bool,
-}
-
-#[derive(Debug)]
-pub enum LedgerDamage {
-    TornTail { line: usize, byte_offset: u64 },
-    Unparseable { line: usize, detail: String },
-    Unlinked { line: usize },
-}
-
-impl LedgerDamage {
-    pub fn error(&self) -> CoreError {
-        match self {
-            Self::TornTail { line, byte_offset } => CoreError::TornLedgerTail {
-                line: *line,
-                byte_offset: *byte_offset,
-            },
-            Self::Unparseable { line, detail } => CoreError::CorruptLedger {
-                line: *line,
-                detail: detail.clone(),
-            },
-            Self::Unlinked { line } => CoreError::ChainMismatch { line: *line },
-        }
-    }
+    pub terminated: bool,
 }
 
 #[derive(Debug)]
 pub struct Chain {
     pub lines: Vec<ChainLine>,
     pub manifest: ManifestState,
-    pub terminated: bool,
     pub length: u64,
     pub fragment: Option<LedgerLine>,
 }
@@ -354,7 +346,7 @@ impl Chain {
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
         self.lines.iter().filter_map(|line| match &line.outcome {
             LineOutcome::Parsed(entry) => Some(entry),
-            LineOutcome::Unparseable(_) => None,
+            LineOutcome::Unparseable => None,
         })
     }
 
@@ -368,39 +360,54 @@ impl Chain {
         self.entries().map(LedgerEntry::parse).collect()
     }
 
-    pub fn damage(&self) -> Vec<LedgerDamage> {
-        let head = self.manifest.declared_count();
-        let mut damage = Vec::new();
-        for line in &self.lines {
-            let fault = match (&line.outcome, line.linked) {
-                (LineOutcome::Parsed(_), true) => continue,
-                (LineOutcome::Parsed(_), false) => LedgerDamage::Unlinked { line: line.number },
-                (LineOutcome::Unparseable(error), _) => LedgerDamage::Unparseable {
-                    line: line.number,
-                    detail: error.to_string(),
+    pub fn damage(&self) -> Vec<ArchiveIssue> {
+        let last = self.depth();
+        let mut issues: Vec<ArchiveIssue> = self
+            .lines
+            .iter()
+            .filter_map(|line| self.line_damage(line, last))
+            .collect();
+        if let Some(fragment) = &self.fragment {
+            issues.push(match self.torn_tail(fragment.number, false) {
+                true => ArchiveIssue::TornLedgerTail {
+                    line: fragment.number,
+                    byte_offset: fragment.byte_offset,
                 },
-            };
-            if head.is_some_and(|count| line.number > count) {
-                damage.push(LedgerDamage::TornTail {
+                false => ArchiveIssue::UnparseableEntry {
+                    line: fragment.number,
+                },
+            });
+        }
+        issues
+    }
+
+    fn line_damage(&self, line: &ChainLine, last: usize) -> Option<ArchiveIssue> {
+        match (&line.outcome, line.linked, line.terminated) {
+            (LineOutcome::Parsed(_), true, true) => None,
+            (LineOutcome::Parsed(_), true, false) => Some(ArchiveIssue::TornLedgerTail {
+                line: line.number,
+                byte_offset: self.length,
+            }),
+            _ if line.number == last && self.torn_tail(line.number, line.terminated) => {
+                Some(ArchiveIssue::TornLedgerTail {
                     line: line.number,
                     byte_offset: line.byte_offset,
-                });
-                return damage;
+                })
             }
-            damage.push(fault);
+            (LineOutcome::Parsed(_), false, _) => {
+                Some(ArchiveIssue::ChainMismatch { line: line.number })
+            }
+            (LineOutcome::Unparseable, _, _) => {
+                Some(ArchiveIssue::UnparseableEntry { line: line.number })
+            }
         }
-        if let Some(tail) = &self.fragment {
-            damage.push(LedgerDamage::TornTail {
-                line: tail.number,
-                byte_offset: tail.byte_offset,
-            });
-        } else if !self.terminated && !self.lines.is_empty() {
-            damage.push(LedgerDamage::TornTail {
-                line: self.depth(),
-                byte_offset: self.length,
-            });
+    }
+
+    fn torn_tail(&self, line: usize, terminated: bool) -> bool {
+        match self.manifest.declared_count() {
+            Some(count) => count + 1 == line,
+            None => !terminated,
         }
-        damage
     }
 }
 
@@ -414,6 +421,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
         let chained = chain_line(
             line.number,
             line.byte_offset,
+            true,
             outcome,
             anchored,
             &mut previous,
@@ -428,6 +436,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
         let chained = chain_line(
             lines.len() + 1,
             tail.byte_offset,
+            false,
             Ok(entry),
             anchored,
             &mut previous,
@@ -438,7 +447,6 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
     Ok(Chain {
         lines,
         manifest: read_manifest_state(root),
-        terminated: text.terminated,
         length: text.length,
         fragment,
     })
@@ -447,6 +455,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
 fn chain_line(
     number: usize,
     byte_offset: u64,
+    terminated: bool,
     outcome: Result<LedgerEntry, serde_json::Error>,
     anchored: bool,
     previous: &mut Option<Sha256Digest>,
@@ -462,13 +471,15 @@ fn chain_line(
                 byte_offset,
                 outcome: LineOutcome::Parsed(entry),
                 linked,
+                terminated,
             }
         }
-        Err(error) => ChainLine {
+        Err(_) => ChainLine {
             number,
             byte_offset,
-            outcome: LineOutcome::Unparseable(error),
+            outcome: LineOutcome::Unparseable,
             linked: false,
+            terminated,
         },
     }
 }

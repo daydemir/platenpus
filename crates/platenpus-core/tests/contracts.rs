@@ -340,3 +340,75 @@ fn relative_asset_paths_reject_every_non_portable_spelling() {
         );
     }
 }
+
+#[test]
+fn capture_rejects_non_finite_level_references() {
+    let boxed = WorkedBox::seeded("levels");
+    let base: platenpus_contracts::CaptureRecord = typed(&value(&boxed, "cap_front_01"));
+    assert_eq!(base.validate(), Ok(()));
+
+    for (field, mutate) in [
+        (
+            "black_level_ref",
+            (|record: &mut platenpus_contracts::CaptureRecord| {
+                record.black_level_ref = Some(vec![0.0, f64::NAN]);
+            }) as fn(&mut platenpus_contracts::CaptureRecord),
+        ),
+        (
+            "white_level_ref",
+            |record: &mut platenpus_contracts::CaptureRecord| {
+                record.white_level_ref = Some(vec![f64::INFINITY, 65535.0]);
+            },
+        ),
+    ] {
+        let mut record = base.clone();
+        mutate(&mut record);
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(field)),
+            "{field} must reject non-finite levels"
+        );
+    }
+}
+
+#[test]
+fn ir_registration_rejects_a_non_finite_ghost_correlation() {
+    let boxed = WorkedBox::seeded("ghost");
+    let base: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
+    assert_eq!(base.validate(), Ok(()));
+
+    let mut record = base;
+    record.ir_registration = Some(platenpus_contracts::IrRegistration {
+        applied: true,
+        bailout_reason: None,
+        row_drift_px: 0.0,
+        col_drift_px: 0.0,
+        ghost_correlation: Some(f64::NAN),
+    });
+    assert_eq!(
+        record.validate(),
+        Err(ContractError::FieldValueMismatch("ir_registration"))
+    );
+}
+
+#[test]
+fn append_and_verify_reject_non_finite_levels_before_writing() {
+    let boxed = WorkedBox::seeded("levels-append");
+    let before = entries(&boxed.root).expect("entries").len();
+    let mut capture: platenpus_contracts::CaptureRecord = typed(&value(&boxed, "cap_front_01"));
+    capture.id = platenpus_contracts::RecordId::new("cap_nan_levels").expect("id");
+    capture.black_level_ref = Some(vec![0.0, f64::NAN]);
+    let record = LedgerRecord::Capture(Box::new(capture));
+    assert_eq!(
+        record.validate(),
+        Err(ContractError::FieldValueMismatch("black_level_ref"))
+    );
+    assert!(matches!(
+        append(&boxed.root, record),
+        Err(platenpus_core::CoreError::Contract(
+            ContractError::FieldValueMismatch("black_level_ref")
+        ))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), before);
+    assert!(verify(&boxed.root).expect("verify").ok);
+}

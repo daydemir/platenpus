@@ -2,6 +2,8 @@ use platenpus_contracts::ContractError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::verify::{ArchiveIssue, IssueKind};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -9,21 +11,14 @@ pub enum ErrorKind {
     AlreadyInitialized,
     DirtyArchive,
     CorruptAsset,
-    ManifestMissing,
-    ManifestUnreadable,
+    Archive,
     Invariant,
     UnknownContract,
-    CorruptLedger,
-    TornLedgerTail,
-    ChainMismatch,
-    UnsupportedManifestVersion,
-    ManifestMismatch,
     MissingFileExtension,
     NonUtf8Path,
+    OffsetOutOfRange,
     Contract,
     Json,
-    VerificationFailed,
-    InvalidArguments,
     Io,
 }
 
@@ -37,31 +32,22 @@ pub enum CoreError {
     DirtyArchive(PathBuf),
     #[error("content-addressed asset bytes do not match their digest: {0}")]
     CorruptAsset(PathBuf),
-    #[error("manifest.json is missing")]
-    ManifestMissing,
-    #[error("manifest.json is unreadable: {0}")]
-    ManifestUnreadable(String),
-    #[error("record would break a verified archive invariant: {0:?}")]
-    Invariant(crate::verify::IssueKind),
+    #[error("archive integrity failure: {0}")]
+    Archive(ArchiveIssue),
+    #[error("record would break a verified archive invariant: {0}")]
+    Invariant(IssueKind),
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),
-    #[error("ledger line {line} is corrupt: {detail}")]
-    CorruptLedger { line: usize, detail: String },
-    #[error("ledger ends with a torn line at byte {byte_offset} (line {line})")]
-    TornLedgerTail { line: usize, byte_offset: u64 },
-    #[error("ledger hash chain mismatch at line {line}")]
-    ChainMismatch { line: usize },
-    #[error("manifest format version {found} is unsupported, expected {expected}")]
-    UnsupportedManifestVersion { found: u32, expected: u32 },
-    #[error("manifest holds {manifest_seq} record(s) but the ledger holds {ledger_seq}")]
-    ManifestMismatch {
-        manifest_seq: usize,
-        ledger_seq: usize,
-    },
     #[error("source file has no usable extension: {0}")]
     MissingFileExtension(PathBuf),
     #[error("path is not valid UTF-8: {0}")]
     NonUtf8Path(PathBuf),
+    #[error("byte offset {offset} is beyond the {length} bytes of {path}")]
+    OffsetOutOfRange {
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+    },
     #[error("contract error: {0}")]
     Contract(#[from] ContractError),
     #[error("json error: {0}")]
@@ -87,20 +73,29 @@ impl CoreError {
             Self::AlreadyInitialized(_) => ErrorKind::AlreadyInitialized,
             Self::DirtyArchive(_) => ErrorKind::DirtyArchive,
             Self::CorruptAsset(_) => ErrorKind::CorruptAsset,
-            Self::ManifestMissing => ErrorKind::ManifestMissing,
-            Self::ManifestUnreadable(_) => ErrorKind::ManifestUnreadable,
+            Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,
-            Self::CorruptLedger { .. } => ErrorKind::CorruptLedger,
-            Self::TornLedgerTail { .. } => ErrorKind::TornLedgerTail,
-            Self::ChainMismatch { .. } => ErrorKind::ChainMismatch,
-            Self::UnsupportedManifestVersion { .. } => ErrorKind::UnsupportedManifestVersion,
-            Self::ManifestMismatch { .. } => ErrorKind::ManifestMismatch,
             Self::MissingFileExtension(_) => ErrorKind::MissingFileExtension,
             Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
+            Self::OffsetOutOfRange { .. } => ErrorKind::OffsetOutOfRange,
             Self::Contract(_) => ErrorKind::Contract,
             Self::Json(_) => ErrorKind::Json,
             Self::Io { .. } => ErrorKind::Io,
+        }
+    }
+
+    pub const fn issue(&self) -> Option<&IssueKind> {
+        match self {
+            Self::Invariant(issue) => Some(issue),
+            _ => None,
+        }
+    }
+
+    pub const fn archive_issue(&self) -> Option<&ArchiveIssue> {
+        match self {
+            Self::Archive(issue) => Some(issue),
+            _ => None,
         }
     }
 }

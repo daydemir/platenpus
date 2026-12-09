@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
+use std::str::FromStr;
 
 use crate::{
     BatchId, Contract, ContractError, ProducerVersion, RecordId, RelativeAssetPath, Revision,
@@ -15,6 +16,33 @@ pub enum PhysicalSide {
     DuplexBack,
     FilmStrip,
     Unknown,
+}
+
+impl PhysicalSide {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "front",
+        "back",
+        "duplex-front",
+        "duplex-back",
+        "film-strip",
+        "unknown",
+    ];
+}
+
+impl FromStr for PhysicalSide {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "front" => Ok(Self::Front),
+            "back" => Ok(Self::Back),
+            "duplex-front" => Ok(Self::DuplexFront),
+            "duplex-back" => Ok(Self::DuplexBack),
+            "film-strip" => Ok(Self::FilmStrip),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(ContractError::InvalidPhysicalSide(other.to_owned())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -285,6 +313,17 @@ impl CaptureRecord {
         }
         if let Some(requested) = &self.requested_settings {
             requested.validate()?;
+        }
+        for (field, levels) in [
+            ("black_level_ref", &self.black_level_ref),
+            ("white_level_ref", &self.white_level_ref),
+        ] {
+            if levels
+                .as_ref()
+                .is_some_and(|values| !values.iter().all(|value| value.is_finite()))
+            {
+                return Err(ContractError::FieldValueMismatch(field));
+            }
         }
         Ok(())
     }

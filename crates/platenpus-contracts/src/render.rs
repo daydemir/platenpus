@@ -157,7 +157,12 @@ pub struct IrRegistration {
 
 impl IrRegistration {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if !self.row_drift_px.is_finite() || !self.col_drift_px.is_finite() {
+        if !self.row_drift_px.is_finite()
+            || !self.col_drift_px.is_finite()
+            || self
+                .ghost_correlation
+                .is_some_and(|value| !value.is_finite())
+        {
             return Err(ContractError::FieldValueMismatch("ir_registration"));
         }
         let coherent = match self.applied {

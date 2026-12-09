@@ -475,10 +475,12 @@ fn repair_refuses_a_torn_tail_when_the_manifest_is_unsupported() {
     );
     assert!(matches!(
         repair_manifest(&boxed.root),
-        Err(CoreError::UnsupportedManifestVersion {
-            found: 2,
-            expected: 1
-        })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported {
+                found: 2,
+                expected: 1
+            }
+        ))
     ));
     assert_eq!(std::fs::read(&ledger).expect("ledger"), text);
 }
@@ -494,7 +496,7 @@ fn repair_refuses_a_torn_tail_when_the_manifest_mismatches() {
     write_manifest(&boxed.root, 1, Some(&tampered), 17);
     assert!(matches!(
         repair_manifest(&boxed.root),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert_eq!(std::fs::read(&ledger).expect("ledger"), text);
 }
@@ -508,11 +510,17 @@ fn torn_ledger_tail_fails_writes_and_status_fast() {
     std::fs::write(boxed.root.join("archive/ledger.jsonl"), text).expect("torn");
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::TornLedgerTail { line: 18, .. })
+        Err(CoreError::Archive(ArchiveIssue::TornLedgerTail {
+            line: 18,
+            ..
+        }))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::TornLedgerTail { line: 18, .. })
+        Err(CoreError::Archive(ArchiveIssue::TornLedgerTail {
+            line: 18,
+            ..
+        }))
     ));
     let geometry = platenpus_fixtures::geometry("geom_torn_rev1", 1, "item_torn", &boxed.front_sha);
     assert!(matches!(
@@ -520,7 +528,7 @@ fn torn_ledger_tail_fails_writes_and_status_fast() {
             &boxed.root,
             LedgerRecord::from_json(&geometry).expect("geometry")
         ),
-        Err(CoreError::TornLedgerTail { .. })
+        Err(CoreError::Archive(ArchiveIssue::TornLedgerTail { .. }))
     ));
 }
 
@@ -542,11 +550,17 @@ fn unterminated_valid_final_line_fails_fast_and_is_terminated_by_repair() {
     );
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::TornLedgerTail { line: 17, .. })
+        Err(CoreError::Archive(ArchiveIssue::TornLedgerTail {
+            line: 17,
+            ..
+        }))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::TornLedgerTail { line: 17, .. })
+        Err(CoreError::Archive(ArchiveIssue::TornLedgerTail {
+            line: 17,
+            ..
+        }))
     ));
     let repaired = repair_manifest(&boxed.root).expect("repair");
     assert_eq!(repaired.ledger_action, LedgerRepair::Terminated);
@@ -937,11 +951,11 @@ fn deleted_manifest_is_reported_as_missing_not_uninitialized() {
     std::fs::remove_file(boxed.manifest()).expect("remove manifest");
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::ManifestMissing)
+        Err(CoreError::Archive(ArchiveIssue::ManifestMissing))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::ManifestMissing)
+        Err(CoreError::Archive(ArchiveIssue::ManifestMissing))
     ));
     assert_eq!(
         repair_manifest(&boxed.root).expect("repair").ledger_action,
@@ -956,7 +970,7 @@ fn corrupt_manifest_is_unreadable_when_writing() {
     std::fs::write(boxed.manifest(), b"{not json").expect("write");
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::ManifestUnreadable(_))
+        Err(CoreError::Archive(ArchiveIssue::ManifestUnreadable { .. }))
     ));
     assert!(matches!(
         append(
@@ -969,7 +983,7 @@ fn corrupt_manifest_is_unreadable_when_writing() {
             ))
             .expect("geometry")
         ),
-        Err(CoreError::ManifestUnreadable(_))
+        Err(CoreError::Archive(ArchiveIssue::ManifestUnreadable { .. }))
     ));
     assert!(repair_manifest(&boxed.root).is_ok());
     assert!(verify(&boxed.root).expect("verify").ok);
@@ -1060,7 +1074,7 @@ fn writes_and_repair_refuse_a_rolled_back_ledger() {
             &boxed.root,
             ingest(&boxed.root, "rollback.tif", b"payload", "cap_rollback")
         ),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert!(matches!(
         append(
@@ -1073,12 +1087,12 @@ fn writes_and_repair_refuse_a_rolled_back_ledger() {
             ))
             .expect("geometry")
         ),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     let original = std::fs::read_to_string(boxed.manifest()).expect("manifest");
     assert!(matches!(
         repair_manifest(&boxed.root),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert_eq!(
         std::fs::read_to_string(boxed.manifest()).expect("manifest"),
@@ -1101,11 +1115,11 @@ fn status_and_entries_refuse_a_rolled_back_ledger() {
     });
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::ManifestMismatch { .. })
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
     ));
 }
 
@@ -1121,11 +1135,15 @@ fn status_and_entries_refuse_a_future_manifest_version() {
     );
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::UnsupportedManifestVersion { .. })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported { .. }
+        ))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::UnsupportedManifestVersion { .. })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported { .. }
+        ))
     ));
 }
 
@@ -1145,10 +1163,12 @@ fn writes_and_repair_refuse_a_future_manifest_version() {
             &boxed.root,
             ingest(&boxed.root, "future.tif", b"payload", "cap_future")
         ),
-        Err(CoreError::UnsupportedManifestVersion {
-            found: 2,
-            expected: 1
-        })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported {
+                found: 2,
+                expected: 1
+            }
+        ))
     ));
     assert!(matches!(
         append(
@@ -1161,11 +1181,15 @@ fn writes_and_repair_refuse_a_future_manifest_version() {
             ))
             .expect("geometry")
         ),
-        Err(CoreError::UnsupportedManifestVersion { .. })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported { .. }
+        ))
     ));
     assert!(matches!(
         repair_manifest(&boxed.root),
-        Err(CoreError::UnsupportedManifestVersion { .. })
+        Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported { .. }
+        ))
     ));
     assert_eq!(
         std::fs::read_to_string(boxed.manifest()).expect("manifest"),
@@ -1285,11 +1309,15 @@ fn status_fails_fast_on_a_corrupt_ledger() {
     });
     assert!(matches!(
         status(&boxed.root),
-        Err(CoreError::CorruptLedger { line: 3, .. })
+        Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
+            line: 3
+        }))
     ));
     assert!(matches!(
         entries(&boxed.root),
-        Err(CoreError::CorruptLedger { line: 3, .. })
+        Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
+            line: 3
+        }))
     ));
 }
 
@@ -1323,10 +1351,18 @@ fn ingest_is_content_addressed_and_rejects_duplicate_ids() {
         twin.record.channel_planes[0].original_filename,
         first.record.channel_planes[0].original_filename
     );
+    let retried = ingest_file(
+        &boxed.root,
+        ingest(&boxed.root, "scan.tif", b"abc", "cap_ingest_01"),
+    )
+    .expect("idempotent retry after a lost ack");
+    assert_eq!(retried.entry_sha256, first.entry_sha256);
+    assert_eq!(retried.sequence, first.sequence);
+    assert_eq!(retried.record, first.record);
     assert!(matches!(
         ingest_file(
             &boxed.root,
-            ingest(&boxed.root, "other.tif", b"abc", "cap_ingest_01")
+            ingest(&boxed.root, "other.tif", b"other bytes", "cap_ingest_01")
         ),
         Err(CoreError::Invariant(IssueKind::DuplicateId))
     ));
@@ -1631,30 +1667,40 @@ fn same_pid_stale_temp_files_never_brick_writes() {
         .expect("stale temp");
     }
     let digest = digest_of(b"same-pid-payload");
-    std::fs::write(
-        boxed
-            .root
-            .join("archive")
-            .join(platenpus_fixtures::asset_path(&digest)),
-        b"same-pid-payload",
-    )
-    .expect("asset");
+    let asset_name = format!("{}.tif", digest.hex());
     for counter in 0..8 {
         std::fs::write(
-            boxed.root.join("archive").join(format!(
-                ".{}.{pid}.{counter}.tmp",
-                platenpus_fixtures::asset_path(&digest).replace('/', "_")
-            )),
+            boxed
+                .root
+                .join("archive/raw")
+                .join(format!(".{asset_name}.{pid}.{counter}.tmp")),
             b"{partial",
         )
         .expect("stale asset temp");
     }
+    assert!(!boxed.raw(&digest).exists());
     let receipt = ingest_file(
         &boxed.root,
         ingest(&boxed.root, "stale.tif", b"same-pid-payload", "cap_stale"),
     )
     .expect("ingest after stale temps");
     assert_eq!(receipt.record.channel_planes[0].sha256, digest);
+    assert_eq!(
+        std::fs::read(boxed.raw(&digest)).expect("asset"),
+        b"same-pid-payload"
+    );
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
+    assert_eq!(
+        report
+            .archive_issues
+            .iter()
+            .filter(|issue| matches!(issue, ArchiveIssue::OrphanAsset { .. }))
+            .count(),
+        8
+    );
+    let repaired = repair_manifest(&boxed.root).expect("repair");
+    assert_eq!(repaired.quarantined_assets.len(), 8);
     assert!(verify(&boxed.root).expect("verify").ok);
     assert_eq!(status(&boxed.root).expect("status").capture_count, 3);
 }
@@ -1754,4 +1800,341 @@ fn conflicting_assertion_reference_must_exist() {
         issue.kind,
         IssueKind::DanglingConflict { ref assertion_id } if assertion_id.as_str() == "asrt_absent"
     )));
+}
+
+fn ingest_capture(
+    boxed: &WorkedBox,
+    name: &str,
+    bytes: &[u8],
+    id: &str,
+) -> platenpus_core::IngestReceipt {
+    ingest_file(boxed.root.as_path(), ingest(&boxed.root, name, bytes, id)).expect("ingest")
+}
+
+#[test]
+fn file_ingested_raw_originals_link_into_geometry_render_and_export() {
+    let boxed = WorkedBox::seeded("ingest-chain");
+    let front = ingest_capture(&boxed, "front.tif", b"pair-front-bytes", "cap_paired_front");
+    let back = ingest_capture(&boxed, "back.tif", b"pair-back-bytes", "cap_paired_back");
+    let geometry = serde_json::json!({
+        "schema_version": "item_geometry.v1",
+        "id": "geom_ingest_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-crop/0.1.0",
+        "logical_item_id": "item_ingest",
+        "item_kind": "print",
+        "sequence_index": 1,
+        "front_region": {
+            "capture_id": "cap_paired_front",
+            "capture_sha256": front.record.channel_planes[0].sha256,
+            "coordinate_space": "source_raw",
+            "polygon_px": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            "rotation_deg": 0.0,
+            "source_to_canonical_3x3": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "retained_border_intent": "tight_content",
+            "output_dimensions_px": null,
+        },
+        "back_association": {
+            "status": "paired_confirmed",
+            "capture_id": "cap_paired_back",
+            "capture_sha256": back.record.channel_planes[0].sha256,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": 1.0,
+            "flip_model_used": "manual",
+            "blank_back_detected": false,
+            "preserved_in_archive": true,
+            "candidate_alternatives": [],
+        },
+        "review_state": "confirmed",
+    });
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&geometry.to_string()).expect("geometry"),
+    )
+    .expect("geometry links a file-ingested raw original");
+    let render = serde_json::json!({
+        "schema_version": "render_repair.v1",
+        "id": "ren_ingest_rev1",
+        "revision": 1,
+        "producer_version": "platenpus-color/0.1.0",
+        "logical_item_id": "item_ingest",
+        "immutable_original_ref": {
+            "capture_id": "cap_paired_front",
+            "item_geometry_revision": 1,
+            "rgb_sha256": front.record.channel_planes[0].sha256,
+            "ir_sha256": null,
+        },
+        "working_space": "linear_display_p3",
+        "film_physics": null,
+        "ir_registration": null,
+        "operations": [],
+        "repair_safety": {
+            "candidate_mask_sha256": null,
+            "actual_changed_mask_sha256": null,
+            "changed_fraction": 0.0,
+            "outside_mask_byte_identical": true,
+            "user_protected_regions_px": [],
+            "user_overrides": [],
+        },
+        "output_artifacts": {
+            "master_rgb_tiff_sha256": Sha256Digest::from_hex(&"4".repeat(64)).expect("digest"),
+            "master_ir_tiff_sha256": null,
+            "master_icc_profile": "Display P3",
+            "preview_srgb_sha256": Sha256Digest::from_hex(&"5".repeat(64)).expect("digest"),
+        },
+        "preview_path": null,
+    });
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&render.to_string()).expect("render"),
+    )
+    .expect("render links a file-ingested raw original");
+    let export = serde_json::json!({
+        "schema_version": "export_receipt.v1",
+        "id": "exp_ingest_attempt1",
+        "revision": 1,
+        "producer_version": "platenpus-export/0.1.0",
+        "attempt_id": "batch_ingest_export",
+        "destination": {
+            "kind": "archival_folder",
+            "target_id": "folder_bodrum",
+            "contract_version": "folder_v1",
+        },
+        "logical_item_id": "item_ingest",
+        "item_revision_refs": { "geometry_rev": 1, "render_rev": 1, "assertion_revs": [] },
+        "field_projection_policy": {
+            "edtf_display_anchor_used": null,
+            "person_tags_to_keywords": false,
+            "back_handling": "separate_linked_asset",
+            "tz_inference_rule": "exact_offset",
+        },
+        "side_selection": "both_separate_assets",
+        "payload_sha256": Sha256Digest::from_hex(&"6".repeat(64)).expect("digest"),
+        "retained_payload_path": null,
+        "status": "succeeded",
+        "remote_id": "folder-item-1",
+        "field_outcomes": {},
+    });
+    append(
+        &boxed.root,
+        LedgerRecord::from_json(&export.to_string()).expect("export"),
+    )
+    .expect("export links ingested item revisions");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.logical_items_checked, 4);
+}
+
+#[test]
+fn append_rejects_dangling_render_and_assertion_revisions_before_writing() {
+    let boxed = WorkedBox::seeded("append-dangling-revs");
+    let before = entries(&boxed.root).expect("entries").len();
+    let mut render = record_json(
+        &platenpus_fixtures::records(&boxed.front_sha, &boxed.back_sha)
+            .into_iter()
+            .find(|record| matches!(record, LedgerRecord::Render(_)))
+            .expect("render"),
+    );
+    render["id"] = serde_json::json!("ren_p1_rev9");
+    render["revision"] = serde_json::json!(9);
+    render["immutable_original_ref"]["item_geometry_revision"] = serde_json::json!(42);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&render.to_string()).expect("render")
+        ),
+        Err(CoreError::Invariant(
+            IssueKind::DanglingGeometryRevision { .. }
+        ))
+    ));
+    let export = record_json(&platenpus_fixtures::export(
+        "exp_gp_p1_attempt9",
+        9,
+        "item_P1",
+        DestinationKind::Immich,
+        ReceiptStatus::Queued,
+    ));
+    let mut dangling_render = export.clone();
+    dangling_render["item_revision_refs"]["geometry_rev"] = serde_json::json!(1);
+    dangling_render["item_revision_refs"]["render_rev"] = serde_json::json!(42);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&dangling_render.to_string()).expect("export")
+        ),
+        Err(CoreError::Invariant(
+            IssueKind::DanglingRenderRevision { .. }
+        ))
+    ));
+    let mut dangling_assertion = export;
+    dangling_assertion["item_revision_refs"]["geometry_rev"] = serde_json::json!(1);
+    dangling_assertion["item_revision_refs"]["render_rev"] = serde_json::json!(1);
+    dangling_assertion["item_revision_refs"]["assertion_revs"] = serde_json::json!([42]);
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&dangling_assertion.to_string()).expect("export")
+        ),
+        Err(CoreError::Invariant(
+            IssueKind::DanglingAssertionRevision { .. }
+        ))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), before);
+    assert!(verify(&boxed.root).expect("verify").ok);
+}
+
+#[test]
+fn append_rejects_self_and_non_assertion_conflicts_before_writing() {
+    let boxed = WorkedBox::seeded("append-conflicts");
+    let before = entries(&boxed.root).expect("entries").len();
+    let self_conflict = platenpus_fixtures::assertion("asrt_self", 1, "item_P3", None).replace(
+        "\"conflicts_with_assertion_ids\":[]",
+        "\"conflicts_with_assertion_ids\":[\"asrt_self\"]",
+    );
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&self_conflict).expect("assertion")
+        ),
+        Err(CoreError::Invariant(IssueKind::DanglingConflict { .. }))
+    ));
+    let non_assertion = platenpus_fixtures::assertion("asrt_non_assertion", 1, "item_P3", None)
+        .replace(
+            "\"conflicts_with_assertion_ids\":[]",
+            "\"conflicts_with_assertion_ids\":[\"geom_p1_rev1\"]",
+        );
+    assert!(matches!(
+        append(
+            &boxed.root,
+            LedgerRecord::from_json(&non_assertion).expect("assertion")
+        ),
+        Err(CoreError::Invariant(IssueKind::DanglingConflict { .. }))
+    ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), before);
+    assert!(verify(&boxed.root).expect("verify").ok);
+}
+
+#[test]
+fn behind_manifest_refuses_mid_ledger_corruption_without_touching_bytes() {
+    let boxed = WorkedBox::seeded("behind-mid-corruption");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let head = entries(&boxed.root)
+        .expect("entries")
+        .first()
+        .map(|entry| entry.entry_sha256.clone());
+    write_manifest(&boxed.root, 1, head.as_ref(), 1);
+    rewrite_ledger(&boxed.root, |mut lines| {
+        assert_eq!(lines.len(), 17);
+        lines.truncate(8);
+        lines[4] = "{\"not\":\"a ledger entry\"}".to_owned();
+        lines
+    });
+    let corrupted = std::fs::read(&ledger).expect("ledger");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
+    assert!(
+        report
+            .archive_issues
+            .contains(&ArchiveIssue::UnparseableEntry { line: 5 }),
+        "{report:?}"
+    );
+    assert!(
+        !report
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. })),
+        "mid-ledger corruption must never look like a torn tail: {report:?}"
+    );
+    assert!(matches!(
+        repair_manifest(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
+            line: 5
+        }))
+    ));
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), corrupted);
+}
+
+#[test]
+fn manifest_two_behind_never_truncates_valid_committed_entries() {
+    let boxed = WorkedBox::seeded("behind-two");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let before: Vec<Sha256Digest> = entries(&boxed.root)
+        .expect("entries")
+        .iter()
+        .map(|entry| entry.entry_sha256.clone())
+        .collect();
+    let head_15 = before.get(14).cloned();
+    write_manifest(&boxed.root, 1, head_15.as_ref(), 15);
+    let bytes = std::fs::read(&ledger).expect("ledger");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
+    assert!(
+        report
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ManifestBehindLedger { .. }))
+    );
+    assert!(!report.archive_issues.iter().any(|issue| matches!(
+        issue,
+        ArchiveIssue::TornLedgerTail { .. } | ArchiveIssue::ChainMismatch { .. }
+    )));
+    let repaired = repair_manifest(&boxed.root).expect("repair");
+    assert_eq!(repaired.ledger_action, LedgerRepair::None);
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), bytes);
+    assert_eq!(
+        entries(&boxed.root)
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.entry_sha256.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert!(verify(&boxed.root).expect("verify").ok);
+}
+
+#[test]
+fn non_final_damaged_line_is_never_mistaken_for_a_torn_tail() {
+    let boxed = WorkedBox::seeded("non-final-damage");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    rewrite_ledger(&boxed.root, |mut lines| {
+        lines[2] = "{\"torn\":true".to_owned();
+        lines
+    });
+    let damaged = std::fs::read(&ledger).expect("ledger");
+    let report = verify(&boxed.root).expect("verify");
+    assert!(!report.ok);
+    assert!(
+        report
+            .archive_issues
+            .contains(&ArchiveIssue::UnparseableEntry { line: 3 }),
+        "{report:?}"
+    );
+    assert!(
+        !report
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
+    );
+    assert!(repair_manifest(&boxed.root).is_err());
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), damaged);
+}
+
+#[test]
+fn missing_manifest_never_truncates_a_terminated_ledger_line() {
+    let boxed = WorkedBox::seeded("missing-manifest-damage");
+    std::fs::remove_file(boxed.manifest()).expect("remove manifest");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    rewrite_ledger(&boxed.root, |mut lines| {
+        lines[2] = "{\"torn\":true".to_owned();
+        lines
+    });
+    let damaged = std::fs::read(&ledger).expect("ledger");
+    assert!(matches!(
+        repair_manifest(&boxed.root),
+        Err(CoreError::Archive(ArchiveIssue::UnparseableEntry {
+            line: 3
+        }))
+    ));
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), damaged);
 }

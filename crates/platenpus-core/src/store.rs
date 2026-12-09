@@ -9,10 +9,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::ledger::{
-    ArchiveManifest, Chain, LedgerDamage, LedgerEntry, LedgerRecord, ManifestRelation,
-    ManifestState, read_chain,
+    ArchiveManifest, Chain, LedgerEntry, LedgerRecord, ManifestRelation, ManifestState, read_chain,
 };
-use crate::verify::LogicalAudit;
+use crate::verify::{ArchiveIssue, LogicalAudit};
 use crate::{CoreError, VerificationReport, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,33 +125,10 @@ fn preflighted(root: &Path) -> Result<Chain, CoreError> {
 }
 
 fn preflight(chain: &Chain) -> Result<(), CoreError> {
-    if let [damage, ..] = chain.damage().as_slice() {
-        return Err(damage.error());
+    if let Some(issue) = chain.damage().into_iter().next() {
+        return Err(CoreError::Archive(issue));
     }
     require_manifest(chain, ManifestPolicy::Write)
-}
-
-fn require_manifest(chain: &Chain, policy: ManifestPolicy) -> Result<(), CoreError> {
-    match &chain.manifest {
-        ManifestState::Parsed(manifest) => {
-            match policy.accepts(manifest.relation(&chain.hashes())) {
-                true => Ok(()),
-                false => Err(CoreError::ManifestMismatch {
-                    manifest_seq: manifest.record_count,
-                    ledger_seq: chain.hashes().len(),
-                }),
-            }
-        }
-        ManifestState::Missing | ManifestState::Unreadable(_) if policy.rebuilds_file() => Ok(()),
-        ManifestState::Missing => Err(CoreError::ManifestMissing),
-        ManifestState::Unreadable(detail) => Err(CoreError::ManifestUnreadable(detail.clone())),
-        ManifestState::UnsupportedVersion { found, expected } => {
-            Err(CoreError::UnsupportedManifestVersion {
-                found: *found,
-                expected: *expected,
-            })
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -164,13 +140,41 @@ enum ManifestPolicy {
 impl ManifestPolicy {
     fn accepts(self, relation: ManifestRelation) -> bool {
         match self {
-            Self::Write => relation.usable_for_write(),
-            Self::Repair => relation.usable_for_repair(),
+            Self::Write => matches!(relation, ManifestRelation::Current),
+            Self::Repair => !matches!(relation, ManifestRelation::Mismatch),
         }
     }
+}
 
-    fn rebuilds_file(self) -> bool {
-        matches!(self, Self::Repair)
+fn require_manifest(chain: &Chain, policy: ManifestPolicy) -> Result<(), CoreError> {
+    let hashes = chain.hashes();
+    match &chain.manifest {
+        ManifestState::Parsed(manifest) => match policy.accepts(manifest.relation(&hashes)) {
+            true => Ok(()),
+            false => Err(CoreError::Archive(ArchiveIssue::ManifestMismatch {
+                expected_head: manifest.head_entry_sha256.clone(),
+                found_head: hashes.last().cloned(),
+                expected_count: manifest.record_count,
+                found_count: hashes.len(),
+            })),
+        },
+        ManifestState::Missing | ManifestState::Unreadable(_)
+            if matches!(policy, ManifestPolicy::Repair) =>
+        {
+            Ok(())
+        }
+        ManifestState::Missing => Err(CoreError::Archive(ArchiveIssue::ManifestMissing)),
+        ManifestState::Unreadable(detail) => {
+            Err(CoreError::Archive(ArchiveIssue::ManifestUnreadable {
+                detail: detail.clone(),
+            }))
+        }
+        ManifestState::UnsupportedVersion { found, expected } => Err(CoreError::Archive(
+            ArchiveIssue::ManifestVersionUnsupported {
+                found: *found,
+                expected: *expected,
+            },
+        )),
     }
 }
 
@@ -206,7 +210,7 @@ fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
         audit.observe(&existing);
     }
     let mut issues = audit.observe(record);
-    issues.extend(audit.dangling_supersedes());
+    issues.extend(audit.final_issues());
     match issues.into_iter().next() {
         None => Ok(()),
         Some(issue) => Err(CoreError::Invariant(issue.kind)),
@@ -247,10 +251,11 @@ pub fn repair_manifest(root: &Path) -> Result<RepairReceipt, CoreError> {
 }
 
 fn repair_ledger(root: &Path, chain: &Chain) -> Result<LedgerRepair, CoreError> {
-    let byte_offset = match chain.damage().as_slice() {
+    let damage = chain.damage();
+    let byte_offset = match damage.as_slice() {
         [] => return Ok(LedgerRepair::None),
-        [LedgerDamage::TornTail { byte_offset, .. }] => *byte_offset,
-        [damage, ..] => return Err(damage.error()),
+        [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => *byte_offset,
+        [issue, ..] => return Err(CoreError::Archive(issue.clone())),
     };
     if byte_offset == chain.length {
         fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
@@ -275,7 +280,7 @@ fn quarantine_relative(name: &str) -> Result<RelativeAssetPath, CoreError> {
 fn assert_repaired(chain: &Chain) -> Result<(), CoreError> {
     match chain.damage().first() {
         None => Ok(()),
-        Some(damage) => Err(damage.error()),
+        Some(issue) => Err(CoreError::Archive(issue.clone())),
     }
 }
 
@@ -308,6 +313,9 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
     let record = capture_record(&request, &relative, &digest, &original_filename)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
+    if let Some(receipt) = settled_capture(&chain, &record)? {
+        return Ok(receipt);
+    }
     admit(&chain, &LedgerRecord::Capture(Box::new(record.clone())))?;
     let asset = fsx::archive_root(root).join(relative.as_str());
     fsx::staged_asset(&asset, &request.source_path, &digest)?;
@@ -323,6 +331,46 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
     })
 }
 
+fn settled_capture(
+    chain: &Chain,
+    record: &CaptureRecord,
+) -> Result<Option<IngestReceipt>, CoreError> {
+    let capture = chain
+        .entries()
+        .enumerate()
+        .find_map(|(position, entry)| match entry.parse() {
+            Ok(LedgerRecord::Capture(prior)) if prior.id == record.id => {
+                Some((position, prior, entry.entry_sha256.clone()))
+            }
+            _ => None,
+        });
+    match capture {
+        None => Ok(None),
+        Some((position, prior, entry_sha256)) if same_capture(&prior, record) => {
+            Ok(Some(IngestReceipt {
+                record: *prior,
+                entry_sha256,
+                sequence: position + 1,
+            }))
+        }
+        Some(_) => Err(CoreError::Invariant(crate::verify::IssueKind::DuplicateId)),
+    }
+}
+
+fn same_capture(prior: &CaptureRecord, record: &CaptureRecord) -> bool {
+    let digests = |capture: &CaptureRecord| {
+        capture
+            .channel_planes
+            .iter()
+            .map(|plane| plane.sha256.clone())
+            .collect::<Vec<_>>()
+    };
+    prior.batch_id == record.batch_id
+        && prior.physical_side == record.physical_side
+        && prior.captured_at_utc == record.captured_at_utc
+        && digests(prior) == digests(record)
+}
+
 fn file_parts(source: &Path) -> Result<(String, String), CoreError> {
     let name = fsx::file_name_str(source)?;
     let extension = source
@@ -330,7 +378,7 @@ fn file_parts(source: &Path) -> Result<(String, String), CoreError> {
         .and_then(|value| value.to_str())
         .filter(|ext| !ext.is_empty() && ext.bytes().all(|byte| byte.is_ascii_alphanumeric()))
         .ok_or_else(|| CoreError::MissingFileExtension(source.to_path_buf()))?;
-    Ok((name.to_owned(), extension.to_owned()))
+    Ok((name.to_owned(), extension.to_ascii_lowercase()))
 }
 
 fn capture_record(

@@ -8,7 +8,7 @@ mod store;
 mod verify;
 
 pub use error::{CoreError, ErrorKind};
-pub use ledger::{ArchiveManifest, CaptureReference, LedgerEntry, LedgerRecord};
+pub use ledger::{ArchiveManifest, CaptureReference, LedgerEntry, LedgerRecord, PlaneMatcher};
 pub use store::{
     ArchiveSummary, IngestReceipt, IngestRequest, LedgerRepair, RepairReceipt, append, entries,
     ingest_file, init, repair_manifest, status, verify,

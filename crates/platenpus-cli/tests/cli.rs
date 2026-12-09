@@ -197,13 +197,21 @@ fn typed_error_kinds_are_stable_for_machine_callers() {
 
     let duplicate = workspace.ingest_args(&source, "cap_dup");
     workspace.value(&duplicate);
-    let rejected = workspace.fails(&duplicate);
-    assert_eq!(rejected["error_kind"], "invariant");
+    let retried = workspace.value(&duplicate);
+    assert!(retried["entry_sha256"].as_str().is_some());
+    let rejected = workspace.fails(&workspace.ingest_args("other-source.tif", "cap_dup"));
+    assert_eq!(rejected["error_kind"], "io");
+    let conflicting = workspace.fails(&workspace.ingest_args(
+        &workspace.scan("elsewhere", "scan.tif", b"different-payload"),
+        "cap_dup",
+    ));
+    assert_eq!(conflicting["error_kind"], "invariant");
+    assert_eq!(conflicting["issue"]["kind"], "duplicate_id");
     assert!(
-        rejected["message"]
+        conflicting["message"]
             .as_str()
             .expect("message")
-            .contains("DuplicateId")
+            .contains("duplicate")
     );
 
     let transmittance = workspace.fails(&[
@@ -299,8 +307,50 @@ fn ingest_is_content_addressed_and_rejects_duplicates() {
     assert_eq!(workspace.raw_file_count(), 2);
     assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 2);
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
-    workspace.fails(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    let retried = workspace.value(&workspace.ingest_args(&first_source, "cap_ingest_01"));
+    assert_eq!(retried["entry_sha256"], receipt["entry_sha256"]);
+    assert_eq!(retried["sequence"], receipt["sequence"]);
     assert_eq!(workspace.raw_file_count(), 2);
+    let conflicting = workspace.fails(&workspace.ingest_args(
+        &workspace.scan("dir_c", "scan.tif", b"other-bytes"),
+        "cap_ingest_01",
+    ));
+    assert_eq!(conflicting["issue"]["kind"], "duplicate_id");
+    assert_eq!(workspace.raw_file_count(), 2);
+}
+
+#[test]
+fn uppercase_extensions_normalize_to_the_same_content_address() {
+    let workspace = Workspace::new("case");
+    workspace.value(&["init"]);
+    let upper = workspace.value(&workspace.ingest_args(
+        &workspace.scan("upper", "SCAN.TIF", b"case-payload"),
+        "cap_case_01",
+    ));
+    let lower = workspace.value(&workspace.ingest_args(
+        &workspace.scan("lower", "scan.tif", b"case-payload"),
+        "cap_case_02",
+    ));
+    assert_eq!(
+        upper["record"]["channel_planes"][0]["path"],
+        lower["record"]["channel_planes"][0]["path"]
+    );
+    assert_eq!(
+        upper["record"]["channel_planes"][0]["original_filename"],
+        "SCAN.TIF"
+    );
+    assert_eq!(
+        lower["record"]["channel_planes"][0]["original_filename"],
+        "scan.tif"
+    );
+    assert!(
+        upper["record"]["channel_planes"][0]["path"]
+            .as_str()
+            .expect("path")
+            .ends_with(".tif")
+    );
+    assert_eq!(workspace.raw_file_count(), 1);
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
 }
 
 #[test]

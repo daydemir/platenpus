@@ -322,7 +322,14 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
 
 pub fn read_tail(path: &Path, offset: u64) -> Result<Vec<u8>, CoreError> {
     let bytes = read_bytes(path)?;
-    let start = usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
+    let start = usize::try_from(offset)
+        .ok()
+        .filter(|start| *start <= bytes.len())
+        .ok_or_else(|| CoreError::OffsetOutOfRange {
+            path: path.to_path_buf(),
+            offset,
+            length: bytes.len() as u64,
+        })?;
     Ok(bytes[start..].to_vec())
 }
 
@@ -433,6 +440,25 @@ mod tests {
         }
         staged_asset(&destination, &source, &digest).expect("staged");
         assert_eq!(fs::read(&destination).expect("destination"), b"payload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_refuses_an_offset_past_the_end_of_the_file() {
+        let dir = scratch("tail");
+        let ledger = dir.join("ledger.jsonl");
+        fs::write(&ledger, b"first\nsecond\n").expect("ledger");
+        assert_eq!(read_tail(&ledger, 0).expect("start"), b"first\nsecond\n");
+        assert_eq!(read_tail(&ledger, 6).expect("middle"), b"second\n");
+        assert_eq!(read_tail(&ledger, 13).expect("end"), b"");
+        assert!(matches!(
+            read_tail(&ledger, 14),
+            Err(CoreError::OffsetOutOfRange {
+                offset: 14,
+                length: 13,
+                ..
+            })
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

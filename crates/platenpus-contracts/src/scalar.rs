@@ -17,6 +17,8 @@ pub enum ContractError {
     InvalidContainerBitDepth(u16),
     #[error("invalid exif orientation: {0}")]
     InvalidExifOrientation(u8),
+    #[error("invalid physical side: {0}")]
+    InvalidPhysicalSide(String),
     #[error("transmittance must be finite and not negative")]
     InvalidTransmittance,
     #[error("base transmittance must be finite and within (0, 1]")]
