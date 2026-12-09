@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenScan Blueprint — Pre-Build Master Specification &amp; $climb Harness</title>
+  <style>
+    :root {
+      --bg: #f8f7f4;
+      --surface: #ffffff;
+      --surface-alt: #f1efe9;
+      --ink: #1a1917;
+      --ink-muted: #57534e;
+      --rule: #dcd8cf;
+      --rule-strong: #bdb7ab;
+      --accent: #2c4a3e;
+      --accent-soft: #e7efe9;
+      --crit: #8a2c2c;
+      --crit-bg: #faecec;
+      --warn: #7a4b12;
+      --warn-bg: #fbf3e4;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif;
+      --serif: ui-serif, Georgia, "Times New Roman", serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161513;
+        --surface: #1e1d1a;
+        --surface-alt: #262420;
+        --ink: #ebe8e1;
+        --ink-muted: #a8a299;
+        --rule: #34312c;
+        --rule-strong: #4d4840;
+        --accent: #8cb8a6;
+        --accent-soft: #1f2d27;
+        --crit: #e08a8a;
+        --crit-bg: #2e1b1b;
+        --warn: #e0b36a;
+        --warn-bg: #2d2417;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.62;
+      overflow-x: hidden;
+    }
+
+    a { color: var(--accent); text-underline-offset: 2px; }
+    a:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    code, pre {
+      font-family: var(--mono);
+      font-size: 0.875em;
+    }
+
+    code {
+      background: var(--surface-alt);
+      padding: 0.12em 0.35em;
+      border-radius: 3px;
+      overflow-wrap: break-word;
+    }
+
+    td:first-child > code {
+      white-space: nowrap;
+    }
+
+    pre {
+      margin: 0.75rem 0 0;
+      padding: 0.9rem 1rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      overflow-x: auto;
+      line-height: 1.48;
+      font-size: 0.8125rem;
+      max-width: 100%;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      background: var(--accent);
+      color: #ffffff;
+      padding: 0.5rem 0.9rem;
+      z-index: 100;
+    }
+    .skip-link:focus { left: 0.75rem; top: 0.75rem; }
+
+    .layout {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+      display: grid;
+      grid-template-columns: 230px minmax(0, 1fr);
+      gap: 2.5rem;
+      align-items: start;
+    }
+
+    header.doc-header {
+      grid-column: 1 / -1;
+      border-bottom: 1px solid var(--rule-strong);
+      padding-bottom: 1.5rem;
+    }
+
+    .doc-eyebrow {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      margin: 0 0 0.45rem;
+    }
+
+    h1 {
+      font-family: var(--serif);
+      font-size: clamp(1.65rem, 2.8vw, 2.3rem);
+      line-height: 1.2;
+      font-weight: 700;
+      margin: 0 0 0.7rem;
+      letter-spacing: -0.01em;
+    }
+
+    .doc-lead {
+      font-size: 1.04rem;
+      color: var(--ink-muted);
+      max-width: 72ch;
+      margin: 0 0 1rem;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1.25rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+    }
+
+    nav.toc {
+      position: sticky;
+      top: 1.25rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 5px;
+      padding: 1rem 1rem 0.9rem;
+    }
+
+    .toc-title {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      margin: 0 0 0.6rem;
+    }
+
+    nav.toc ol {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      font-size: 0.875rem;
+    }
+
+    nav.toc a {
+      text-decoration: none;
+      color: var(--ink);
+      display: block;
+      padding: 0.2rem 0.35rem;
+      border-radius: 3px;
+    }
+    nav.toc a:hover { background: var(--surface-alt); }
+    nav.toc a[aria-current="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .toc-controls {
+      margin-top: 0.85rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+
+    .btn-subtle {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      background: var(--surface-alt);
+      color: var(--ink);
+      border: 1px solid var(--rule);
+      border-radius: 3px;
+      padding: 0.28rem 0.5rem;
+      cursor: pointer;
+    }
+    .btn-subtle:hover { border-color: var(--rule-strong); }
+
+    main { min-width: 0; }
+
+    section {
+      padding: 0 0 2.25rem;
+      margin: 0 0 2.25rem;
+      border-bottom: 1px solid var(--rule);
+    }
+    section:last-of-type { border-bottom: none; margin-bottom: 0; }
+
+    h2 {
+      font-family: var(--serif);
+      font-size: 1.42rem;
+      line-height: 1.28;
+      margin: 0 0 0.75rem;
+      padding-top: 0.25rem;
+    }
+
+    h3 {
+      font-size: 1.05rem;
+      font-weight: 650;
+      margin: 1.45rem 0 0.5rem;
+    }
+
+    p { margin: 0 0 0.85rem; max-width: 74ch; }
+    ul, ol { margin: 0 0 0.95rem; padding-left: 1.35rem; max-width: 74ch; }
+    li { margin-bottom: 0.35rem; }
+
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--surface);
+      border-top: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      padding: 0.9rem 1.05rem;
+      margin: 1rem 0 1.2rem;
+      border-radius: 0 4px 4px 0;
+    }
+    .callout.crit { border-left-color: var(--crit); background: var(--crit-bg); }
+    .callout.warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout strong.label {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: block;
+      margin-bottom: 0.3rem;
+    }
+
+    .tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.12rem 0.4rem;
+      border-radius: 3px;
+      text-transform: uppercase;
+      vertical-align: middle;
+    }
+    .tag-crit { background: var(--crit-bg); color: var(--crit); border: 1px solid var(--crit); }
+    .tag-mat { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
+    .tag-ok { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent); }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin: 0.85rem 0 1.25rem;
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.89rem;
+      text-align: left;
+      min-width: 560px;
+    }
+
+    th, td {
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-alt);
+      font-weight: 650;
+      font-size: 0.82rem;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    details {
+      margin: 0.75rem 0 1rem;
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      background: var(--surface);
+      padding: 0.65rem 0.9rem;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.93rem;
+      list-style-position: outside;
+    }
+    summary::-webkit-details-marker { color: var(--ink-muted); }
+
+    blockquote.prompt-box {
+      margin: 0.75rem 0;
+      padding: 0.85rem 1rem;
+      background: var(--surface-alt);
+      border-left: 3px solid var(--rule-strong);
+      font-family: var(--serif);
+      font-style: italic;
+      max-width: 72ch;
+    }
+
+    .flow-diagram {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+      margin: 0.9rem 0 1.15rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+    }
+    .flow-node {
+      background: var(--surface);
+      border: 1px solid var(--rule-strong);
+      border-radius: 3px;
+      padding: 0.32rem 0.55rem;
+    }
+    .flow-arrow { color: var(--ink-muted); }
+
+    @media (max-width: 860px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1.25rem;
+        padding: 1.25rem 0.95rem 3rem;
+      }
+      nav.toc {
+        position: static;
+      }
+      nav.toc ol {
+        display: grid;
+        grid-template-columns: 1fr;
+      }
+      table { font-size: 0.84rem; }
+      th, td { padding: 0.5rem 0.6rem; }
+    }
+  </style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to content</a>
+
+<div class="layout">
+  <header class="doc-header">
+    <p class="doc-eyebrow">Pre-Build Readiness Package · Audited by Astra 6.2 · Ready for daydemir/ Repo Creation</p>
+    <h1>Open-Source VueScan Successor: Master Architecture &amp; Tandem <code>$climb</code> Blueprint</h1>
+    <p class="doc-lead">
+      A complete pre-build specification for a local-first, permissively licensed scanning and archival pipeline built to beat VueScan, SilverFast, FrontBack/Timeline, FastFoto, Photomyne, and Negative Lab Pro—verified from primary sources and hardened before writing a line of production code.
+    </p>
+    <div class="meta-strip">
+      <span>Status: Frozen Pre-Build Package (No Code Written Yet)</span>
+      <span>Launch Target: macOS SwiftUI + Portable Rust CLI</span>
+      <span>North Star: 40-Print Family Box Test</span>
+      <span>Evaluations: 7 Tandem $climb Loops</span>
+    </div>
+  </header>
+
+  <nav class="toc" aria-label="Contents">
+    <p class="toc-title">Contents</p>
+    <ol>
+      <li><a href="#charter">1. Release Charter &amp; Box Test</a></li>
+      <li><a href="#audit">2. Astra 6.2 Audit Corrections</a></li>
+      <li><a href="#arch">3. Architecture &amp; Licenses</a></li>
+      <li><a href="#contracts">4. Six Contracts &amp; Worked Box</a></li>
+      <li><a href="#climbs">5. Seven Tandem $climbs &amp; Councils</a></li>
+      <li><a href="#corpus">6. Corpus &amp; Hardware Ledger</a></li>
+      <li><a href="#traceability">7. Decisions vs Open Inputs</a></li>
+    </ol>
+    <div class="toc-controls">
+      <button type="button" class="btn-subtle" id="expand-all">Expand details</button>
+      <button type="button" class="btn-subtle" id="collapse-all">Collapse details</button>
+    </div>
+  </nav>
+
+  <main id="main-content">
+    <section id="charter">
+      <h2>1. Executive Release Charter &amp; North-Star Box Test</h2>
+      <p>
+        Incumbent scanner software fragments the user's real job across disconnected tools: hardware drivers and raw capture live in 1990s modal tabs (VueScan, SilverFast), print front/back pairing lives in hardware-locked feeders (FastFoto) or commercial macOS utilities (FrontBack/Timeline Scan), film inversion requires Lightroom or expensive single-OS desktop apps (Negative Lab Pro), and dating, geocoding, face clustering, and Apple/Google Photos export are forced onto manual post-processing.
+      </p>
+
+      <div class="callout crit">
+        <strong class="label">North-Star Release Bar — The 40-Print Family Box Test</strong>
+        Capture, front/back pair, restore, transcribe, date, geotag, face-tag, and archive a fixed <strong>40-print mixed family shoebox</strong> (annotated + blank backs, partial dates, two similarly named places, visually similar relatives, and one planted interrupted export) into the destination library (Apple Photos primary). A <strong>second person</strong> who did not scan the box must then retrieve 5 specified photos, read the matching backs, and identify which dates are approximate.
+        <ul>
+          <li><strong>Efficiency win:</strong> <strong>&ge; 25% lower median hands-on time</strong> than the fastest eligible baseline across equivalent boxes (counterbalanced operators, paired 95% CI strictly &gt; 0). Background queue time reported separately.</li>
+          <li><strong>Zero-defect archive gates:</strong> <code>5/5</code> retrieval, <code>0</code> silent omissions, <code>0</code> wrong committed front/back pairs, and <code>0</code> source-byte mutations. Timeouts/abandons = failures.</li>
+          <li><strong>Stop / narrow rule:</strong> If <em>FrontBack Scanner + Timeline Scan</em> (or existing library tools) already meets this box bar on ordinary hardware, narrow or stop rather than shipping redundant complexity.</li>
+        </ul>
+      </div>
+
+      <h3>Direct Competitive Baselines</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Workflow</th>
+              <th>Primary Baselines Measured Against</th>
+              <th>Comparator Rules</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Family Print Box</strong></td>
+              <td><strong>FrontBack Scanner + Timeline Scan</strong> (closest missing peer surfaced by audit), <strong>Epson FastFoto FF-680W</strong>, <strong>ScanSpeeder</strong>, <strong>VueScan</strong>, and <strong>Native Capture + digiKam</strong></td>
+              <td>Equal physical boxes, counterbalanced operator order; separate defaults from equal-time expert tuning; missing capability = capability gap entry, never invented score.</td>
+            </tr>
+            <tr>
+              <td><strong>Film Negatives &amp; Slides</strong></td>
+              <td><strong>Negative Lab Pro</strong> ($99 plugin / $287 Desktop), <strong>SilverFast 9</strong> (NegaFix / iSRD / Auto IT8), <strong>VueScan Pro</strong>, <strong>negaflow</strong> (Apache-2.0), <strong>Darktable Negadoctor</strong>, <strong>NegPy</strong> (GPL-3.0)</td>
+              <td>Compare algorithms on identical 16-bit linear raw files; separate calibrated target reproduction from pictorial film rendering preference.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="audit">
+      <h2>2. Astra 6.2 Audit Corrections (What Changed &amp; Why)</h2>
+      <p>
+        Before locking this blueprint, an independent adversarial audit on <code>gpt-6.2-astra</code> inspected all four research tracks and the original 7-climb proposal. Every <strong>CRITICAL</strong> and <strong>MATERIAL</strong> correction is incorporated verbatim into this specification:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Original Proposal Gap</th>
+              <th>Audit Correction Applied</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>Missing closest print competitor</td>
+              <td>Added <strong>FrontBack Scanner + Timeline Scan</strong>, <strong>ScanSpeeder</strong>, and <strong>Capture + digiKam</strong> as first-class print baselines; acknowledged VueScan already supports year/month Output Dates.</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>Dual SwiftUI + Tauri v2 GUI &amp; blanket 6-family clean-room drivers</td>
+              <td>Ship <strong>one GUI first (macOS SwiftUI)</strong> sharing exact operation definitions with the portable Rust CLI; defer Tauri &amp; custom Metal kernels. Cancel the 6-family driver promise; admit 1 family at a time under a strict 5-condition gate.</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>Nikon LS-9000 listed in `libusb` workstream; narrow V600 claim</td>
+              <td>Corrected <strong>LS-9000 to IEEE-1394 FireWire</strong> (SANE manual/Nikon QSG), excluded from `libusb`; recorded both non-free <code>iscan</code> and <code>epsonscan2</code> routes for Epson V600.</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>DNG <code>NewSubfileType=4</code> proposed for IR plane</td>
+              <td><strong>Banned</strong> per Adobe DNG 1.4.0.0 spec p. 18 (defines <code>4</code> as transparency mask). v1 archival master stores original capture bytes + lossless RGB TIFF + separate grayscale IR TIFF + checksummed JSON manifest.</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>Mixed density formula <code>-log10(T / Dmin)</code></td>
+              <td>Corrected to relative transmittance density <code>D_rel = -log10(max(T, eps) / T_b)</code> so 10% transmittance yields <code>+1.0</code>; freeze polarity, black/white levels, and noise floor before benchmarks.</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td>Automatic <code>+60s</code> archive timestamps &amp; Google BYO OAuth</td>
+              <td>Dropped automatic <code>+60s</code> and invented UTC offsets from archival metadata (retain EDTF + provenance + separate <code>sequence_index</code>; only optional disclosed export anchor). <strong>Removed BYO OAuth</strong> as a Google quota workaround (violates Google API Terms).</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-crit">Critical</span></td>
+              <td><code>.fullSizePhoto</code> / People claims / SANE RPC boundary</td>
+              <td>Never store backs in <code>.fullSizePhoto</code> (edit-semantics corruption); promise native Apple People only if a live write/read test proves it; keep GPL tools strictly behind standalone file/CLI execution, never mirrored-struct private RPCs.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="arch">
+      <h2>3. Architecture, Acquisition Strategy &amp; License Boundaries</h2>
+
+      <h3>Single-GUI macOS + Portable Rust Core</h3>
+      <div class="flow-diagram" aria-label="Architecture integration path">
+        <span class="flow-node">1. ImageCaptureCore / File Ingest (macOS)</span>
+        <span class="flow-arrow">&rarr;</span>
+        <span class="flow-node">2. Rust CLI &amp; Core (Crop/Pair, Physics, Restore, Enrich)</span>
+        <span class="flow-arrow">&rarr;</span>
+        <span class="flow-node">3. Native SwiftUI Review &amp; Triage</span>
+        <span class="flow-arrow">&rarr;</span>
+        <span class="flow-node">4. PhotoKit / Google / Immich / Archival Folder</span>
+      </div>
+      <ul>
+        <li><strong>Capture-Independent Rust Core (<code>Apache-2.0</code> / <code>MIT</code>):</strong> Owns contracts, polygon cropping, Hungarian flip-batch pairing, densitometry + 3x3 crosstalk + H&amp;D curves, IR/software repair bounds, EDTF/MWG serialization, export receipt state machine, and all <code>$climb</code> evaluators. Exposed identically to CLI (<code>openscan</code>) and SwiftUI via <strong>UniFFI</strong>.</li>
+        <li><strong>v1 Acquisition Wedge &amp; Coexistence Invariant:</strong> Start on macOS with <strong><code>ImageCaptureCore</code></strong> + ordinary TIFF/JPEG/RGBI/RAW file ingest (and installed system SANE/<code>sane-airscan</code> on Linux CLI; evaluate existing Windows WIA/TWAIN hosts before writing one). Every consumer-supported path runs unprivileged and leaves existing vendor/OS software working identically after scan, cancel, or unplug—no Zadig WinUSB swaps, root, or daemon killing.</li>
+        <li><strong>Hardware Expansion Gate (1 Family at a Time):</strong> New clean-room direct drivers are admitted only with (1) measured unmet demand, (2) missing user-critical capability, (3) <code>&ge; 2</code> physical units or independent operators, (4) clean redistributable implementation path, and (5) a named maintainer—ranked by <em>additional households served per maintenance week</em>.</li>
+      </ul>
+
+      <h3>Pinned License Graph &amp; Copyleft Isolation</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Component / Stack</th>
+              <th>Verified License</th>
+              <th>Integration &amp; Isolation Rule</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Core, CLI, SwiftUI, <code>LittleCMS2</code>, <code>ort</code>, <code>OpenCV</code>, <code>libjxl</code></td>
+              <td><code>Apache-2.0</code> / <code>MIT</code> / <code>BSD-3-Clause</code></td>
+              <td>Linked directly inside core. (<code>libvips</code> / <code>LibRaw</code> dynamic LGPL-2.1+ with notices.)</td>
+            </tr>
+            <tr>
+              <td>Local AI: <code>Apple Vision</code>, <code>YuNet</code>, <code>fal/AuraFace-v1</code>, <code>SFace</code>, <code>MobileSAM</code>, <code>LaMa</code>, <code>BOPBTL UNet</code>, <code>fft-descreen</code>, <code>PaddleOCR</code>, <code>Qwen3-VL-4B-Instruct</code>, <code>Florence-2</code></td>
+              <td><code>Apache-2.0</code> / <code>MIT</code></td>
+              <td><strong>Explicitly banned:</strong> <code>InsightFace buffalo_l</code>, <code>Qwen2.5-VL-3B</code> (non-commercial research), <code>FastSAM</code> / <code>deep-descreen</code> (<code>AGPL-3.0</code>), <code>IAM</code> dataset (non-commercial).</td>
+            </tr>
+            <tr>
+              <td>Reference Baselines: <code>negaflow</code>, <code>digital-fauxice</code></td>
+              <td><code>Apache-2.0</code> / <code>MIT</code></td>
+              <td>Evaluate honestly as competitors; pin notices for any reused Apache-2.0 code; treat <code>digital-fauxice</code> as a narrow LS-5000 baseline; audit table/fixture provenance.</td>
+            </tr>
+            <tr>
+              <td>External Copyleft Tools: <code>sane-backends</code> (<code>epson2</code>/<code>epsonds</code>/<code>coolscan3</code> = <code>GPL-2.0-only</code>), <code>ArgyllCMS</code> (<code>AGPL-3.0</code>), <code>Exiv2</code> (<code>GPL-2.0+</code>)</td>
+              <td><code>GPL-2.0-only</code> / <code>AGPL-3.0</code></td>
+              <td>Execute strictly as <strong>independently useful standalone executables over ordinary file/CLI interchange</strong> (not a private mirrored-struct RPC), preserving patches, notices, and source offers. Keep any SANE IR adapter private to its versioned helper; never patch system SANE ABI.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="contracts">
+      <h2>4. Six Frozen Contracts &amp; Worked 3-Print Box Trace</h2>
+      <p>
+        Every record carries <code>schema_version</code>, stable UUID/ULID <code>id</code>, monotonic <code>revision</code>, input references + plane <code>sha256</code> hashes, and <code>producer_version</code>. Coordinates use pixel-edge continuous geometry <code>[0, W] &times; [0, H]</code> (top-left origin, declared EXIF orientation, invertible 3&times;3 transforms).
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Contract</th>
+              <th>Producer &rarr; Consumer</th>
+              <th>Critical Invariants</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>capture.v1</code></td>
+              <td>Driver / Ingest &rarr; Crop, Color, Restore</td>
+              <td>Logical batch, side/pass, acquisition kind, requested vs actual DPI/bit-depth (effective precision check), linear/gamma transfer, ICC/black/white refs, immutable raw &amp; RGB/IR TIFF hashes.</td>
+            </tr>
+            <tr>
+              <td><code>item_geometry.v1</code></td>
+              <td>Crop &amp; Pair &rarr; Processing, Enrich, Design</td>
+              <td>Source-space polygons, 3&times;3 transform, <code>retained_border_intent</code> (content vs print border vs Polaroid mount vs rebate), sequence index, explicit <code>ambiguous</code>/<code>unmatched</code> state, <code>preserved_in_archive: true</code> even for blank backs.</td>
+            </tr>
+            <tr>
+              <td><code>render_repair.v1</code></td>
+              <td>Color &amp; Restore &rarr; Design, Export</td>
+              <td>Working space, <code>-log10(T / T_b)</code> density params, 3&times;3 crosstalk, IR row/col registration + stock bailout, candidate vs actual changed mask, exact byte-identity flag outside edit mask, immutable original ref.</td>
+            </tr>
+            <tr>
+              <td><code>assertion.v1</code></td>
+              <td>Enrich &amp; User Edits &rarr; Design, Export</td>
+              <td>Typed fields separating <code>exposure_date_edtf</code> vs <code>lab_processing_date_edtf</code>, <code>depicted_place</code> vs <code>back_address_text</code>; literal transcription + crop box; provenance; <code>suggested | confirmed | rejected</code> state + <code>superseded_revision</code>.</td>
+            </tr>
+            <tr>
+              <td><code>export_receipt.v1</code></td>
+              <td>Design / CLI &rarr; Destinations &rarr; UI Review</td>
+              <td>Target account/library + pinned contract version, item/render/assertion revisions, projection policy, side selection, retained payload SHA-256, attempt ID, remote ID, explicit 8-state per-field outcome, reconciliation status.</td>
+            </tr>
+            <tr>
+              <td><code>evaluation_run.v1</code></td>
+              <td>All 7 Climbs &rarr; Evaluator &amp; Attempt Log</td>
+              <td>Frozen corpus/split ID, baseline ID, OS/hardware versions, hypothesis, candidate SHA, preregistered primary metric, hard gates, missing cells, cluster sample unit, 95% bootstrap CI, cost/time, decision.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details>
+        <summary>Inspect Complete Worked 3-Print Box Trace (<code>box_demo_003</code>: P1 fuzzy date vs lab stamp, P2 moved back + rejected face + Google lost-ack recovery, P3 blank back)</summary>
+        <p style="margin-top:0.65rem;">
+          Full validated JSON records live in <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/04-data-contracts-and-worked-box.md">04-data-contracts-and-worked-box.md</a>. Key state transitions traced:
+        </p>
+        <pre>[capture.v1] cap_front_01 &amp; cap_back_01 (Epson V850 via ImageCaptureCore, 600 DPI 16-bit linear, sha256 locked)
+  ├── P1: geom_p1_rev1 paired_auto (sheet_horizontal)
+  │     ├── asrt_p1_date_handwriting: EDTF "1986-22" (Summer 1986, back cursive "Bodrum - Grandpa &amp; Deniz")
+  │     └── asrt_p1_date_labstamp:    EDTF "1986-09-04" (front/back Kodak stamp) — conflict flagged, both retained
+  ├── P2: geom_p2_rev1 status="ambiguous" (shifted 14 deg on flip, &gt;25mm centroid delta)
+  │     ├── User confirms match -&gt; geom_p2_rev2 status="paired_confirmed" (rev=2)
+  │     ├── Face cluster rev=1 ("Mehmet", conf=0.64, suggested) -&gt; rev=2 (rejected) -&gt; rev=3 ("Ali", confirmed)
+  │     └── Export GP attempt1 -&gt; status="uncertain_lost_ack" (payload sha256:6666... retained)
+  │           -&gt; attempt2 idempotent retry using identical payload -&gt; status="reconciled", remote_id="GP_MEDIA_ITEM_987654"
+  └── P3: geom_p3_rev1 Polaroid mount preserved; back_association.status="paired_blank" (preserved_in_archive=true)</pre>
+      </details>
+    </section>
+
+    <section id="climbs">
+      <h2>5. Seven Tandem <code>$climb</code> Scorecards, Design Ideator &amp; Blind Council</h2>
+      <p>
+        All seven climbs run concurrently on decoupled contract fixtures, while end-to-end release claims wait on real capture &rarr; pairing &rarr; review &rarr; destination readback. Iteration stops after 3 consecutive candidates miss prespecified practical lift or when budget runs out.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Climb</th>
+              <th>Primary Measure</th>
+              <th>Anti-Gaming &amp; Preservation Gates</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. <code>climb-drivers</code></strong></td>
+              <td>Successful <code>model &times; OS &times; transport &times; mode</code> jobs on physical hardware (weighted + unweighted + unsupported rows + $N$)</td>
+              <td>Target-verified effective precision (8-bit padded in 16-bit fails), X/Y DPI, genuine IR signal, cold-start/cancel/disconnect/jam/retry + <strong>post-run vendor-app coexistence</strong>. Replays = regression only.</td>
+            </tr>
+            <tr>
+              <td><strong>2. <code>climb-crop</code></strong></td>
+              <td>Correctly delivered items (identity-matched polygons), harmful cuts / 100 photos, wrong auto pairs, correction sec/bed</td>
+              <td>Signed inward <strong>AND outward</strong> mm error separating content/mount/border labels; disturbed &amp; unequal beds; <code>ambiguous</code> allowed; <strong>100% of captured backs preserved</strong> (even blank-flagged).</td>
+            </tr>
+            <tr>
+              <td><strong>3. <code>climb-color</code></strong></td>
+              <td>Targets: median/P95 &Delta;E<sub>00</sub> vs CGATS (margins set by 3&times; repeat scan repeatability). Pictorial film: blind preference + active correction time.</td>
+              <td>Separate scanner target reproduction from pictorial film rendering; digital camera = comparison, not truth. Matched-sampling ISO 16067-1/2 &amp; 19264-1 MTF50 + noise + edge halo gate.</td>
+            </tr>
+            <tr>
+              <td><strong>4. <code>climb-restore</code></strong></td>
+              <td>Confirmed defects removed, false edits / MP of clean detail, blind human/council preference on repaired region vs no-repair baseline</td>
+              <td>Independent evaluator-owned damage envelope; <strong>exact pixel identity outside declared mask</strong> + declared mask bounded by envelope; grain/wires/eyelashes/writing/catchlights clean controls; B&amp;W/Kodachrome auto-mode lock.</td>
+            </tr>
+            <tr>
+              <td><strong>5. <code>climb-enrich</code></strong></td>
+              <td>Stage-split: CER/WER transcription; EDTF date &amp; place distance; precision at fixed suggestion coverage; per-household face B<sup>3</sup> F1 &amp; wrong proposed links / 100</td>
+              <td>Separate exposure vs lab date, depicted place vs back address; fixed min coverage blocks silent abstention; explicit user confirmation required for all identity merges.</td>
+            </tr>
+            <tr>
+              <td><strong>6. <code>climb-export</code></strong></td>
+              <td>100% local master hashes, 100% retained assertions, explicit accounting per item &amp; field across Apple, Google, Immich, Folder</td>
+              <td>Verify <code>submitted</code>, <code>accepted</code>, <code>visible_searchable</code>, and <code>recoverable</code> independently; test denied auth, partial outage, remote edits, lost-ack retry, and edit revision re-export.</td>
+            </tr>
+            <tr>
+              <td><strong>7. <code>climb-design</code></strong></td>
+              <td>Unassisted completion, correct final archive state, hands-on correction time, recovery from a planted mistake</td>
+              <td>Clicks, modals, P50/P95 input-to-paint latency on base-spec Mac, dropped frames, peak RAM, VoiceOver + keyboard-only gates, plus 2 unannounced user probes.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Design Ideator (4 Divergent Concepts) &amp; Executable Prototype Contract</h3>
+      <ul>
+        <li><strong>Stage A — 4 Distinct Interaction Models:</strong> Commission (1) <strong>Contact Sheet + Bulk Inspector</strong>, (2) <strong>Physical Envelope / Roll Organizer</strong>, (3) <strong>Exception-First Triage Queue</strong>, and (4) <strong>Direct-Manipulation Light Table</strong>. All four must execute the exact same 4 flows (*novice first scan*, *operator 20th batch*, *ambiguous front/back pair*, *partial export failure*) under equal budgets, photos, OCR confidences, and destination limits.</li>
+        <li><strong>Stage B — Executable Prototype &amp; Craft Rubric (100 pts):</strong> Each prototype ships as a local runnable app + deterministic fixture bundle + semantic control IDs + reset command + event trace + expected archive records. Craft rubric weights: <strong>30</strong> knowing what changes on which photos, <strong>25</strong> inspecting/undoing mistakes, <strong>20</strong> photo &amp; cursive legibility, <strong>15</strong> batch rhythm &amp; keyboard continuity, <strong>10</strong> clarifying typography/motion—plus unannounced probes: <em>"Which photos will this change?"</em> and <em>"How do you know this date?"</em></li>
+      </ul>
+
+      <h3>Authoritative Blind Council Panels (Astra 6.2 Spec)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Stage</th>
+              <th>Judges &amp; Effort</th>
+              <th>Sample &amp; Promotion Bar</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Color &amp; Restore — Fast</strong></td>
+              <td><code>Sol 6.2 (medium)</code> + <code>Gemini 4 Hydrogen (low)</code></td>
+              <td>12 dev cases each; advance at &ge; 0.60 share &amp; 0 gate failures.</td>
+            </tr>
+            <tr>
+              <td><strong>Color &amp; Restore — Milestone</strong></td>
+              <td><code>Astra 6.2 (high)</code> + <code>Gemini 4 Neon (medium)</code> + <code>Opus 5.5 (high)</code></td>
+              <td>96 held-out cases (&ge; 24 rolls): &ge; 0.60 share, 95% cluster-bootstrap lower bound &gt; 0.50 + <strong>3 experienced human reviewers</strong> on 24 native-res cases (&ge; 0.60 share).</td>
+            </tr>
+            <tr>
+              <td><strong>Design Ideator Selection</strong></td>
+              <td><code>Fable 5.2 (high)</code> + <code>Astra 6.2 (high)</code> + <code>Gemini 4 Neon (medium)</code></td>
+              <td>4 concepts &rarr; 6 pairs &times; 4 scenarios (24/judge). Advance top 2 (sole winner only if &ge; 0.60 head-to-head).</td>
+            </tr>
+            <tr>
+              <td><strong>Design Craft — Iter / Milestone</strong></td>
+              <td>Iter: <code>Sol 6.2 (med)</code> + <code>Hydrogen (low)</code>.<br>Mile: <code>Fable 5.2 (high)</code> + <code>Astra 6.2 (high)</code> + <code>Neon (med)</code></td>
+              <td>Iter: 8 scenario pairs (&ge; 0.60). Mile: 32 fresh variants across 4 flows (&ge; 0.65 share, 0 failed flows) + <strong>16 counterbalanced human operators</strong> (8 novice, 8 experienced) on the 40-print Family Box.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details>
+        <summary>Frozen Blind Judge Prompt &amp; Anti-Bias Calibration Rules</summary>
+        <blockquote class="prompt-box">
+          "You are judging two anonymized outputs for the supplied user task. Inspect both at the provided scales. Apply only the supplied rubric. Choose A, B, or tie. Use tie when the difference is imperceptible or the evidence is insufficient. Give one observable reason and the image region or interaction step that supports it. Flag any lost information, fabricated detail, misleading state, or inaccessible action. Return choice, reason, evidence location, and flags. Do not infer implementation, product identity, or missing behavior."
+        </blockquote>
+        <ul>
+          <li><strong>12-Anchor Pre-Qualification:</strong> 4 identical pairs (require &ge; 3 ties), 4 obvious defects (4/4 direction), 4 near-threshold human-rated pairs. Suspend failing judges.</li>
+          <li><strong>Reliability &amp; Ordering:</strong> Strip metadata/logos; balance A/B via secret seed; re-test 20% swapped (flag &gt; 20% disagreement; never double-count). Lock vote on color-managed overview + native 1:1 loupes <strong>before</strong> showing masks/delta maps.</li>
+          <li><strong>Statistics:</strong> Score <code>1 / 0.5 / 0</code>; 10,000 stratified cluster-bootstrap resamples (by roll/household/operator); Holm step-down correction for multi-competitor claims; sealed eval run once per milestone.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section id="corpus">
+      <h2>6. Two-Day Corpus Bootstrap &amp; Hardware/Destination Ledger</h2>
+      <p>
+        Bootstrap <code>v0</code> in two working days from already-captured linear beds/film/RGBI TIFFs + one short session on expendable material (synthetic fixtures reserved for arithmetic, coordinates, and faults; mark missing physical strata <code>UNAVAILABLE</code> without stalling other climbs). Keep private family scans local (<code>rights.external_model_judge = false</code> unless consented); generate publishable USB traces solely from printed synthetic targets; never redistribute IAM (non-commercial) or vendor firmware blobs.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Corpus</th>
+              <th>v0 Starter (Day 1–2)</th>
+              <th>v1 Gold (Confirmation)</th>
+              <th>Grouping &amp; Leakage Guard</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Crop &amp; Pair</strong></td>
+              <td>12 physical beds (2–5 prints, front+back, all flip axes + 2 disturbed beds) + 6 uncut film strips, dual-labeled</td>
+              <td>150 beds + 50 strips across &ge; 5 flatbeds &amp; &ge; 10 operators</td>
+              <td>Group by <code>physical_item_id</code> &amp; <code>session_id</code></td>
+            </tr>
+            <tr>
+              <td><strong>Color</strong></td>
+              <td>12 real linear negatives (&ge; 3 rolls) + 1 reflective + 1 transparency target repeated 3&times;</td>
+              <td>96 pictorial frames (&ge; 24 rolls, &ge; 4 stocks, &ge; 3 chains) + held-out target lots + generalization stock/device</td>
+              <td>Group by <code>roll_id</code> &amp; <code>device_chain_id</code></td>
+            </tr>
+            <tr>
+              <td><strong>Restore</strong></td>
+              <td>8 real RGBI + 4 fixed-setting before/after cleaning pairs + 4 clean/clean repeats (+ separate synthetic stratum)</td>
+              <td>96 frames (&ge; 24 rolls, &ge; 3 RGBI devices: 32 pairs, 32 natural defects, 32 clean/B&amp;W/Kodachrome controls)</td>
+              <td>Register unaffected regions only; log exclusions</td>
+            </tr>
+            <tr>
+              <td><strong>Enrich</strong></td>
+              <td>24 backs (&ge; 4 writers), 8 front stamps, 60 consented face appearances (&ge; 2 households, blanks/unknowns/siblings)</td>
+              <td>300 backs (&ge; 30 writers), 100 stamps, 1,200 faces (&ge; 30 households, cross-age)</td>
+              <td>Writer-, household-, &amp; identity-disjoint splits</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Destination Contracts Summary</h3>
+      <ul>
+        <li><strong>Apple Photos (macOS 15+ signed/notarized DMG):</strong> Primary front &rarr; <code>PHAsset</code>; linked back &rarr; local archive + optional separately labeled asset/album item (never <code>.fullSizePhoto</code>). Embed EXIF/IPTC/XMP before import; use macOS 27+ <code>PHAssetChangeRequest</code> native caption/keyword/timeZone when present; mirror people to Keywords optionally for search; verify search separately from metadata readback.</li>
+        <li><strong>Google Photos (<code>appendonly</code> + <code>edit.appcreateddata</code>):</strong> Complete Google Sensitive Scope Verification (no CASA audit for Photos-only); measure exact API requests/box; batch 50/call; retain exact payload bytes for idempotent deduplication; no auto-generated descriptions; test pre-1970/1903 empirically; portable folder always enabled.</li>
+        <li><strong>Immich:</strong> Pin tested version; choose <strong>strictly one</strong> face-import route per export (MWG XMP OR explicit <code>/people</code>+<code>/faces</code>); verify after background jobs complete.</li>
+      </ul>
+    </section>
+
+    <section id="traceability">
+      <h2>7. Accepted Decisions vs Assumptions vs Open Pre-Build Inputs</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Items</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Accepted &amp; Frozen Decisions</strong></td>
+              <td>
+                macOS SwiftUI + portable <code>Apache-2.0</code>/<code>MIT</code> Rust CLI first (defer Tauri &amp; custom Metal); 40-Print Family Box Test (&ge; 25% faster hands-on time, 5/5 retrieval, 0 silent errors); coexistence-safe <code>ImageCaptureCore</code> + file ingest first; 5-gate single-family hardware expansion; standalone CLI isolation for <code>GPL</code>/<code>AGPL</code> tools; DNG <code>NewSubfileType=4</code> ban; corrected <code>-log10(T/T_b)</code> density; archival uncertainty (EDTF, no <code>+60s</code>/fake UTC); removal of Google BYO OAuth; all 6 contracts, 7 tandem climbs, and Astra blind council panels.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Assumptions Requiring Empirical Verification</strong></td>
+              <td>
+                Live Apple Photos pre-1903 sync behavior &amp; macOS 27 <code>caption</code>/<code>keywords</code>/<code>timeZone</code> search indexing; live Google Photos pre-1970 clamping &amp; exact req/box under Partner quota; MobileSAM latency on Apple Silicon ANE; FrontBack/Timeline empirical score on the 40-print box baseline; whether <code>ImageCaptureCore</code> exposes 16-bit TPU cleanly on Deniz's specific scanner model(s).
+              </td>
+            </tr>
+            <tr>
+              <td><strong>Open Pre-Build Inputs Needed Before Creating <code>daydemir/</code></strong></td>
+              <td>
+                <strong>1.</strong> Exact repository name in <code>daydemir/</code> (e.g., <code>openscan</code>, <code>photobox</code>, or working title).<br>
+                <strong>2.</strong> Inventory of physical scanner(s) &amp; macOS host(s) Deniz has on hand for the Hardware Ledger &amp; 2-day <code>v0</code> bootstrap.<br>
+                <strong>3.</strong> Existing competitor licenses (VueScan Pro, FrontBack/Timeline, FastFoto, Negative Lab Pro) available for running the baseline 40-Print Family Box benchmark.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Complete Readiness Bundle Files</h3>
+      <ul>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/01-release-charter.md">01-release-charter.md</a> — Release charter, box test, launch platform &amp; hardware admission gate</li>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/02-hardware-and-baseline-ledger.md">02-hardware-and-baseline-ledger.md</a> — Scanner compatibility &amp; competitor baseline ledger</li>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/03-corpus-manifest-and-access-ledger.md">03-corpus-manifest-and-access-ledger.md</a> — 2-day v0 bootstrap, v1 gold, splits &amp; rights ledger</li>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/04-data-contracts-and-worked-box.md">04-data-contracts-and-worked-box.md</a> — Six versioned JSON schemas &amp; full 3-print worked box JSON trace</li>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/05-tandem-climbs-and-council-protocol.md">05-tandem-climbs-and-council-protocol.md</a> — All 7 tandem scorecards, Design Ideator &amp; blind council specs</li>
+        <li><a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/06-distribution-legal-and-destinations.md">06-distribution-legal-and-destinations.md</a> — License graph, clean-room provenance, macOS DMG &amp; destination guarantees</li>
+        <li>Primary research &amp; audit archive: <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/research/01-hardware-drivers.md">01-hardware-drivers.md</a>, <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/research/02-imaging-restoration.md">02-imaging-restoration.md</a>, <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/research/03-photo-ecosystems-ux.md">03-photo-ecosystems-ux.md</a>, <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/research/04-competitors-climb-eval.md">04-competitors-climb-eval.md</a>, <a href="file:///Users/jelly/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bf6c0ad5-a0e2-423f-9484-0b7d8082ad6a/readiness/research/05-astra-6.2-audit.md">05-astra-6.2-audit.md</a></li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  const details = Array.from(document.querySelectorAll('details'));
+  const exp = document.getElementById('expand-all');
+  const col = document.getElementById('collapse-all');
+  if (exp) exp.addEventListener('click', () => details.forEach(d => d.open = true));
+  if (col) col.addEventListener('click', () => details.forEach(d => d.open = false));
+
+  const links = Array.from(document.querySelectorAll('nav.toc a[href^="#"]'));
+  const sections = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  if ('IntersectionObserver' in window && sections.length) {
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) {
+          links.forEach(a => a.setAttribute('aria-current', a.getAttribute('href') === '#' + e.target.id ? 'true' : 'false'));
+        }
+      }
+    }, { rootMargin: '-15% 0px -70% 0px' });
+    sections.forEach(s => io.observe(s));
+  }
+})();
+</script>
+</body>
+</html>

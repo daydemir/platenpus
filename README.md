@@ -1,0 +1,28 @@
+<p align="center">
+  <img src="assets/mascot/platenpus-haring-pop.png" alt="Platenpus mascot" width="220" />
+</p>
+
+# Platenpus
+
+An open-source, CLI-first photo and film scanning studio for **macOS, Windows, and Linux**—built to scan old prints and film across any scanner, pair fronts with handwritten backs, restore safely without hallucinated detail, preserve historical uncertainty (EDTF), and export cleanly to Apple Photos, Google Photos, Immich, or archival folders.
+
+## Architecture & Stage Plan
+
+Platenpus is built **CLI-first** in Rust (`Apache-2.0 OR MIT`), proving each stage end-to-end before layering the cross-platform desktop UI on top:
+
+1. **Stage 1 — CLI Core & Contracts:** Immutable checksummed archival store, six versioned JSON contracts, and deterministic verification harness.
+2. **Stage 2 — Acquisition, Crop & Flip-Batch Pairing:** File ingest + OS scanner bridges + multi-photo flatbed splitting + mirrored front/back pairing.
+3. **Stage 3 — Color, Film Physics & Safe Restoration:** Relative optical density (`-log10(T / T_b)`), dye crosstalk, faded print recovery, and hardware IR dust removal.
+4. **Stage 4 — Local Enrichment:** EDTF fuzzy dating, bulk location presets, back-of-photo handwriting OCR, and local face clustering.
+5. **Stage 5 — Ecosystem Exporters:** Archival MWG 2.0 folders, Apple Photos, Google Photos, and Immich with crash-safe receipts.
+6. **Stage 6 — Cross-Platform Desktop UI:** Thin macOS / Windows / Linux app over the proven CLI/core.
+
+## Documentation
+
+- [Master Blueprint](docs/blueprint.html)
+- [01 — Release Charter](docs/readiness/01-release-charter.md)
+- [02 — Hardware & Baseline Ledger](docs/readiness/02-hardware-and-baseline-ledger.md)
+- [03 — Corpus Manifest & Access Ledger](docs/readiness/03-corpus-manifest-and-access-ledger.md)
+- [04 — Data Contracts & Worked Box](docs/readiness/04-data-contracts-and-worked-box.md)
+- [05 — Tandem Climbs & Council Protocol](docs/readiness/05-tandem-climbs-and-council-protocol.md)
+- [06 — Distribution, Legal & Destinations](docs/readiness/06-distribution-legal-and-destinations.md)
