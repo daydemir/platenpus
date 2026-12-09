@@ -63,6 +63,26 @@ bounded_f64_newtype!(
     InvalidPositiveFinite
 );
 
+bounded_f64_newtype!(Finite, |value| value.is_finite(), InvalidFinite);
+
+bounded_f64_newtype!(
+    NonNegativeFinite,
+    |value| value.is_finite() && value >= 0.0,
+    InvalidNonNegativeFinite
+);
+
+bounded_f64_newtype!(
+    OpenUnitInterval,
+    |value| value.is_finite() && value > 0.0 && value <= 1.0,
+    InvalidOpenUnitInterval
+);
+
+bounded_f64_newtype!(
+    Correlation,
+    |value| value.is_finite() && (-1.0..=1.0).contains(&value),
+    InvalidCorrelation
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +128,53 @@ mod tests {
             assert_eq!(
                 PositiveFinite::new(invalid),
                 Err(ContractError::InvalidPositiveFinite),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn finite_domains_reject_every_non_finite_or_out_of_range_value() {
+        assert_eq!(Finite::new(-1e9).map(Finite::get), Ok(-1e9));
+        assert_eq!(
+            NonNegativeFinite::new(0.0).map(NonNegativeFinite::get),
+            Ok(0.0)
+        );
+        assert_eq!(
+            OpenUnitInterval::new(1e-4).map(OpenUnitInterval::get),
+            Ok(1e-4)
+        );
+        assert_eq!(Correlation::new(-1.0).map(Correlation::get), Ok(-1.0));
+        for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(Finite::new(invalid), Err(ContractError::InvalidFinite));
+            assert_eq!(
+                NonNegativeFinite::new(invalid),
+                Err(ContractError::InvalidNonNegativeFinite)
+            );
+            assert_eq!(
+                OpenUnitInterval::new(invalid),
+                Err(ContractError::InvalidOpenUnitInterval)
+            );
+            assert_eq!(
+                Correlation::new(invalid),
+                Err(ContractError::InvalidCorrelation)
+            );
+        }
+        assert_eq!(
+            NonNegativeFinite::new(-0.1),
+            Err(ContractError::InvalidNonNegativeFinite)
+        );
+        for invalid in [0.0, -1e-6, 1.0000001] {
+            assert_eq!(
+                OpenUnitInterval::new(invalid),
+                Err(ContractError::InvalidOpenUnitInterval),
+                "{invalid}"
+            );
+        }
+        for invalid in [-1.0000001, 1.0000001] {
+            assert_eq!(
+                Correlation::new(invalid),
+                Err(ContractError::InvalidCorrelation),
                 "{invalid}"
             );
         }

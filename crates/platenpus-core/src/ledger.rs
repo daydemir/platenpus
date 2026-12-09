@@ -276,12 +276,16 @@ impl LedgerEntry {
         prev_entry_sha256: Option<Sha256Digest>,
         record: LedgerRecord,
     ) -> Result<Self, CoreError> {
-        let record = record.to_raw()?;
-        Ok(Self {
-            entry_sha256: fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &record)),
+        Ok(Self::seal_raw(prev_entry_sha256, record.to_raw()?))
+    }
+
+    pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> Self {
+        let entry_sha256 = fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &record));
+        Self {
+            entry_sha256,
             prev_entry_sha256,
             record: JsonRecord::new(record),
-        })
+        }
     }
 
     pub fn prev_entry_sha256(&self) -> Option<&Sha256Digest> {
@@ -824,6 +828,27 @@ mod tests {
         assert_eq!(record.id().as_str(), "geom_1");
         assert_eq!(rebuilt.decoded().count(), 1);
     }
+
+    #[test]
+    fn the_chain_preimage_is_pinned_to_golden_vectors() {
+        let first = LedgerEntry::seal(None, geometry("geom_golden", 1)).expect("first");
+        let second = LedgerEntry::seal(
+            Some(first.entry_sha256().clone()),
+            geometry("geom_golden_next", 2),
+        )
+        .expect("second");
+        assert_eq!(first.record_raw().get(), GOLDEN_RECORD);
+        assert_eq!(
+            first.entry_sha256().as_str(),
+            "sha256:ae863f3cd14470543cbcefd9b45710d70f271c98f0eaf2ac1fa633bf22f63c5b"
+        );
+        assert_eq!(
+            second.entry_sha256().as_str(),
+            "sha256:5d2a576471fa3377f02e468e77961a442f7a813771e5f176968ae5d9a3281a37"
+        );
+    }
+
+    const GOLDEN_RECORD: &str = r#"{"schema_version":"item_geometry.v1","id":"geom_golden","revision":1,"producer_version":"platenpus-crop/0.1.0","logical_item_id":"item_link","item_kind":"print","sequence_index":1,"front_region":{"capture":{"capture_id":"cap_link","sha256":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"coordinate_space":"source_raw","polygon_px":[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],"rotation_deg":0.0,"source_to_canonical_3x3":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],"retained_border_intent":"tight_content","output_dimensions_px":null},"back_association":{"status":"none_captured","capture":null,"polygon_px":null,"rotation_deg":null,"pair_confidence":null,"flip_model_used":"none","candidate_alternatives":[]},"review_state":"confirmed"}"#;
 
     #[test]
     fn from_json_names_malformed_and_unknown_contracts() {

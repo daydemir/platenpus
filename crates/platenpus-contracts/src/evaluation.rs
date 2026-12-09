@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use crate::{
-    BaselineId, Contract, ContractError, CorpusId, Field, GitSha, MetricName, NonBlankText,
-    ProducerVersion, RecordId, Revision, Sha256Digest,
+    BaselineId, Contract, ContractError, CorpusId, Field, Finite, GitSha, MetricName, NonBlankText,
+    NonNegativeFinite, ProducerVersion, RecordId, Revision, Sha256Digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,17 +78,8 @@ pub enum EvalGateResult {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalStratumScore {
-    pub point_estimate: f64,
+    pub point_estimate: Finite,
     pub sample_count: std::num::NonZeroU32,
-}
-
-impl EvalStratumScore {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        if !self.point_estimate.is_finite() {
-            return Err(ContractError::FieldValueMismatch(Field::PerStratum));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,28 +94,17 @@ pub struct HostEnvironment {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scores {
-    pub point_estimate: f64,
-    pub ci95_low: f64,
-    pub ci95_high: f64,
+    pub point_estimate: Finite,
+    pub ci95_low: Finite,
+    pub ci95_high: Finite,
     pub per_stratum: Option<BTreeMap<NonBlankText, EvalStratumScore>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CostAndTime {
-    pub wall_seconds: f64,
-    pub council_tokens_cost_units: f64,
-}
-
-impl CostAndTime {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        let valid = |value: f64| value.is_finite() && value >= 0.0;
-        if valid(self.wall_seconds) && valid(self.council_tokens_cost_units) {
-            Ok(())
-        } else {
-            Err(ContractError::FieldValueMismatch(Field::CostAndTime))
-        }
-    }
+    pub wall_seconds: NonNegativeFinite,
+    pub council_tokens_cost_units: NonNegativeFinite,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,23 +138,10 @@ impl EvaluationRunRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         let scores = &self.scores;
-        if !scores.point_estimate.is_finite()
-            || !scores.ci95_low.is_finite()
-            || !scores.ci95_high.is_finite()
-            || scores.ci95_low > scores.point_estimate
-            || scores.point_estimate > scores.ci95_high
+        if scores.ci95_low.get() > scores.point_estimate.get()
+            || scores.point_estimate.get() > scores.ci95_high.get()
         {
             return Err(ContractError::FieldValueMismatch(Field::Scores));
-        }
-        self.cost_and_time.validate()?;
-        for score in self
-            .scores
-            .per_stratum
-            .iter()
-            .flatten()
-            .map(|(_, score)| score)
-        {
-            score.validate()?;
         }
         Ok(())
     }
@@ -200,6 +167,5 @@ mod tests {
         }))
         .expect("score");
         assert_eq!(score.sample_count, NonZeroU32::new(3).expect("count"));
-        assert_eq!(score.validate(), Ok(()));
     }
 }

@@ -328,26 +328,26 @@ def run_cli_integrity_drills() -> tuple[dict, dict]:
         rc_i1, out_i1, _ = cli(
             "--root", str(arch), "ingest",
             "--source", str(f_a), "--capture-id", "cap_1", "--batch-id", "batch_1",
-            "--side", "front", "--captured-at", "2026-12-09T07:00:00Z",
+            "--side", "front",
         )
         rc_i2, out_i2, _ = cli(
             "--root", str(arch), "ingest",
             "--source", str(f_b), "--capture-id", "cap_2", "--batch-id", "batch_1",
-            "--side", "back", "--captured-at", "2026-12-09T07:01:00Z",
+            "--side", "back",
         )
         rc_dup, _, _ = cli(
             "--root", str(arch), "ingest",
             "--source", str(f_b), "--capture-id", "cap_1", "--batch-id", "batch_1",
-            "--side", "front", "--captured-at", "2026-12-09T07:02:00Z",
+            "--side", "front",
         )
         raw_before = set(p.name for p in (arch / "archive" / "raw").glob("*")) if (arch / "archive" / "raw").exists() else set()
-        rc_bad_ts, _, err_bad_ts = cli(
+        rc_bad_id, _, _ = cli(
             "--root", str(arch), "ingest",
-            "--source", str(f_a), "--capture-id", "cap_bad", "--batch-id", "batch_1",
-            "--side", "front", "--captured-at", "not-a-timestamp",
+            "--source", str(f_a), "--capture-id", " cap_bad_id", "--batch-id", "batch_1",
+            "--side", "front",
         )
         raw_after = set(p.name for p in (arch / "archive" / "raw").glob("*")) if (arch / "archive" / "raw").exists() else set()
-        no_orphan_on_bad_ts = rc_bad_ts != 0 and raw_before == raw_after
+        no_orphan_on_bad_id = rc_bad_id != 0 and raw_before == raw_after
 
         rc_v_clean, out_v_clean, _ = cli("--root", str(arch), "verify")
         rc_d, out_d, _ = cli("density", "--transmittance", "0.08", "--base-transmittance", "0.8")
@@ -394,7 +394,7 @@ def run_cli_integrity_drills() -> tuple[dict, dict]:
 
         drills_ok = (
             rc_dup != 0
-            and no_orphan_on_bad_ts
+            and no_orphan_on_bad_id
             and tamper_asset_caught
             and tamper_ledger_caught
             and delete_line_caught
@@ -406,7 +406,7 @@ def run_cli_integrity_drills() -> tuple[dict, dict]:
                 "ok": drills_ok,
                 "same_basename_distinct_files": len(raw_files) >= 2,
                 "duplicate_capture_id_rejected": rc_dup != 0,
-                "no_orphan_on_bad_timestamp": no_orphan_on_bad_ts,
+                "no_orphan_on_bad_capture_id": no_orphan_on_bad_id,
                 "asset_byte_tamper_caught": tamper_asset_caught,
                 "ledger_edit_tamper_caught": tamper_ledger_caught,
                 "ledger_line_delete_caught": delete_line_caught,

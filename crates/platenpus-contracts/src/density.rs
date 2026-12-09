@@ -1,74 +1,37 @@
-use crate::ContractError;
-
-pub(crate) fn validate_transmittance(transmittance: f64) -> Result<(), ContractError> {
-    if transmittance.is_finite() && (0.0..=1.0).contains(&transmittance) {
-        Ok(())
-    } else {
-        Err(ContractError::InvalidTransmittance)
-    }
-}
-
-pub(crate) fn validate_base_transmittance(base_transmittance: f64) -> Result<(), ContractError> {
-    if base_transmittance.is_finite() && base_transmittance > 0.0 && base_transmittance <= 1.0 {
-        Ok(())
-    } else {
-        Err(ContractError::InvalidBaseTransmittance)
-    }
-}
-
-pub(crate) fn validate_epsilon(epsilon: f64) -> Result<(), ContractError> {
-    if epsilon.is_finite() && epsilon > 0.0 && epsilon <= 1.0 {
-        Ok(())
-    } else {
-        Err(ContractError::InvalidEpsilon)
-    }
-}
+use crate::{OpenUnitInterval, UnitInterval};
 
 pub fn relative_optical_density(
-    transmittance: f64,
-    base_transmittance: f64,
-    epsilon: f64,
-) -> Result<f64, ContractError> {
-    validate_transmittance(transmittance)?;
-    validate_base_transmittance(base_transmittance)?;
-    validate_epsilon(epsilon)?;
-    let density = base_transmittance.log10() - transmittance.max(epsilon).log10();
-    Ok(if density == 0.0 { 0.0 } else { density })
+    transmittance: UnitInterval,
+    base_transmittance: OpenUnitInterval,
+    epsilon: OpenUnitInterval,
+) -> f64 {
+    let density = base_transmittance.get().log10() - transmittance.get().max(epsilon.get()).log10();
+    if density == 0.0 { 0.0 } else { density }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn transmittance_outside_its_physical_domain_is_rejected() {
-        for transmittance in [1.0000001, 2.0, f64::INFINITY, f64::NAN, -0.1] {
-            assert_eq!(
-                validate_transmittance(transmittance),
-                Err(ContractError::InvalidTransmittance),
-                "{transmittance}"
-            );
-        }
-        for base in [0.0, 1.0000001, 2.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(
-                validate_base_transmittance(base),
-                Err(ContractError::InvalidBaseTransmittance),
-                "{base}"
-            );
-        }
-        assert_eq!(validate_transmittance(1.0), Ok(()));
-        assert_eq!(validate_base_transmittance(1.0), Ok(()));
+    fn interval(value: f64) -> UnitInterval {
+        UnitInterval::new(value).expect("interval")
+    }
+
+    fn open(value: f64) -> OpenUnitInterval {
+        OpenUnitInterval::new(value).expect("open interval")
     }
 
     #[test]
-    fn epsilon_outside_its_domain_is_rejected() {
-        for epsilon in [0.0, -1e-6, 1.0000001, 2.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(
-                validate_epsilon(epsilon),
-                Err(ContractError::InvalidEpsilon),
-                "{epsilon}"
-            );
-        }
-        assert_eq!(validate_epsilon(1.0), Ok(()));
+    fn density_is_the_log_ratio_of_the_base_to_the_clamped_transmittance() {
+        assert!(
+            (relative_optical_density(interval(0.087), open(0.87), open(1e-6)) - 1.0).abs() < 1e-9
+        );
+        assert_eq!(
+            relative_optical_density(interval(0.5), open(0.5), open(1e-6)),
+            0.0
+        );
+        let clipped = relative_optical_density(interval(0.0), open(0.5), open(1e-4));
+        let expected = 0.5f64.log10() - 1e-4f64.log10();
+        assert!((clipped - expected).abs() < 1e-9);
     }
 }

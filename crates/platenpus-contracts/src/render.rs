@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BoundsPx, Contract, ContractError, Field, LogicalItemId, Matrix3x3, NonBlankText,
-    ProducerVersion, RecordId, RelativeAssetPath, Revision, Sha256Digest, UnitInterval,
-    validate_base_transmittance, validate_epsilon,
+    BoundsPx, Contract, ContractError, Correlation, Field, Finite, LogicalItemId, Matrix3x3,
+    NonBlankText, OpenUnitInterval, ProducerVersion, RecordId, RelativeAssetPath, Revision,
+    Sha256Digest, UnitInterval,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -80,30 +80,14 @@ pub enum Operation {
     },
     HdPrintCurve {
         enabled: bool,
-        toe: f64,
-        shoulder: f64,
+        toe: Finite,
+        shoulder: Finite,
         model_or_algo_hash: NonBlankText,
     },
     CrosstalkUnmix {
         enabled: bool,
         model_or_algo_hash: NonBlankText,
     },
-}
-
-impl Operation {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        let params_valid = match self {
-            Self::HdPrintCurve { toe, shoulder, .. } => toe.is_finite() && shoulder.is_finite(),
-            Self::IccTransform { .. }
-            | Self::BeerLambertFade { .. }
-            | Self::CrosstalkUnmix { .. } => true,
-        };
-        if params_valid {
-            Ok(())
-        } else {
-            Err(ContractError::FieldValueMismatch(Field::Params))
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,9 +104,9 @@ pub struct ImmutableOriginalRef {
 pub struct FilmPhysics {
     pub polarity: Polarity,
     pub stock_medium: StockMedium,
-    pub film_base_tb: [f64; 3],
+    pub film_base_tb: [OpenUnitInterval; 3],
     pub density_formula: DensityFormula,
-    pub noise_floor_epsilon: f64,
+    pub noise_floor_epsilon: OpenUnitInterval,
     pub crosstalk_3x3: Matrix3x3,
 }
 
@@ -131,21 +115,13 @@ pub struct FilmPhysics {
 pub struct IrRegistration {
     pub applied: bool,
     pub bailout_reason: Option<IrBailoutReason>,
-    pub row_drift_px: f64,
-    pub col_drift_px: f64,
-    pub ghost_correlation: Option<f64>,
+    pub row_drift_px: Finite,
+    pub col_drift_px: Finite,
+    pub ghost_correlation: Option<Correlation>,
 }
 
 impl IrRegistration {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if !self.row_drift_px.is_finite()
-            || !self.col_drift_px.is_finite()
-            || self
-                .ghost_correlation
-                .is_some_and(|value| !value.is_finite() || !(-1.0..=1.0).contains(&value))
-        {
-            return Err(ContractError::FieldValueMismatch(Field::IrRegistration));
-        }
         let coherent = match self.applied {
             true => self.bailout_reason.is_none() && self.ghost_correlation.is_some(),
             false => self.bailout_reason.is_some(),
@@ -238,22 +214,8 @@ impl RenderRepairRecord {
                 ));
             }
         }
-        for operation in &self.operations {
-            operation.validate()?;
-        }
-        match &self.film_physics {
-            Some(physics) => validate_film_physics(physics),
-            None => Ok(()),
-        }
+        Ok(())
     }
-}
-
-fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
-    validate_epsilon(physics.noise_floor_epsilon)?;
-    for base_transmittance in physics.film_base_tb {
-        validate_base_transmittance(base_transmittance)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -310,24 +272,25 @@ mod tests {
         FilmPhysics {
             polarity: Polarity::Positive,
             stock_medium: StockMedium::PrintReflective,
-            film_base_tb: [0.96, 0.94, 0.87],
+            film_base_tb: [open(0.96), open(0.94), open(0.87)],
             density_formula: DensityFormula::RelativeToBase,
-            noise_floor_epsilon: 1e-4,
+            noise_floor_epsilon: open(1e-4),
             crosstalk_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
                 .expect("crosstalk"),
         }
     }
 
+    fn open(value: f64) -> OpenUnitInterval {
+        OpenUnitInterval::new(value).expect("open interval")
+    }
+
     #[test]
     fn film_physics_rejects_an_out_of_domain_noise_floor() {
-        for epsilon in [0.0, -1e-6, 1.0000001, f64::INFINITY, f64::NAN] {
-            let mut record = record();
-            let mut film = physics();
-            film.noise_floor_epsilon = epsilon;
-            record.film_physics = Some(film);
-            assert_eq!(
-                record.validate(),
-                Err(ContractError::InvalidEpsilon),
+        for epsilon in [0.0, -1e-6, 1.0000001] {
+            let mut film = serde_json::to_value(physics()).expect("physics");
+            film["noise_floor_epsilon"] = serde_json::json!(epsilon);
+            assert!(
+                serde_json::from_value::<FilmPhysics>(film).is_err(),
                 "{epsilon}"
             );
         }
@@ -338,14 +301,9 @@ mod tests {
 
     #[test]
     fn film_physics_rejects_a_bad_base_or_crosstalk() {
-        let mut bad_base = record();
-        let mut film = physics();
-        film.film_base_tb = [0.96, 0.0, 0.87];
-        bad_base.film_physics = Some(film);
-        assert_eq!(
-            bad_base.validate(),
-            Err(ContractError::InvalidBaseTransmittance)
-        );
+        let mut bad_base = serde_json::to_value(physics()).expect("physics");
+        bad_base["film_base_tb"][1] = serde_json::json!(0.0);
+        assert!(serde_json::from_value::<FilmPhysics>(bad_base).is_err());
         let mut json = serde_json::to_value(record()).expect("json");
         json["film_physics"] = serde_json::to_value(physics()).expect("physics");
         json["film_physics"]["crosstalk_3x3"][4] = serde_json::Value::Null;

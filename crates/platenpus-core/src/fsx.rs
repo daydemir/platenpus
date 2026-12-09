@@ -304,11 +304,8 @@ fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
         if fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
-        match fs::rename(temp, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => return Err(CoreError::io(&candidate, source)),
-        }
+        fs::rename(temp, &candidate).map_err(|source| CoreError::io(&candidate, source))?;
+        return Ok(candidate);
     }
 }
 

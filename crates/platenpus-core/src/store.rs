@@ -23,7 +23,6 @@ pub struct IngestRequest {
     pub capture_id: RecordId,
     pub batch_id: BatchId,
     pub side: PhysicalSide,
-    pub captured_at_utc: UtcTimestamp,
     pub producer_version: ProducerVersion,
 }
 
@@ -316,18 +315,28 @@ fn settled(
     chain: &Chain,
     record: &LedgerRecord,
 ) -> Result<Option<SealedReceipt>, CoreError> {
-    let raw = record.to_raw()?;
     let prior = chain
         .decoded()
         .find(|(_, _, existing)| existing.id() == record.id());
     let Some((sequence, entry, existing)) = prior else {
         return Ok(None);
     };
-    if entry.record_raw().get() != raw.get() {
+    if !same_record(existing, record)? {
         return Err(invariant(record.id(), IssueKind::DuplicateId));
     }
     check_assets(root, existing, &[])?;
     Ok(Some(SealedReceipt::seal(sequence, entry)))
+}
+
+fn same_record(existing: &LedgerRecord, record: &LedgerRecord) -> Result<bool, CoreError> {
+    match (existing, record) {
+        (LedgerRecord::Capture(existing), LedgerRecord::Capture(record)) => {
+            let mut comparable = record.as_ref().clone();
+            comparable.captured_at_utc = existing.captured_at_utc;
+            Ok(comparable == *existing.as_ref())
+        }
+        _ => Ok(existing.to_raw()?.get() == record.to_raw()?.get()),
+    }
 }
 
 fn admit(record: &LedgerRecord, mut audit: LogicalAudit) -> Result<(), CoreError> {
@@ -335,37 +344,12 @@ fn admit(record: &LedgerRecord, mut audit: LogicalAudit) -> Result<(), CoreError
     fail_fast(audit.final_issues())
 }
 
-trait StagedAssetOps {
-    fn preflight(&self) -> Result<(), CoreError>;
-    fn install(self) -> Result<(), CoreError>;
+fn preflight_staged(staged: &[fsx::StagedBytes]) -> Result<(), CoreError> {
+    staged.iter().try_for_each(fsx::StagedBytes::preflight)
 }
 
-impl StagedAssetOps for fsx::StagedBytes {
-    fn preflight(&self) -> Result<(), CoreError> {
-        fsx::StagedBytes::preflight(self)
-    }
-
-    fn install(self) -> Result<(), CoreError> {
-        fsx::StagedBytes::install(self)
-    }
-}
-
-impl StagedAssetOps for StagedAsset {
-    fn preflight(&self) -> Result<(), CoreError> {
-        self.staged.preflight()
-    }
-
-    fn install(self) -> Result<(), CoreError> {
-        self.staged.install()
-    }
-}
-
-fn preflight_staged<T: StagedAssetOps>(staged: &[T]) -> Result<(), CoreError> {
-    staged.iter().try_for_each(StagedAssetOps::preflight)
-}
-
-fn install_staged<T: StagedAssetOps>(staged: Vec<T>) -> Result<(), CoreError> {
-    staged.into_iter().try_for_each(StagedAssetOps::install)
+fn install_staged(staged: Vec<fsx::StagedBytes>) -> Result<(), CoreError> {
+    staged.into_iter().try_for_each(fsx::StagedBytes::install)
 }
 
 fn check_assets(
@@ -554,12 +538,23 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
         .as_deref()
         .map(|path| stage_named(root, path, fsx::AssetDir::Raw))
         .transpose()?;
-    let record = capture_record(&request, &rgb, profile.as_ref(), ir.as_ref())?;
+    let record = capture_record(
+        &request,
+        UtcTimestamp::now_utc()?,
+        &rgb,
+        profile.as_ref(),
+        ir.as_ref(),
+    )?;
     let pending = LedgerRecord::Capture(Box::new(record));
     if let Some(receipt) = settled(root, &chain, &pending)? {
         return Ok(receipt);
     }
-    let staged: Vec<StagedAsset> = [rgb].into_iter().chain(profile).chain(ir).collect();
+    let staged = [rgb]
+        .into_iter()
+        .chain(profile)
+        .chain(ir)
+        .map(|asset| asset.staged)
+        .collect::<Vec<_>>();
     preflight_staged(&staged)?;
     admit(&pending, logical)?;
     install_staged(staged)?;
@@ -606,6 +601,7 @@ fn stage_named(
 
 fn capture_record(
     request: &IngestRequest,
+    captured_at_utc: UtcTimestamp,
     rgb: &StagedAsset,
     profile: Option<&StagedAsset>,
     ir: Option<&StagedAsset>,
@@ -632,7 +628,7 @@ fn capture_record(
         white_level_ref: None,
         channel_planes: planes(rgb, ir),
         completion_state: CompletionState::Completed,
-        captured_at_utc: request.captured_at_utc,
+        captured_at_utc,
     };
     record.validate().map_err(CoreError::Contract)?;
     Ok(record)

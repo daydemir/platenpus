@@ -1153,16 +1153,6 @@ fn a_settled_capture_retry_must_be_byte_identical() {
             ..
         }))
     ));
-    let mut different_stamp = ingest(&boxed.root, "settled.tif", payload, "cap_settled_conflict");
-    different_stamp.captured_at_utc =
-        platenpus_contracts::UtcTimestamp::parse("2026-12-09T08:00:00Z").expect("stamp");
-    assert!(matches!(
-        ingest_file(&boxed.root, different_stamp),
-        Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::DuplicateId,
-            ..
-        }))
-    ));
     let renamed = ingest(&boxed.root, "renamed.tif", payload, "cap_settled_conflict");
     assert!(matches!(
         ingest_file(&boxed.root, renamed),
@@ -2943,18 +2933,13 @@ fn a_sealed_measured_capture_never_settles_a_differing_file_retry() {
     );
     let mut differing_side = shadow.clone();
     differing_side.side = platenpus_contracts::PhysicalSide::Back;
-    let mut differing_stamp = shadow;
-    differing_stamp.captured_at_utc =
-        platenpus_contracts::UtcTimestamp::parse("2026-12-09T09:00:00Z").expect("stamp");
-    for request in [differing_side, differing_stamp] {
-        assert!(matches!(
-            ingest_file(&boxed.root, request),
-            Err(CoreError::Invariant(VerificationIssue {
-                kind: IssueKind::DuplicateId,
-                ..
-            }))
-        ));
-    }
+    assert!(matches!(
+        ingest_file(&boxed.root, differing_side),
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
+    ));
 }
 
 #[test]
@@ -3136,7 +3121,7 @@ fn an_unparseable_linked_entry_never_counts_as_a_manifest_head() {
         r#"{"schema_version":"future.v9"}"#.to_owned(),
     ))
     .expect("raw payload");
-    let entry = platenpus_fixtures::seal_raw(hashes.last().cloned(), payload);
+    let entry = LedgerEntry::seal_raw(hashes.last().cloned(), payload);
     let mut text = std::fs::read(boxed.ledger()).expect("ledger");
     text.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
     text.push(b'\n');
@@ -3753,7 +3738,7 @@ fn an_undecodable_linked_entry_never_counts_as_an_anchor() {
         .entries()
         .last()
         .map(|entry| entry.entry_sha256().clone());
-    let entry = platenpus_fixtures::seal_raw(
+    let entry = LedgerEntry::seal_raw(
         previous,
         serde_json::value::RawValue::from_string(future).expect("raw"),
     );

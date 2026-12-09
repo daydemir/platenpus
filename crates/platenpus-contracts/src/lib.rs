@@ -24,7 +24,6 @@ pub use capture::{
     Transport,
 };
 pub use density::relative_optical_density;
-pub(crate) use density::{validate_base_transmittance, validate_epsilon};
 pub use digest::Sha256Digest;
 pub use edtf::{EdtfDate, EdtfPrecision};
 pub use evaluation::{
@@ -41,7 +40,10 @@ pub use geometry::{
     FlipModel, FrontRegion, ItemGeometryRecord, ItemKind, Matrix3x3, OutputDimensions, PointPx,
     RectF64, RetainedBorderIntent, ReviewState,
 };
-pub use range::{Latitude, Longitude, PositiveFinite, UnitInterval};
+pub use range::{
+    Correlation, Finite, Latitude, Longitude, NonNegativeFinite, OpenUnitInterval, PositiveFinite,
+    UnitInterval,
+};
 pub use render::{
     ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
     IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,

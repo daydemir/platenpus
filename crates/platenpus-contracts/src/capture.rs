@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use crate::{
-    BatchId, Contract, ContractError, Field, NonBlankText, PositiveFinite, ProducerVersion,
+    BatchId, Contract, ContractError, Field, Finite, NonBlankText, PositiveFinite, ProducerVersion,
     RecordId, RelativeAssetPath, Revision, Sha256Digest, UtcTimestamp,
 };
 
@@ -190,18 +190,7 @@ pub struct RequestedSettings {
     pub bit_depth_per_channel: BitDepth,
     pub media_source: MediaSource,
     pub request_ir: bool,
-    pub exposure_ev: Option<f64>,
-}
-
-impl RequestedSettings {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        if self.exposure_ev.is_some_and(|value| !value.is_finite()) {
-            return Err(ContractError::FieldValueMismatch(
-                Field::RequestedSettingsExposureEv,
-            ));
-        }
-        Ok(())
-    }
+    pub exposure_ev: Option<Finite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,8 +267,8 @@ pub struct CaptureRecord {
     pub container_bit_depth: Option<ContainerBitDepth>,
     pub transfer_function: Option<TransferFunction>,
     pub icc_profile_ref: Option<AssetDigestRef>,
-    pub black_level_ref: Option<Vec<f64>>,
-    pub white_level_ref: Option<Vec<f64>>,
+    pub black_level_ref: Option<Vec<Finite>>,
+    pub white_level_ref: Option<Vec<Finite>>,
     pub channel_planes: Vec<ChannelPlane>,
     pub completion_state: CompletionState,
     pub captured_at_utc: UtcTimestamp,
@@ -321,9 +310,6 @@ impl CaptureRecord {
         }
         if file_ingest && self.requested_settings.is_some() {
             return Err(ContractError::FieldValueMismatch(Field::RequestedSettings));
-        }
-        if let Some(requested) = &self.requested_settings {
-            requested.validate()?;
         }
         for plane in &self.channel_planes {
             plane.validate()?;
@@ -371,13 +357,8 @@ impl CaptureRecord {
             (Field::BlackLevelRef, &self.black_level_ref),
             (Field::WhiteLevelRef, &self.white_level_ref),
         ] {
-            if let Some(values) = levels {
-                if values.is_empty() {
-                    return Err(ContractError::EmptyField(field));
-                }
-                if !values.iter().all(|value| value.is_finite()) {
-                    return Err(ContractError::FieldValueMismatch(field));
-                }
+            if levels.as_ref().is_some_and(Vec::is_empty) {
+                return Err(ContractError::EmptyField(field));
             }
         }
         Ok(())

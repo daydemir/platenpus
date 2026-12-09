@@ -5,7 +5,6 @@ use platenpus_core::{
     ArchiveManifest, Attachment, IngestRequest, LedgerEntry, LedgerRecord, SealedReceipt,
     SidecarDir, append, ingest_file, init,
 };
-use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -497,30 +496,6 @@ pub fn archive_kinds(
     report.archive_issues.iter().collect()
 }
 
-pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> LedgerEntry {
-    let entry_sha256 = entry_hash(&prev_entry_sha256, &record);
-    let previous = match &prev_entry_sha256 {
-        Some(digest) => format!("\"{digest}\""),
-        None => "null".to_owned(),
-    };
-    let text = format!(
-        r#"{{"prev_entry_sha256":{previous},"entry_sha256":"{entry_sha256}","record":{}}}"#,
-        record.get()
-    );
-    serde_json::from_str(&text).expect("forged ledger entry")
-}
-
-fn entry_hash(previous: &Option<Sha256Digest>, record: &RawValue) -> Sha256Digest {
-    let prior = previous.as_ref().map(Sha256Digest::as_str).unwrap_or("");
-    let body = record.get();
-    let mut buffer = Vec::with_capacity(prior.len() + body.len() + 16);
-    buffer.extend_from_slice(&(prior.len() as u64).to_le_bytes());
-    buffer.extend_from_slice(prior.as_bytes());
-    buffer.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    buffer.extend_from_slice(body.as_bytes());
-    digest_of(&buffer)
-}
-
 pub fn rewrite_ledger(root: &Path, transform: impl FnOnce(Vec<String>) -> Vec<String>) {
     let ledger = root.join("archive/ledger.jsonl");
     let text = std::fs::read_to_string(&ledger).expect("ledger");
@@ -623,7 +598,6 @@ pub fn ingest(root: &Path, name: &str, bytes: &[u8], capture_id: &str) -> Ingest
         capture_id: RecordId::new(capture_id).expect("capture id"),
         batch_id: BatchId::new("batch_ingest").expect("batch"),
         side: PhysicalSide::Unknown,
-        captured_at_utc: timeline(),
         producer_version: ProducerVersion::new("platenpus-cli/0.1.0").expect("producer"),
     }
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use crate::{
-    Contract, ContractError, Field, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
+    Contract, ContractError, Field, Finite, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
     Revision, Sha256Digest, UnitInterval,
 };
 
@@ -213,7 +213,7 @@ pub struct FrontRegion {
     pub capture: CaptureDigestRef,
     pub coordinate_space: CoordinateSpace,
     pub polygon_px: Vec<PointPx>,
-    pub rotation_deg: f64,
+    pub rotation_deg: Finite,
     pub source_to_canonical_3x3: Matrix3x3,
     pub retained_border_intent: RetainedBorderIntent,
     pub output_dimensions_px: Option<OutputDimensions>,
@@ -223,9 +223,6 @@ impl FrontRegion {
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.polygon_px.len() < 4 {
             return Err(ContractError::FieldValueMismatch(Field::PolygonPx));
-        }
-        if !self.rotation_deg.is_finite() {
-            return Err(ContractError::FieldValueMismatch(Field::RotationDeg));
         }
         Ok(())
     }
@@ -244,7 +241,7 @@ pub struct BackAssociation {
     pub status: BackStatus,
     pub capture: Option<CaptureDigestRef>,
     pub polygon_px: Option<Vec<PointPx>>,
-    pub rotation_deg: Option<f64>,
+    pub rotation_deg: Option<Finite>,
     pub pair_confidence: Option<UnitInterval>,
     pub flip_model_used: FlipModel,
     pub candidate_alternatives: Vec<CandidateAlternative>,
@@ -269,11 +266,6 @@ impl BackAssociation {
         {
             return Err(ContractError::FieldValueMismatch(
                 Field::BackAssociationPolygonPx,
-            ));
-        }
-        if self.rotation_deg.is_some_and(|value| !value.is_finite()) {
-            return Err(ContractError::FieldValueMismatch(
-                Field::BackAssociationRotationDeg,
             ));
         }
         if self.capture.is_none()
@@ -347,7 +339,7 @@ mod tests {
             capture: capture_ref("cap_unit", "1"),
             coordinate_space: CoordinateSpace::SourceRaw,
             polygon_px: corners(),
-            rotation_deg: 0.0,
+            rotation_deg: Finite::new(0.0).expect("rotation"),
             source_to_canonical_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
                 .expect("matrix"),
             retained_border_intent: RetainedBorderIntent::TightContent,

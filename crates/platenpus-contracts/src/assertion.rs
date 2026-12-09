@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Contract, ContractError, CoordinateSpace, EdtfDate, Field, Latitude, LogicalItemId, Longitude,
-    NonBlankText, PersonId, ProducerVersion, RecordId, RectF64, Revision, UnitInterval,
+    NonBlankText, NonNegativeFinite, PersonId, ProducerVersion, RecordId, RectF64, Revision,
+    UnitInterval,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -77,7 +78,7 @@ pub enum AssertionValue {
         place_label: NonBlankText,
         lat: Latitude,
         lon: Longitude,
-        uncertainty_radius_m: f64,
+        uncertainty_radius_m: NonNegativeFinite,
         iptc_hierarchy: Vec<NonBlankText>,
     },
     Person {
@@ -158,29 +159,20 @@ impl FieldName {
     }
 
     fn accepts(self, value: &AssertionValue) -> Result<(), ContractError> {
-        let ok = match (self, value) {
-            (Self::ExposureDateEdtf | Self::LabProcessingDateEdtf, AssertionValue::Date { .. }) => {
-                true
-            }
+        matches!(
+            (self, value),
             (
-                Self::DepictedPlace,
-                AssertionValue::Place {
-                    uncertainty_radius_m,
-                    ..
-                },
-            ) => uncertainty_radius_m.is_finite() && *uncertainty_radius_m >= 0.0,
-            (
-                Self::BackAddressText | Self::CaptionText | Self::FilmStockNote,
-                AssertionValue::Text { .. },
-            ) => true,
-            (Self::PersonIdentity, AssertionValue::Person { .. }) => true,
-            _ => false,
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(ContractError::FieldValueMismatch(Field::Value))
-        }
+                Self::ExposureDateEdtf | Self::LabProcessingDateEdtf,
+                AssertionValue::Date { .. }
+            ) | (Self::DepictedPlace, AssertionValue::Place { .. })
+                | (
+                    Self::BackAddressText | Self::CaptionText | Self::FilmStockNote,
+                    AssertionValue::Text { .. }
+                )
+                | (Self::PersonIdentity, AssertionValue::Person { .. })
+        )
+        .then_some(())
+        .ok_or(ContractError::FieldValueMismatch(Field::Value))
     }
 }
 
@@ -235,7 +227,7 @@ mod tests {
             place_label: text(label),
             lat: Latitude::new(lat).expect("latitude"),
             lon: Longitude::new(lon).expect("longitude"),
-            uncertainty_radius_m: radius,
+            uncertainty_radius_m: NonNegativeFinite::new(radius).expect("radius"),
             iptc_hierarchy: vec![text("Turkey")],
         }
     }

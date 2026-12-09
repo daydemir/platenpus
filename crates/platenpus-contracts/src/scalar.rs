@@ -23,11 +23,7 @@ pub enum Field {
     Value,
     RetainedPayloadPath,
     RemoteId,
-    PerStratum,
-    CostAndTime,
     Scores,
-    Params,
-    IrRegistration,
     BailoutReason,
     ActualChangedMaskSha256,
     UserProtectedRegionsPx,
@@ -37,13 +33,10 @@ pub enum Field {
     Matrix3x3,
     PolygonPx,
     OutputDimensionsPx,
-    RotationDeg,
     BackAssociationPolygonPx,
-    BackAssociationRotationDeg,
     CaptureId,
     ItemKind,
     FrontRegion,
-    RequestedSettingsExposureEv,
     ChannelOrder,
     ChannelPlanes,
     AcquisitionKind,
@@ -79,11 +72,7 @@ impl Field {
             Self::Value => "value",
             Self::RetainedPayloadPath => "retained_payload_path",
             Self::RemoteId => "remote_id",
-            Self::PerStratum => "per_stratum",
-            Self::CostAndTime => "cost_and_time",
             Self::Scores => "scores",
-            Self::Params => "params",
-            Self::IrRegistration => "ir_registration",
             Self::BailoutReason => "bailout_reason",
             Self::ActualChangedMaskSha256 => "actual_changed_mask_sha256",
             Self::UserProtectedRegionsPx => "user_protected_regions_px",
@@ -93,13 +82,10 @@ impl Field {
             Self::Matrix3x3 => "matrix_3x3",
             Self::PolygonPx => "polygon_px",
             Self::OutputDimensionsPx => "output_dimensions_px",
-            Self::RotationDeg => "rotation_deg",
             Self::BackAssociationPolygonPx => "back_association.polygon_px",
-            Self::BackAssociationRotationDeg => "back_association.rotation_deg",
             Self::CaptureId => "capture_id",
             Self::ItemKind => "item_kind",
             Self::FrontRegion => "front_region",
-            Self::RequestedSettingsExposureEv => "requested_settings.exposure_ev",
             Self::ChannelOrder => "channel_order",
             Self::ChannelPlanes => "channel_planes",
             Self::AcquisitionKind => "acquisition_kind",
@@ -145,12 +131,14 @@ pub enum ContractError {
     InvalidContainerBitDepth(u16),
     #[error("invalid exif orientation: {0}")]
     InvalidExifOrientation(u8),
-    #[error("transmittance must be finite and within [0, 1]")]
-    InvalidTransmittance,
-    #[error("base transmittance must be finite and within (0, 1]")]
-    InvalidBaseTransmittance,
-    #[error("epsilon must be finite and within (0, 1]")]
-    InvalidEpsilon,
+    #[error("value must be finite")]
+    InvalidFinite,
+    #[error("value must be finite and non-negative")]
+    InvalidNonNegativeFinite,
+    #[error("value must be finite and within (0, 1]")]
+    InvalidOpenUnitInterval,
+    #[error("value must be finite and within [-1, 1]")]
+    InvalidCorrelation,
     #[error("value must be finite and within [0, 1]")]
     InvalidUnitInterval,
     #[error("latitude must be finite and within [-90, 90]")]
@@ -252,6 +240,13 @@ impl UtcTimestamp {
             offset if offset == UtcOffset::UTC => Ok(Self(timestamp)),
             _ => Err(ContractError::InvalidTimestamp(text.to_owned())),
         }
+    }
+
+    pub fn now_utc() -> Result<Self, ContractError> {
+        OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .map(Self)
+            .map_err(|_| ContractError::InvalidTimestamp("now".to_owned()))
     }
 
     pub const fn as_datetime(self) -> OffsetDateTime {
@@ -456,6 +451,16 @@ mod tests {
                 Err(ContractError::InvalidTimestamp(text.to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn measured_utc_timestamps_truncate_to_whole_seconds() {
+        let stamp = UtcTimestamp::now_utc().expect("now");
+        let text = stamp.to_string();
+        assert!(text.ends_with('Z'), "{text}");
+        assert_eq!(text.len(), "YYYY-MM-DDTHH:MM:SSZ".len(), "{text}");
+        assert_eq!(stamp.as_datetime().nanosecond(), 0);
+        assert_eq!(UtcTimestamp::parse(&text), Ok(stamp));
     }
 
     #[test]

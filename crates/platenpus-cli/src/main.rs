@@ -2,12 +2,12 @@
 
 use clap::{Parser, Subcommand, value_parser};
 use platenpus_contracts::{
-    BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
+    BatchId, OpenUnitInterval, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UnitInterval,
     relative_optical_density,
 };
 use platenpus_core::{
-    Attachment, CoreError, ErrorDetail, ErrorKind, IngestRequest, LedgerRecord, SidecarDir, append,
-    entries, ingest_file, init, repair_manifest, status, verify,
+    Attachment, CoreError, ErrorDetail, IngestRequest, LedgerRecord, SidecarDir, append, entries,
+    ingest_file, init, repair_manifest, status, verify,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -17,9 +17,42 @@ const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum CliErrorKind {
+enum ErrorKind {
     InvalidArguments,
     VerificationFailed,
+    NotInitialized,
+    AlreadyInitialized,
+    DirtyArchive,
+    LockMissing,
+    Archive,
+    Invariant,
+    Asset,
+    UnknownContract,
+    NonUtf8Path,
+    OffsetOutOfRange,
+    Contract,
+    Json,
+    Io,
+}
+
+impl From<platenpus_core::ErrorKind> for ErrorKind {
+    fn from(kind: platenpus_core::ErrorKind) -> Self {
+        match kind {
+            platenpus_core::ErrorKind::NotInitialized => Self::NotInitialized,
+            platenpus_core::ErrorKind::AlreadyInitialized => Self::AlreadyInitialized,
+            platenpus_core::ErrorKind::DirtyArchive => Self::DirtyArchive,
+            platenpus_core::ErrorKind::LockMissing => Self::LockMissing,
+            platenpus_core::ErrorKind::Archive => Self::Archive,
+            platenpus_core::ErrorKind::Invariant => Self::Invariant,
+            platenpus_core::ErrorKind::Asset => Self::Asset,
+            platenpus_core::ErrorKind::UnknownContract => Self::UnknownContract,
+            platenpus_core::ErrorKind::NonUtf8Path => Self::NonUtf8Path,
+            platenpus_core::ErrorKind::OffsetOutOfRange => Self::OffsetOutOfRange,
+            platenpus_core::ErrorKind::Contract => Self::Contract,
+            platenpus_core::ErrorKind::Json => Self::Json,
+            platenpus_core::ErrorKind::Io => Self::Io,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -53,8 +86,6 @@ enum Command {
         batch_id: BatchId,
         #[arg(long, value_name = "SIDE", value_enum)]
         side: PhysicalSide,
-        #[arg(long, value_name = "RFC3339")]
-        captured_at: UtcTimestamp,
     },
     #[command(about = "Verify ledger hash chain, manifest and every asset")]
     Verify {
@@ -131,23 +162,16 @@ enum CliError {
     InvalidArguments(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-enum ErrorKindOutput {
-    Cli(CliErrorKind),
-    Core(ErrorKind),
-}
-
 #[derive(Serialize)]
 struct ErrorOutput<'a> {
-    error_kind: ErrorKindOutput,
+    error_kind: ErrorKind,
     message: String,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     detail: Option<ErrorDetail<'a>>,
 }
 
 impl ErrorOutput<'_> {
-    fn new(kind: ErrorKindOutput, message: String) -> Self {
+    fn new(kind: ErrorKind, message: String) -> Self {
         Self {
             error_kind: kind,
             message,
@@ -166,18 +190,16 @@ impl CliError {
     fn output(&self) -> ErrorOutput<'_> {
         match self {
             Self::Core(error) => ErrorOutput {
-                error_kind: ErrorKindOutput::Core(error.kind()),
+                error_kind: ErrorKind::from(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
             },
-            Self::VerificationFailed(_) => ErrorOutput::new(
-                ErrorKindOutput::Cli(CliErrorKind::VerificationFailed),
-                self.to_string(),
-            ),
-            Self::InvalidArguments(_) => ErrorOutput::new(
-                ErrorKindOutput::Cli(CliErrorKind::InvalidArguments),
-                self.to_string(),
-            ),
+            Self::VerificationFailed(_) => {
+                ErrorOutput::new(ErrorKind::VerificationFailed, self.to_string())
+            }
+            Self::InvalidArguments(_) => {
+                ErrorOutput::new(ErrorKind::InvalidArguments, self.to_string())
+            }
         }
     }
 }
@@ -212,7 +234,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
             capture_id,
             batch_id,
             side,
-            captured_at,
         } => emit(&ingest_file(
             root,
             IngestRequest {
@@ -222,7 +243,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 capture_id,
                 batch_id,
                 side,
-                captured_at_utc: captured_at,
                 producer_version: ProducerVersion::new(PRODUCER_VERSION)
                     .map_err(CoreError::from)?,
             },
@@ -236,17 +256,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             transmittance,
             base_transmittance,
             epsilon,
-        } => emit(&DensityOutput {
-            transmittance,
-            base_transmittance,
-            epsilon,
-            relative_optical_density: relative_optical_density(
-                transmittance,
-                base_transmittance,
-                epsilon,
-            )
-            .map_err(CoreError::from)?,
-        }),
+        } => {
+            let transmittance = UnitInterval::new(transmittance).map_err(CoreError::from)?;
+            let base_transmittance =
+                OpenUnitInterval::new(base_transmittance).map_err(CoreError::from)?;
+            let epsilon = OpenUnitInterval::new(epsilon).map_err(CoreError::from)?;
+            emit(&DensityOutput {
+                transmittance: transmittance.get(),
+                base_transmittance: base_transmittance.get(),
+                epsilon: epsilon.get(),
+                relative_optical_density: relative_optical_density(
+                    transmittance,
+                    base_transmittance,
+                    epsilon,
+                ),
+            })
+        }
     }
 }
 

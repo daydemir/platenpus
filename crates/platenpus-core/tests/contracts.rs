@@ -1,6 +1,6 @@
 use platenpus_contracts::{
-    AssertionRecord, BackStatus, CaptureRecord, ContractError, CostAndTime, EvaluationRunRecord,
-    Field, IrRegistration, ItemGeometryRecord, PlaneRole, RelativeAssetPath, RenderRepairRecord,
+    AssertionRecord, BackStatus, CaptureRecord, ContractError, EvaluationRunRecord, Field,
+    IrRegistration, ItemGeometryRecord, PlaneRole, RelativeAssetPath, RenderRepairRecord,
 };
 use platenpus_core::{
     CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, verify,
@@ -69,63 +69,66 @@ fn capture_rejects_every_out_of_domain_numeric_field() {
             "{pointer} = {value} must never deserialize"
         );
     }
-    let mut exposure = hardware_capture();
-    if let Some(settings) = exposure.requested_settings.as_mut() {
-        settings.exposure_ev = Some(f64::INFINITY);
-    }
-    assert_eq!(
-        exposure.validate(),
-        Err(ContractError::FieldValueMismatch(
-            Field::RequestedSettingsExposureEv
-        ))
-    );
+    let mut exposure = serde_json::to_value(hardware_capture()).expect("capture json");
+    exposure["requested_settings"]["exposure_ev"] = serde_json::json!("not-a-number");
+    assert!(serde_json::from_value::<CaptureRecord>(exposure).is_err());
 }
 
 #[test]
 fn capture_rejects_non_finite_or_empty_level_references() {
-    type Case = (&'static str, fn(&mut CaptureRecord), ContractError);
-    let cases: [Case; 4] = [
-        (
-            "black_level_ref",
-            |record| record.black_level_ref = Some(vec![0.0, f64::NAN]),
-            ContractError::FieldValueMismatch(Field::BlackLevelRef),
-        ),
-        (
-            "white_level_ref",
-            |record| record.white_level_ref = Some(vec![f64::INFINITY, 65535.0]),
-            ContractError::FieldValueMismatch(Field::WhiteLevelRef),
-        ),
+    for (field, values) in [
+        ("black_level_ref", serde_json::json!([0.0, null])),
+        ("white_level_ref", serde_json::json!([1.0, "NaN"])),
+    ] {
+        let mut capture = serde_json::to_value(hardware_capture()).expect("capture json");
+        capture[field] = values.clone();
+        assert!(
+            serde_json::from_value::<CaptureRecord>(capture).is_err(),
+            "{field} = {values} must never deserialize"
+        );
+    }
+    type Case = (&'static str, fn(&mut CaptureRecord), Field);
+    let cases: [Case; 2] = [
         (
             "black_level_ref",
             |record| record.black_level_ref = Some(Vec::new()),
-            ContractError::EmptyField(Field::BlackLevelRef),
+            Field::BlackLevelRef,
         ),
         (
             "white_level_ref",
             |record| record.white_level_ref = Some(Vec::new()),
-            ContractError::EmptyField(Field::WhiteLevelRef),
+            Field::WhiteLevelRef,
         ),
     ];
-    for (label, mutate, expected) in cases {
+    for (label, mutate, field) in cases {
         let mut capture = hardware_capture();
         mutate(&mut capture);
-        assert_eq!(capture.validate(), Err(expected), "{label}");
+        assert_eq!(
+            capture.validate(),
+            Err(ContractError::EmptyField(field)),
+            "{label}"
+        );
     }
 }
 
 #[test]
 fn evaluation_rejects_bad_costs_scores_and_host_fields() {
     let boxed = WorkedBox::seeded("cost");
-    let mut run: EvaluationRunRecord = typed(&value(&boxed, "eval_crop_20261208_01"));
+    let run: EvaluationRunRecord = typed(&value(&boxed, "eval_crop_20261208_01"));
     assert_eq!(run.validate(), Ok(()));
-    for (wall_seconds, tokens) in [(-1.0, 0.0), (1.0, f64::NAN)] {
-        run.cost_and_time = CostAndTime {
-            wall_seconds,
-            council_tokens_cost_units: tokens,
-        };
-        assert_eq!(
-            run.validate(),
-            Err(ContractError::FieldValueMismatch(Field::CostAndTime))
+    let base = value(&boxed, "eval_crop_20261208_01");
+    for (pointer, invalid) in [
+        ("/cost_and_time/wall_seconds", serde_json::json!(-1.0)),
+        (
+            "/cost_and_time/council_tokens_cost_units",
+            serde_json::json!("NaN"),
+        ),
+    ] {
+        let mut candidate = base.clone();
+        *candidate.pointer_mut(pointer).expect("numeric field") = invalid.clone();
+        assert!(
+            serde_json::from_value::<EvaluationRunRecord>(candidate).is_err(),
+            "{pointer} = {invalid} must never deserialize"
         );
     }
     let mut host = value(&boxed, "eval_crop_20261208_01");
@@ -145,14 +148,13 @@ fn evaluation_rejects_bad_costs_scores_and_host_fields() {
 #[test]
 fn geometry_rejects_a_non_finite_rotation_and_a_back_without_a_capture() {
     let boxed = WorkedBox::seeded("rotation");
-    let mut geometry: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
+    let geometry: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
     assert_eq!(geometry.validate(), Ok(()));
-    geometry.back_association.rotation_deg = Some(f64::NAN);
-    assert_eq!(
-        geometry.validate(),
-        Err(ContractError::FieldValueMismatch(
-            Field::BackAssociationRotationDeg
-        ))
+    let mut rotation = value(&boxed, "geom_p2_rev2");
+    rotation["back_association"]["rotation_deg"] = serde_json::json!("NaN");
+    assert!(
+        serde_json::from_value::<ItemGeometryRecord>(rotation).is_err(),
+        "a non-finite rotation must never deserialize"
     );
 
     let mut unpaired: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
@@ -279,17 +281,29 @@ fn ir_registration_can_never_leave_its_correlation_domain() {
     let boxed = WorkedBox::seeded("ghost");
     let base: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
     assert_eq!(base.validate(), Ok(()));
+    let mut ghost = value(&boxed, "ren_p1_rev1");
+    ghost["ir_registration"] = serde_json::json!({
+        "applied": true,
+        "bailout_reason": null,
+        "row_drift_px": 0.0,
+        "col_drift_px": 0.0,
+        "ghost_correlation": 1.5,
+    });
+    assert!(
+        serde_json::from_value::<RenderRepairRecord>(ghost).is_err(),
+        "a correlation outside [-1, 1] must never deserialize"
+    );
     let mut record = base;
     record.ir_registration = Some(IrRegistration {
         applied: true,
         bailout_reason: None,
-        row_drift_px: 0.0,
-        col_drift_px: 0.0,
-        ghost_correlation: Some(f64::NAN),
+        row_drift_px: platenpus_contracts::Finite::new(0.0).expect("drift"),
+        col_drift_px: platenpus_contracts::Finite::new(0.0).expect("drift"),
+        ghost_correlation: None,
     });
     assert_eq!(
         record.validate(),
-        Err(ContractError::FieldValueMismatch(Field::IrRegistration))
+        Err(ContractError::FieldValueMismatch(Field::BailoutReason))
     );
 }
 
@@ -382,20 +396,14 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
 #[test]
 fn append_and_verify_reject_non_finite_levels_before_writing() {
     let boxed = WorkedBox::seeded("levels-append");
-    let mut capture: CaptureRecord = typed(&value(&boxed, "cap_front_01"));
-    capture.id = platenpus_contracts::RecordId::new("cap_nan_levels").expect("id");
-    capture.black_level_ref = Some(vec![0.0, f64::NAN]);
-    let record = LedgerRecord::Capture(Box::new(capture));
-    assert_eq!(
-        record.validate(),
-        Err(ContractError::FieldValueMismatch(Field::BlackLevelRef))
-    );
+    let mut capture = value(&boxed, "cap_front_01");
+    capture["id"] = serde_json::json!("cap_nan_levels");
+    capture["black_level_ref"] = serde_json::json!([0.0, null]);
     assert!(matches!(
-        append(&boxed.root, record, &[]),
-        Err(CoreError::Contract(ContractError::FieldValueMismatch(
-            Field::BlackLevelRef
-        )))
+        LedgerRecord::from_json(&capture.to_string()),
+        Err(CoreError::Json(_))
     ));
+    assert_eq!(entries(&boxed.root).expect("entries").len(), 17);
     assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 

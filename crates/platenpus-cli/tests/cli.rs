@@ -103,8 +103,6 @@ impl Workspace {
             "batch_it",
             "--side",
             "front",
-            "--captured-at",
-            "2026-12-09T07:00:00Z",
         ]
     }
 
@@ -346,7 +344,7 @@ fn density_rejects_negative_transmittance_as_a_contract_error() {
         "contract",
     );
     assert_eq!(
-        refused["contract"]["error"], "invalid_transmittance",
+        refused["contract"]["error"], "invalid_unit_interval",
         "{refused}"
     );
     let refused = workspace.fails_with(
@@ -361,7 +359,10 @@ fn density_rejects_negative_transmittance_as_a_contract_error() {
         ],
         "contract",
     );
-    assert_eq!(refused["contract"]["error"], "invalid_epsilon", "{refused}");
+    assert_eq!(
+        refused["contract"]["error"], "invalid_open_unit_interval",
+        "{refused}"
+    );
 }
 
 #[test]
@@ -438,8 +439,6 @@ fn a_measured_icc_profile_and_ir_plane_are_content_addressed() {
         "batch_it",
         "--side",
         "front",
-        "--captured-at",
-        "2026-12-09T07:00:00Z",
     ]);
     let record = &receipt["record"];
     assert_eq!(
@@ -469,43 +468,23 @@ fn a_measured_icc_profile_and_ir_plane_are_content_addressed() {
 }
 
 #[test]
-fn a_non_utc_timestamp_is_rejected_with_no_files_written() {
+fn ingest_stamps_a_measured_utc_timestamp() {
     let workspace = Workspace::new("utc");
     workspace.init();
-    let source = workspace.scan("incoming", "scan.tif", b"payload");
-    workspace.fails_with(
-        &[
-            "ingest",
-            "--source",
-            &source,
-            "--capture-id",
-            "cap_utc_01",
-            "--batch-id",
-            "batch_it",
-            "--side",
-            "front",
-            "--captured-at",
-            "2025-01-01T12:00:00+02:00",
-        ],
-        "invalid_arguments",
-    );
-    assert_eq!(workspace.raw_count(), 0);
-    assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 0);
+    let receipt = workspace.ingest("scan.tif", b"payload", "cap_utc_01");
+    let stamp = receipt["record"]["captured_at_utc"]
+        .as_str()
+        .expect("stamp")
+        .to_owned();
+    assert_eq!(stamp.len(), "YYYY-MM-DDTHH:MM:SSZ".len(), "{stamp}");
+    assert!(stamp.ends_with('Z'), "{stamp}");
+    let parsed = UtcTimestamp::parse(&stamp).expect("stamp");
+    assert_eq!(parsed.to_string(), stamp);
 
-    let zero = workspace.value(&[
-        "ingest",
-        "--source",
-        &workspace.scan("zero", "scan.tif", b"payload-zero"),
-        "--capture-id",
-        "cap_utc_02",
-        "--batch-id",
-        "batch_it",
-        "--side",
-        "unknown",
-        "--captured-at",
-        "2025-01-01T12:00:00+00:00",
-    ]);
-    assert_eq!(zero["record"]["captured_at_utc"], "2025-01-01T12:00:00Z");
+    let retried = workspace.ingest("scan.tif", b"payload", "cap_utc_01");
+    assert_eq!(retried["record"]["captured_at_utc"], json!(stamp));
+    assert_eq!(retried["entry_sha256"], receipt["entry_sha256"]);
+    assert_eq!(workspace.raw_count(), 1);
     workspace.assert_ok();
 }
 
@@ -526,8 +505,6 @@ fn invalid_arguments_write_nothing() {
                 "batch_it",
                 "--side",
                 "emulsion-side",
-                "--captured-at",
-                "2026-12-09T07:00:00Z",
             ],
             "invalid_arguments",
         ),
@@ -537,11 +514,11 @@ fn invalid_arguments_write_nothing() {
                 "--source",
                 &source,
                 "--capture-id",
-                "cap_bad_02",
+                " cap_bad_id",
                 "--batch-id",
                 "batch_it",
-                "--captured-at",
-                "not-a-timestamp",
+                "--side",
+                "front",
             ],
             "invalid_arguments",
         ),
@@ -560,8 +537,6 @@ fn invalid_arguments_write_nothing() {
                 "batch_it",
                 "--side",
                 "front",
-                "--captured-at",
-                "2026-12-09T07:00:00Z",
                 "--ir-plane",
                 "no-such-ir.tif",
             ],
@@ -876,8 +851,6 @@ fn concurrent_ingest_processes_keep_the_archive_sound() {
                         "batch_it",
                         "--side",
                         "back",
-                        "--captured-at",
-                        "2026-12-09T07:00:00Z",
                     ],
                 );
                 assert!(success, "ingest {index} failed: {stderr}");

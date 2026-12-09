@@ -35,25 +35,35 @@ pub(crate) fn scan(
     references: &BTreeSet<RelativeAssetPath>,
 ) -> std::io::Result<ArchiveScan> {
     let archive = fsx::archive_root(root);
-    let mut strays = Vec::new();
-    walk_archive(&archive, &archive, references, &mut strays)?;
-    strays.sort();
-    let (inventory, recoverable_temps, quarantine_blocking) = quarantine(root);
+    let mut walked = Vec::new();
+    walk_archive(&archive, &archive, references, &mut walked)?;
+    walked.sort_by(|left, right| walk_order(left).cmp(&walk_order(right)));
+    let quarantined = quarantine(root);
     let mut orphans = Vec::new();
     let mut blocking = Vec::new();
-    for stray in strays {
-        match stray {
-            Stray::Orphan(path) => orphans.push(path),
-            stray => blocking.push(ArchiveIssue::from(stray)),
+    for issue in walked {
+        match issue {
+            ArchiveIssue::OrphanAsset { path } => orphans.push(path),
+            issue => blocking.push(issue),
         }
     }
-    blocking.extend(quarantine_blocking);
+    blocking.extend(quarantined.blocking);
     Ok(ArchiveScan {
         orphans,
-        recoverable_temps,
+        recoverable_temps: quarantined.temps,
         blocking,
-        inventory,
+        inventory: quarantined.inventory,
     })
+}
+
+fn walk_order(issue: &ArchiveIssue) -> (u8, &str) {
+    match issue {
+        ArchiveIssue::OrphanAsset { path } => (0, path.as_str()),
+        ArchiveIssue::UnexpectedDirectory { path } => (1, path.as_str()),
+        ArchiveIssue::UnexpectedEntry { path } => (2, path.as_str()),
+        ArchiveIssue::NonPortableEntry { path_lossy } => (3, path_lossy.as_str()),
+        _ => (4, ""),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +82,7 @@ impl QuarantineTemp {
     }
 }
 
-pub(crate) fn quarantine(
-    root: &Path,
-) -> (Vec<AssetDigestRef>, Vec<QuarantineTemp>, Vec<ArchiveIssue>) {
+pub(crate) fn quarantine(root: &Path) -> QuarantineAudit {
     let directory = fsx::quarantine_dir(root);
     let mut entries = match std::fs::read_dir(&directory) {
         Ok(listing) => match listing.collect::<Result<Vec<_>, _>>() {
@@ -82,7 +90,7 @@ pub(crate) fn quarantine(
             Err(error) => return unreadable(&error),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return QuarantineAudit::default();
         }
         Err(error) => return unreadable(&error),
     };
@@ -91,23 +99,23 @@ pub(crate) fn quarantine(
     for entry in entries {
         audit.observe(&entry);
     }
-    audit.finish()
+    audit
+        .inventory
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    audit
 }
 
-fn unreadable(
-    error: &std::io::Error,
-) -> (Vec<AssetDigestRef>, Vec<QuarantineTemp>, Vec<ArchiveIssue>) {
-    (
-        Vec::new(),
-        Vec::new(),
-        vec![ArchiveIssue::ArchiveUnreadable {
+fn unreadable(error: &std::io::Error) -> QuarantineAudit {
+    QuarantineAudit {
+        blocking: vec![ArchiveIssue::ArchiveUnreadable {
             cause: UnreadableCause::of(error),
         }],
-    )
+        ..QuarantineAudit::default()
+    }
 }
 
 #[derive(Default)]
-struct QuarantineAudit {
+pub(crate) struct QuarantineAudit {
     inventory: Vec<AssetDigestRef>,
     temps: Vec<QuarantineTemp>,
     blocking: Vec<ArchiveIssue>,
@@ -159,38 +167,13 @@ impl QuarantineAudit {
     fn issue(&mut self, issue: ArchiveIssue) {
         self.blocking.push(issue);
     }
-
-    fn finish(mut self) -> (Vec<AssetDigestRef>, Vec<QuarantineTemp>, Vec<ArchiveIssue>) {
-        self.inventory
-            .sort_by(|left, right| left.path.cmp(&right.path));
-        (self.inventory, self.temps, self.blocking)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Stray {
-    Orphan(RelativeAssetPath),
-    Directory(RelativeAssetPath),
-    Entry(RelativeAssetPath),
-    NonPortable(String),
-}
-
-impl From<Stray> for ArchiveIssue {
-    fn from(stray: Stray) -> Self {
-        match stray {
-            Stray::Orphan(path) => Self::OrphanAsset { path },
-            Stray::Directory(path) => Self::UnexpectedDirectory { path },
-            Stray::Entry(path) => Self::UnexpectedEntry { path },
-            Stray::NonPortable(path_lossy) => Self::NonPortableEntry { path_lossy },
-        }
-    }
 }
 
 fn walk_archive(
     archive: &Path,
     directory: &Path,
     references: &BTreeSet<RelativeAssetPath>,
-    strays: &mut Vec<Stray>,
+    found: &mut Vec<ArchiveIssue>,
 ) -> std::io::Result<()> {
     let listing = match std::fs::read_dir(directory) {
         Ok(listing) => listing,
@@ -202,8 +185,8 @@ fn walk_archive(
         let path = entry.path();
         let relative = match relative_path(archive, &path) {
             Ok(relative) => relative,
-            Err(lossy) => {
-                strays.push(Stray::NonPortable(lossy));
+            Err(path_lossy) => {
+                found.push(ArchiveIssue::NonPortableEntry { path_lossy });
                 continue;
             }
         };
@@ -213,15 +196,15 @@ fn walk_archive(
                 continue;
             }
             if classify_directory(&relative) {
-                strays.push(Stray::Directory(relative));
+                found.push(ArchiveIssue::UnexpectedDirectory { path: relative });
             } else {
-                walk_archive(archive, &path, references, strays)?;
+                walk_archive(archive, &path, references, found)?;
             }
         } else if !file_type.is_file() {
-            strays.push(Stray::Entry(relative));
+            found.push(ArchiveIssue::UnexpectedEntry { path: relative });
         } else if !references.contains(&relative) && !fsx::BOOKKEEPING.contains(&relative.as_str())
         {
-            strays.push(Stray::Orphan(relative));
+            found.push(ArchiveIssue::OrphanAsset { path: relative });
         }
     }
     Ok(())
