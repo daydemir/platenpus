@@ -328,20 +328,20 @@ impl CaptureRecord {
             return Err(ContractError::FieldValueMismatch(Field::PassIndex));
         }
         let transport_coherent = match file_ingest {
-            true => {
-                self.requested_settings.is_none()
-                    && self
-                        .device
-                        .as_ref()
-                        .is_none_or(|device| device.transport.is_file())
-            }
+            true => self
+                .device
+                .as_ref()
+                .is_none_or(|device| device.transport.is_file()),
             false => self
                 .device
                 .as_ref()
                 .is_none_or(|device| !device.transport.is_file()),
         };
         if !transport_coherent {
-            return Err(ContractError::FieldValueMismatch(Field::AcquisitionKind));
+            return Err(ContractError::FieldValueMismatch(Field::DeviceTransport));
+        }
+        if file_ingest && self.requested_settings.is_some() {
+            return Err(ContractError::FieldValueMismatch(Field::RequestedSettings));
         }
         if let Some(actual) = &self.actual_settings {
             actual.validate()?;
@@ -607,7 +607,7 @@ mod tests {
         }
         assert_eq!(
             record.validate(),
-            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
+            Err(ContractError::FieldValueMismatch(Field::DeviceTransport))
         );
     }
 
@@ -636,7 +636,7 @@ mod tests {
         });
         assert_eq!(
             requested.validate(),
-            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
+            Err(ContractError::FieldValueMismatch(Field::RequestedSettings))
         );
 
         let mut camera = ingest();
@@ -648,7 +648,7 @@ mod tests {
         });
         assert_eq!(
             camera.validate(),
-            Err(ContractError::FieldValueMismatch(Field::AcquisitionKind))
+            Err(ContractError::FieldValueMismatch(Field::DeviceTransport))
         );
 
         assert_eq!(ingest().validate(), Ok(()));

@@ -88,7 +88,7 @@ enum LedgerState {
 }
 
 fn ledger_state(root: &Path) -> Result<LedgerState, CoreError> {
-    if fsx::ledger_path(root).is_file() {
+    if fsx::require_regular(&fsx::ledger_path(root))? {
         return Ok(LedgerState::Present);
     }
     match fsx::archive_entries(root)?.is_empty() {
@@ -159,7 +159,9 @@ fn audited<'a>(
 ) -> Result<LogicalAudit, CoreError> {
     let mut audit = LogicalAudit::default();
     for record in records {
-        record.validate().map_err(CoreError::Contract)?;
+        record
+            .validate()
+            .map_err(|error| invariant(record.id(), IssueKind::InvalidContract(error)))?;
         fail_fast(audit.observe(record))?;
     }
     fail_fast(audit.final_issues())?;
@@ -299,7 +301,9 @@ fn settled(
     if entry.record_raw().get() != raw.get() {
         return Err(invariant(record.id(), IssueKind::DuplicateId));
     }
-    existing.validate().map_err(CoreError::Contract)?;
+    existing
+        .validate()
+        .map_err(|error| invariant(existing.id(), IssueKind::InvalidContract(error)))?;
     check_assets(root, existing, &[])?;
     Ok(Some(SealedReceipt::seal(sequence, entry)))
 }

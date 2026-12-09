@@ -86,11 +86,11 @@ enum Command {
     },
     #[command(about = "Compute relative optical density -log10(max(T, eps) / T_b)")]
     Density {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         transmittance: f64,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         base_transmittance: f64,
-        #[arg(long, default_value_t = 1e-6)]
+        #[arg(long, default_value_t = 1e-6, allow_hyphen_values = true)]
         epsilon: f64,
     },
 }

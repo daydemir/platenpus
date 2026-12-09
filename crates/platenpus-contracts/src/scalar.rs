@@ -52,9 +52,11 @@ pub enum Field {
     ChannelOrder,
     ChannelPlanes,
     AcquisitionKind,
+    DeviceTransport,
     PassIndex,
     ActualSettings,
     ActualSettingsIrVerifiedNonSynthetic,
+    RequestedSettings,
     EffectiveBitDepth,
     ActualSettingsBitDepthPerChannel,
     BlackLevelRef,
@@ -111,11 +113,13 @@ impl Field {
             Self::ChannelOrder => "channel_order",
             Self::ChannelPlanes => "channel_planes",
             Self::AcquisitionKind => "acquisition_kind",
+            Self::DeviceTransport => "device.transport",
             Self::PassIndex => "pass_index",
             Self::ActualSettings => "actual_settings",
             Self::ActualSettingsIrVerifiedNonSynthetic => {
                 "actual_settings.ir_verified_non_synthetic"
             }
+            Self::RequestedSettings => "requested_settings",
             Self::EffectiveBitDepth => "effective_bit_depth",
             Self::ActualSettingsBitDepthPerChannel => "actual_settings.bit_depth_per_channel",
             Self::BlackLevelRef => "black_level_ref",
@@ -351,7 +355,7 @@ string_newtype!(RelativeAssetPath, Field::Path, |value| {
         && !value.contains(['\\', ':'])
         && value
             .split('/')
-            .all(|segment| !matches!(segment, "" | "." | ".."));
+            .all(|segment| !matches!(segment, "" | "." | "..") && segment.trim() == segment);
     if portable {
         Ok(())
     } else {

@@ -1286,13 +1286,13 @@ fn a_non_portable_quarantine_name_is_reported_lossily() {
     let boxed = WorkedBox::seeded("quarantine-non-portable");
     let quarantine = boxed.root.join("archive/quarantine");
     std::fs::create_dir_all(&quarantine).expect("quarantine");
-    std::fs::write(quarantine.join("bad\nname.tif"), b"unnamed").expect("non-portable");
+    std::fs::write(quarantine.join(" leading.tif"), b"unnamed").expect("non-portable");
     let found = boxed.report();
     assert!(!found.ok);
     assert_eq!(
         found.archive_issues,
         [ArchiveIssue::NonPortableEntry {
-            path_lossy: "bad\nname.tif".to_owned(),
+            path_lossy: " leading.tif".to_owned(),
         }]
     );
     assert!(found.quarantine_inventory.is_empty());
@@ -1443,9 +1443,10 @@ fn repair_validates_every_record_before_blessing_the_manifest() {
     let ledger = std::fs::read(boxed.ledger()).expect("ledger");
     assert!(matches!(
         repair_manifest(&boxed.root, None),
-        Err(CoreError::Contract(ContractError::FieldValueMismatch(
-            Field::PolygonPx
-        )))
+        Err(CoreError::Invariant(VerificationIssue {
+            record_id,
+            kind: IssueKind::InvalidContract(ContractError::FieldValueMismatch(Field::PolygonPx)),
+        })) if record_id.as_str() == "geom_p1_rev1"
     ));
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
     assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
@@ -1860,6 +1861,45 @@ fn logical_invalidity_in_an_existing_ledger_fails_reads_fast() {
             .iter()
             .any(|issue| issue.kind == IssueKind::DuplicateId),
         "{found:?}"
+    );
+}
+
+#[test]
+fn an_invalid_contract_in_an_existing_ledger_names_its_record_on_every_read() {
+    let boxed = WorkedBox::seeded("audited-invalid-contract");
+    let mut value = record_value(
+        &LedgerRecord::from_json(&geometry("geom_p1_rev9", 9, "item_P1", &boxed.front_sha))
+            .expect("geometry"),
+    );
+    value["front_region"]["polygon_px"] = serde_json::json!([[1.0, 1.0]]);
+    boxed.seal(LedgerRecord::from_json(&value.to_string()).expect("geometry"));
+    for outcome in [
+        status(&boxed.root).map(|_| ()),
+        entries(&boxed.root).map(|_| ()),
+        append_record(
+            &boxed.root,
+            &geometry("geom_after_invalid", 1, "item_after", &boxed.front_sha),
+        ),
+    ] {
+        assert!(
+            matches!(
+                &outcome,
+                Err(CoreError::Invariant(VerificationIssue {
+                    record_id,
+                    kind: IssueKind::InvalidContract(ContractError::FieldValueMismatch(
+                        Field::PolygonPx
+                    )),
+                })) if record_id.as_str() == "geom_p1_rev9"
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(
+        boxed.report().issues.iter().any(|issue| {
+            issue.record_id.as_str() == "geom_p1_rev9"
+                && matches!(issue.kind, IssueKind::InvalidContract(_))
+        }),
+        "verify must name the same record"
     );
 }
 
@@ -2918,6 +2958,75 @@ fn an_unreferenced_symlink_is_refused_without_following_or_mutating() {
     assert!(!boxed.root.join("archive/quarantine").exists());
 }
 
+#[cfg(unix)]
+fn refuses_symlinked_bookkeeping(outcome: Result<(), CoreError>, name: &str) {
+    let found = match &outcome {
+        Err(CoreError::Archive(ArchiveIssue::UnexpectedEntry { path })) => path.clone(),
+        other => panic!("{name}: expected an unexpected entry, found {other:?}"),
+    };
+    assert_eq!(found, path(name), "{name}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_bookkeeping_files_are_refused_without_following_or_mutating() {
+    use std::os::unix::fs::symlink;
+
+    for (name, external_name) in [
+        ("ledger.jsonl", "external-ledger.jsonl"),
+        ("manifest.json", "external-manifest.json"),
+    ] {
+        let boxed = WorkedBox::seeded(&format!("bookkeeping-symlink-{name}"));
+        let ledger = std::fs::read(boxed.ledger()).expect("ledger");
+        let manifest = std::fs::read(boxed.manifest()).expect("manifest");
+        let external = boxed.root.join(external_name);
+        let live = match name {
+            "ledger.jsonl" => boxed.ledger(),
+            _ => boxed.manifest(),
+        };
+        std::fs::write(&external, std::fs::read(&live).expect("live bytes")).expect("external");
+        std::fs::remove_file(&live).expect("remove bookkeeping file");
+        symlink(&external, &live).expect("bookkeeping symlink");
+
+        refuses_symlinked_bookkeeping(status(&boxed.root).map(|_| ()), name);
+        refuses_symlinked_bookkeeping(entries(&boxed.root).map(|_| ()), name);
+        refuses_symlinked_bookkeeping(
+            ingest_file(
+                &boxed.root,
+                ingest(&boxed.root, "linked-in.tif", b"linked-bytes", "cap_linked"),
+            )
+            .map(|_| ()),
+            name,
+        );
+        refuses_symlinked_bookkeeping(
+            append(
+                &boxed.root,
+                evaluation_record("eval_linked"),
+                &[Attachment::new(
+                    SidecarDir::Preview,
+                    platenpus_fixtures::sidecar_source(&boxed.root, "linked.jpg", b"linked"),
+                )],
+            )
+            .map(|_| ()),
+            name,
+        );
+        refuses_symlinked_bookkeeping(verify(&boxed.root, None).map(|_| ()), name);
+        assert!(std::fs::read_to_string(&external).is_ok(), "{name}");
+        assert!(
+            std::fs::symlink_metadata(&live)
+                .expect("bookkeeping link")
+                .file_type()
+                .is_symlink(),
+            "{name}"
+        );
+        if name == "ledger.jsonl" {
+            assert_eq!(std::fs::read(&external).expect("external"), ledger);
+        } else {
+            assert_eq!(std::fs::read(&external).expect("external"), manifest);
+        }
+    }
+}
+
 #[test]
 fn an_unparseable_linked_entry_under_a_one_behind_manifest_is_a_mismatch() {
     let boxed = WorkedBox::seeded("unparseable-behind");
@@ -3108,7 +3217,7 @@ fn a_sidecar_in_the_wrong_directory_is_refused_by_append_and_verify() {
 }
 
 #[cfg(unix)]
-struct ReadOnly(std::path::PathBuf, Option<std::path::PathBuf>);
+struct ReadOnly(std::path::PathBuf, std::path::PathBuf);
 
 #[cfg(unix)]
 impl ReadOnly {
@@ -3117,7 +3226,7 @@ impl ReadOnly {
         let lock = archive.join(".lock");
         set_mode(&lock, 0o444);
         set_mode(&archive, 0o555);
-        Self(archive, Some(lock))
+        Self(archive, lock)
     }
 }
 
@@ -3125,9 +3234,7 @@ impl ReadOnly {
 impl Drop for ReadOnly {
     fn drop(&mut self) {
         set_mode(&self.0, 0o755);
-        if let Some(lock) = &self.1 {
-            set_mode(lock, 0o644);
-        }
+        set_mode(&self.1, 0o644);
     }
 }
 

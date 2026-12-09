@@ -380,27 +380,29 @@ struct ManifestVersionProbe {
     format_version: u32,
 }
 
-pub fn read_manifest_state(root: &Path) -> ManifestState {
-    let bytes = match std::fs::read(fsx::manifest_path(root)) {
+pub fn read_manifest_state(root: &Path) -> Result<ManifestState, CoreError> {
+    let path = fsx::manifest_path(root);
+    fsx::require_regular(&path)?;
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return ManifestState::Missing;
+            return Ok(ManifestState::Missing);
         }
-        Err(source) => return ManifestState::Unreadable(UnreadableCause::of(&source)),
+        Err(source) => return Ok(ManifestState::Unreadable(UnreadableCause::of(&source))),
     };
     let probe: ManifestVersionProbe = match serde_json::from_slice(&bytes) {
         Ok(probe) => probe,
-        Err(_) => return ManifestState::Unreadable(UnreadableCause::InvalidJson),
+        Err(_) => return Ok(ManifestState::Unreadable(UnreadableCause::InvalidJson)),
     };
     if probe.format_version != MANIFEST_FORMAT_VERSION {
-        return ManifestState::UnsupportedVersion {
+        return Ok(ManifestState::UnsupportedVersion {
             found: probe.format_version,
             expected: MANIFEST_FORMAT_VERSION,
-        };
+        });
     }
     match serde_json::from_slice(&bytes) {
-        Ok(manifest) => ManifestState::Parsed(manifest),
-        Err(_) => ManifestState::Unreadable(UnreadableCause::InvalidJson),
+        Ok(manifest) => Ok(ManifestState::Parsed(manifest)),
+        Err(_) => Ok(ManifestState::Unreadable(UnreadableCause::InvalidJson)),
     }
 }
 
@@ -658,7 +660,7 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
     }
     Ok(Chain {
         lines,
-        manifest: read_manifest_state(root),
+        manifest: read_manifest_state(root)?,
         fragment,
     })
 }

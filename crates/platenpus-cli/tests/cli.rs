@@ -333,6 +333,38 @@ fn density_reports_the_exact_film_physics_formula() {
 }
 
 #[test]
+fn density_rejects_negative_transmittance_as_a_contract_error() {
+    let workspace = Workspace::new("density-negative");
+    let refused = workspace.fails_with(
+        &[
+            "density",
+            "--transmittance",
+            "-0.1",
+            "--base-transmittance",
+            "0.8",
+        ],
+        "contract",
+    );
+    assert_eq!(
+        refused["contract"]["error"], "invalid_transmittance",
+        "{refused}"
+    );
+    let refused = workspace.fails_with(
+        &[
+            "density",
+            "--transmittance",
+            "0.5",
+            "--base-transmittance",
+            "0.8",
+            "--epsilon",
+            "-1e-6",
+        ],
+        "contract",
+    );
+    assert_eq!(refused["contract"]["error"], "invalid_epsilon", "{refused}");
+}
+
+#[test]
 fn ingest_is_content_addressed_and_rejects_duplicates() {
     let workspace = Workspace::new("ingest");
     workspace.init();

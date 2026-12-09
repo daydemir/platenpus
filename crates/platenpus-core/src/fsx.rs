@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
 use crate::error::{AssetFault, AssetIssue, UnreadableCause};
+use crate::verify::ArchiveIssue;
 
 pub const ARCHIVE_DIR: &str = "archive";
 pub const QUARANTINE_DIR: &str = "quarantine";
@@ -79,6 +80,17 @@ pub fn lock_path(root: &Path) -> PathBuf {
 
 pub fn hash_bytes(bytes: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(Sha256::digest(bytes).into())
+}
+
+pub fn require_regular(path: &Path) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(CoreError::Archive(ArchiveIssue::UnexpectedEntry {
+            path: RelativeAssetPath::new(file_name_str(path)?).map_err(CoreError::Contract)?,
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CoreError::io(path, source)),
+    }
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
@@ -263,12 +275,57 @@ fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
     loop {
         let candidate = dir.join(suffixed(name, index)?);
         index += 1;
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
         match fs::hard_link(temp, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                match copy_publish(temp, &candidate)? {
+                    Some(published) => return Ok(published),
+                    None => continue,
+                }
+            }
             Err(source) => return Err(CoreError::io(&candidate, source)),
         }
     }
+}
+
+fn copy_publish(temp: &Path, candidate: &Path) -> Result<Option<PathBuf>, CoreError> {
+    let mut output = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(source) => return Err(CoreError::io(candidate, source)),
+    };
+    match copy_stream(temp, &mut output, candidate) {
+        Ok(()) => Ok(Some(candidate.to_path_buf())),
+        Err(error) => {
+            drop(output);
+            discard(candidate);
+            Err(error)
+        }
+    }
+}
+
+fn copy_stream(temp: &Path, output: &mut File, candidate: &Path) -> Result<(), CoreError> {
+    let mut input = BufReader::new(File::open(temp).map_err(|source| CoreError::io(temp, source))?);
+    digest(
+        &mut input,
+        |source| CoreError::io(temp, source),
+        |chunk| {
+            output
+                .write_all(chunk)
+                .map_err(|source| CoreError::io(candidate, source))
+        },
+    )?;
+    output
+        .sync_all()
+        .map_err(|source| CoreError::io(candidate, source))
 }
 
 fn stage_into_quarantine(
@@ -281,8 +338,8 @@ fn stage_into_quarantine(
     let sealed = seal_temp(temp, digest).and_then(|()| publish(dir, temp, name));
     match sealed {
         Ok(candidate) => {
-            discard(temp);
             set_read_only(&candidate, true)?;
+            discard(temp);
             sync_dir(dir)?;
             Ok(candidate)
         }
@@ -451,9 +508,9 @@ impl StagedBytes {
 
     fn seal_into_place(mut self) -> Result<(), CoreError> {
         seal(&self.temp, &self.digest, &self.relative)?;
+        set_read_only(&self.temp, true)?;
         fs::rename(&self.temp, &self.destination)
             .map_err(|source| CoreError::io(&self.destination, source))?;
-        set_read_only(&self.destination, true)?;
         self.installed = true;
         sync_dir(parent_of(&self.destination)?)?;
         Ok(())
@@ -523,6 +580,7 @@ pub fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
 }
 
 pub fn append_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    require_regular(path)?;
     let parent = parent_of(path)?;
     ensure_dir(parent)?;
     let mut file = OpenOptions::new()
@@ -538,6 +596,7 @@ pub fn append_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 }
 
 pub fn truncate_file(path: &Path, length: u64) -> Result<(), CoreError> {
+    require_regular(path)?;
     let parent = parent_of(path)?;
     let file = OpenOptions::new()
         .write(true)
@@ -551,10 +610,12 @@ pub fn truncate_file(path: &Path, length: u64) -> Result<(), CoreError> {
 }
 
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
+    require_regular(path)?;
     fs::read(path).map_err(|source| CoreError::io(path, source))
 }
 
 pub fn read_tail(path: &Path, byte_offset: u64) -> Result<Vec<u8>, CoreError> {
+    require_regular(path)?;
     let mut file = File::open(path).map_err(|source| CoreError::io(path, source))?;
     let length = file
         .metadata()
@@ -933,6 +994,30 @@ mod tests {
         let matching = dir.join("matching");
         fs::write(&matching, b"expected").expect("matching");
         assert_eq!(asset_fault(&matching, &expected), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_publish_copies_independently_and_never_overwrites_a_squatter() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("copy-publish");
+        let temp = dir.join(".orphan.tif.4242.0.tmp");
+        fs::write(&temp, b"published bytes").expect("temp");
+        let candidate = dir.join("orphan.tif");
+        let published = copy_publish(&temp, &candidate)
+            .expect("copy publish")
+            .expect("candidate was free");
+        assert_eq!(published, candidate);
+        remove_file_clearing_readonly(&temp).expect("drop temp");
+        assert_eq!(
+            fs::read(&candidate).expect("published"),
+            b"published bytes",
+            "a copied publish must survive the temp going away"
+        );
+        let squatter = dir.join("squatter.tif");
+        fs::write(&squatter, b"resident").expect("squatter");
+        assert_eq!(copy_publish(&temp, &squatter).expect("squatted"), None);
+        assert_eq!(fs::read(&squatter).expect("squatter"), b"resident");
         let _ = fs::remove_dir_all(&dir);
     }
 
