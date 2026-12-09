@@ -53,6 +53,7 @@ pub enum Field {
     ChannelOrder,
     ChannelPlanes,
     AcquisitionKind,
+    PassIndex,
     ActualSettings,
     ActualSettingsIrVerifiedNonSynthetic,
     EffectiveBitDepth,
@@ -113,6 +114,7 @@ impl Field {
             Self::ChannelOrder => "channel_order",
             Self::ChannelPlanes => "channel_planes",
             Self::AcquisitionKind => "acquisition_kind",
+            Self::PassIndex => "pass_index",
             Self::ActualSettings => "actual_settings",
             Self::ActualSettingsIrVerifiedNonSynthetic => {
                 "actual_settings.ir_verified_non_synthetic"

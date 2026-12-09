@@ -56,7 +56,7 @@ Produced by: Tier 1–3 drivers & File Ingest → Consumed by: `climb-crop`, `cl
     "producer_version": { "type": "string" },
     "batch_id": { "type": "string" },
     "physical_side": { "enum": ["front", "back", "duplex_front", "duplex_back", "film_strip", "unknown"] },
-    "pass_index": { "type": "integer", "minimum": 1 },
+    "pass_index": { "type": ["integer", "null"], "minimum": 1 },
     "acquisition_kind": { "enum": ["direct_os", "vendor_assisted", "file_ingest"] },
     "device": {
       "type": "object",

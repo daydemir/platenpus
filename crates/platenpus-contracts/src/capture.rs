@@ -282,7 +282,7 @@ pub struct CaptureRecord {
     pub producer_version: ProducerVersion,
     pub batch_id: BatchId,
     pub physical_side: PhysicalSide,
-    pub pass_index: NonZeroU32,
+    pub pass_index: Option<NonZeroU32>,
     pub acquisition_kind: AcquisitionKind,
     pub device: Option<Device>,
     pub backend: Option<Backend>,
@@ -323,6 +323,9 @@ impl CaptureRecord {
         }
         if file_ingest && self.actual_settings.is_some() {
             return Err(ContractError::FieldValueMismatch(Field::ActualSettings));
+        }
+        if self.pass_index.is_some() == file_ingest {
+            return Err(ContractError::FieldValueMismatch(Field::PassIndex));
         }
         let transport_coherent = match file_ingest {
             true => {
@@ -431,7 +434,7 @@ mod tests {
             producer_version: ProducerVersion::new("test/1").expect("producer"),
             batch_id: BatchId::new("batch_unit").expect("batch"),
             physical_side: PhysicalSide::Front,
-            pass_index: NonZeroU32::MIN,
+            pass_index: Some(NonZeroU32::MIN),
             acquisition_kind: AcquisitionKind::DirectOs,
             device: Some(Device {
                 manufacturer: text("Epson"),
@@ -477,6 +480,7 @@ mod tests {
     fn ingest() -> CaptureRecord {
         CaptureRecord {
             acquisition_kind: AcquisitionKind::FileIngest,
+            pass_index: None,
             device: None,
             backend: None,
             requested_settings: None,
@@ -513,6 +517,42 @@ mod tests {
         let mut value = serde_json::to_value(ingest()).expect("json");
         value["pass_index"] = serde_json::json!(0);
         assert!(serde_json::from_value::<CaptureRecord>(value).is_err());
+    }
+
+    #[test]
+    fn a_pass_index_belongs_only_to_measured_hardware_acquisition() {
+        let mut unmeasured = ingest();
+        unmeasured.pass_index = Some(NonZeroU32::MIN);
+        assert_eq!(
+            unmeasured.validate(),
+            Err(ContractError::FieldValueMismatch(Field::PassIndex))
+        );
+        let mut unmeasured_json = serde_json::to_value(ingest()).expect("json");
+        unmeasured_json["pass_index"] = serde_json::json!(1);
+        assert_eq!(
+            serde_json::from_value::<CaptureRecord>(unmeasured_json)
+                .expect("decoded")
+                .validate(),
+            Err(ContractError::FieldValueMismatch(Field::PassIndex))
+        );
+
+        let mut hardware = hardware();
+        hardware.pass_index = None;
+        assert_eq!(
+            hardware.validate(),
+            Err(ContractError::FieldValueMismatch(Field::PassIndex))
+        );
+        assert_eq!(
+            hardware_with_pass(NonZeroU32::new(2).expect("pass")).validate(),
+            Ok(())
+        );
+    }
+
+    fn hardware_with_pass(pass_index: NonZeroU32) -> CaptureRecord {
+        CaptureRecord {
+            pass_index: Some(pass_index),
+            ..hardware()
+        }
     }
 
     #[test]

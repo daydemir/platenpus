@@ -185,15 +185,6 @@ pub fn captured(receipt: &SealedReceipt) -> CaptureRecord {
 }
 
 pub fn capture_value(id: &str, path: &str, sha: &Sha256Digest) -> serde_json::Value {
-    capture_with(id, path, sha, None)
-}
-
-pub fn capture_with(
-    id: &str,
-    path: &str,
-    sha: &Sha256Digest,
-    profile: Option<(&str, &Sha256Digest)>,
-) -> serde_json::Value {
     let record = CaptureRecord {
         schema_version: platenpus_contracts::Contract::CaptureV1,
         id: RecordId::new(id).expect("id"),
@@ -201,7 +192,7 @@ pub fn capture_with(
         producer_version: ProducerVersion::new("platenpus-cli/0.1.0").expect("producer"),
         batch_id: BatchId::new("batch_ingest").expect("batch"),
         physical_side: PhysicalSide::Front,
-        pass_index: std::num::NonZeroU32::MIN,
+        pass_index: None,
         acquisition_kind: platenpus_contracts::AcquisitionKind::FileIngest,
         device: None,
         backend: None,
@@ -224,11 +215,7 @@ pub fn capture_with(
         completion_state: platenpus_contracts::CompletionState::Completed,
         captured_at_utc: timeline(),
     };
-    let mut value = serde_json::to_value(record).expect("capture json");
-    if let Some((path, sha)) = profile {
-        value["icc_profile_ref"] = serde_json::json!({ "path": path, "sha256": sha });
-    }
-    value
+    serde_json::to_value(record).expect("capture json")
 }
 
 pub fn asset_path(digest: &Sha256Digest) -> String {

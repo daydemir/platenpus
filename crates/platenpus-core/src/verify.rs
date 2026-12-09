@@ -1,6 +1,6 @@
 use platenpus_contracts::{
-    AssertionRecord, AssertionState, AssertionSubject, AttemptId, DestinationKind, FieldName,
-    ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
+    AssertionRecord, AssertionState, AssertionSubject, AssetDigestRef, AttemptId, DestinationKind,
+    FieldName, ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
     RelativeAssetPath, Revision, Sha256Digest, SideSelection,
 };
 use serde::Serialize;
@@ -122,6 +122,7 @@ pub struct VerificationReport {
     pub logical_items_checked: usize,
     pub archive_issues: Vec<ArchiveIssue>,
     pub issues: Vec<VerificationIssue>,
+    pub quarantine_inventory: Vec<AssetDigestRef>,
 }
 
 impl VerificationIssue {
@@ -187,10 +188,7 @@ pub(crate) struct LogicalAudit {
     renders: BTreeMap<LogicalItemId, Vec<Revision>>,
     assertions: BTreeMap<AssertionKey, Vec<Revision>>,
     exports: BTreeMap<ExportKey, Vec<Revision>>,
-    supersedes: Vec<(RecordId, AssertionKey, Revision)>,
     settled: BTreeSet<ExportKey>,
-    geometry_refs: Vec<(RecordId, LogicalItemId, Revision)>,
-    item_refs: Vec<(RecordId, LogicalItemId, ItemRevisionRefs)>,
     conflicts: Vec<(RecordId, RecordId)>,
     heads: HeadState,
 }
@@ -238,6 +236,14 @@ impl LogicalAudit {
                     field: assertion.field_name,
                     subject: assertion_subject(assertion),
                 };
+                if let Some(previous) = assertion.superseded_revision
+                    && !self.revises(&key, previous)
+                {
+                    issues.push(VerificationIssue::new(
+                        id.clone(),
+                        IssueKind::DanglingSupersedes { previous },
+                    ));
+                }
                 bump(
                     &mut self.assertions,
                     &assertion.id,
@@ -245,10 +251,6 @@ impl LogicalAudit {
                     assertion.revision,
                     &mut issues,
                 );
-                if let Some(previous) = assertion.superseded_revision {
-                    self.supersedes
-                        .push((assertion.id.clone(), key.clone(), previous));
-                }
                 self.conflicts.extend(
                     assertion
                         .conflicts_with_assertion_ids
@@ -266,6 +268,12 @@ impl LogicalAudit {
             }
             LedgerRecord::Render(render) => {
                 let item = render.logical_item_id.clone();
+                self.require_geometry(
+                    &id,
+                    &item,
+                    render.immutable_original_ref.item_geometry_revision,
+                    &mut issues,
+                );
                 bump(
                     &mut self.renders,
                     &render.id,
@@ -273,15 +281,11 @@ impl LogicalAudit {
                     render.revision,
                     &mut issues,
                 );
-                self.items.insert(item.clone());
-                self.geometry_refs.push((
-                    render.id.clone(),
-                    item,
-                    render.immutable_original_ref.item_geometry_revision,
-                ));
+                self.items.insert(item);
             }
             LedgerRecord::Export(receipt) => {
                 let item = receipt.logical_item_id.clone();
+                self.require_refs(&id, &item, &receipt.item_revision_refs, &mut issues);
                 let settled = ExportKey {
                     logical_item_id: item.clone(),
                     destination: receipt.destination.kind,
@@ -295,7 +299,7 @@ impl LogicalAudit {
                     receipt.revision,
                     &mut issues,
                 );
-                self.items.insert(item.clone());
+                self.items.insert(item);
                 if receipt.status.is_settled() && !self.settled.insert(settled.clone()) {
                     issues.push(VerificationIssue::new(
                         id.clone(),
@@ -304,8 +308,6 @@ impl LogicalAudit {
                         },
                     ));
                 }
-                self.item_refs
-                    .push((receipt.id.clone(), item, receipt.item_revision_refs.clone()));
                 keep_head(
                     &mut self.heads.receipts,
                     settled,
@@ -319,6 +321,64 @@ impl LogicalAudit {
             self.resolve(&id, reference, &mut issues);
         }
         issues
+    }
+
+    fn revises(&self, key: &AssertionKey, previous: Revision) -> bool {
+        self.assertions
+            .get(key)
+            .is_some_and(|trace| trace.contains(&previous))
+    }
+
+    fn require_geometry(
+        &self,
+        id: &RecordId,
+        item: &LogicalItemId,
+        revision: Revision,
+        issues: &mut Vec<VerificationIssue>,
+    ) {
+        if self
+            .geometries
+            .get(item)
+            .is_some_and(|trace| trace.contains(&revision))
+        {
+            return;
+        }
+        issues.push(VerificationIssue::new(
+            id.clone(),
+            IssueKind::DanglingGeometryRevision { revision },
+        ));
+    }
+
+    fn require_refs(
+        &self,
+        id: &RecordId,
+        item: &LogicalItemId,
+        refs: &ItemRevisionRefs,
+        issues: &mut Vec<VerificationIssue>,
+    ) {
+        self.require_geometry(id, item, refs.geometry_rev, issues);
+        if !self
+            .renders
+            .get(item)
+            .is_some_and(|trace| trace.contains(&refs.render_rev))
+        {
+            issues.push(VerificationIssue::new(
+                id.clone(),
+                IssueKind::DanglingRenderRevision {
+                    revision: refs.render_rev,
+                },
+            ));
+        }
+        for revision in &refs.assertion_revs {
+            if !self.assertion_revision(item, revision) {
+                issues.push(VerificationIssue::new(
+                    id.clone(),
+                    IssueKind::DanglingAssertionRevision {
+                        revision: *revision,
+                    },
+                ));
+            }
+        }
     }
 
     fn resolve(
@@ -354,84 +414,7 @@ impl LogicalAudit {
     }
 
     pub(crate) fn final_issues(&self) -> Vec<VerificationIssue> {
-        let mut issues = self.dangling_supersedes();
-        issues.extend(self.dangling_references());
-        issues.extend(self.dangling_conflicts());
-        issues
-    }
-
-    fn dangling_supersedes(&self) -> Vec<VerificationIssue> {
-        self.supersedes
-            .iter()
-            .filter(|(_, key, previous)| {
-                !self
-                    .assertions
-                    .get(key)
-                    .is_some_and(|trace| trace.contains(previous))
-            })
-            .map(|(id, _, previous)| {
-                VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::DanglingSupersedes {
-                        previous: *previous,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn dangling_references(&self) -> Vec<VerificationIssue> {
-        let geometry_missing = |item: &LogicalItemId, revision: &Revision| {
-            !self
-                .geometries
-                .get(item)
-                .is_some_and(|trace| trace.contains(revision))
-        };
-        let mut issues = Vec::new();
-        for (id, item, revision) in &self.geometry_refs {
-            if geometry_missing(item, revision) {
-                issues.push(VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::DanglingGeometryRevision {
-                        revision: *revision,
-                    },
-                ));
-            }
-        }
-        for (id, item, refs) in &self.item_refs {
-            if geometry_missing(item, &refs.geometry_rev) {
-                issues.push(VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::DanglingGeometryRevision {
-                        revision: refs.geometry_rev,
-                    },
-                ));
-            }
-            let render_missing = !self
-                .renders
-                .get(item)
-                .is_some_and(|trace| trace.contains(&refs.render_rev));
-            if render_missing {
-                issues.push(VerificationIssue::new(
-                    id.clone(),
-                    IssueKind::DanglingRenderRevision {
-                        revision: refs.render_rev,
-                    },
-                ));
-            }
-            for revision in &refs.assertion_revs {
-                let assertion_missing = !self.assertion_revision(item, revision);
-                if assertion_missing {
-                    issues.push(VerificationIssue::new(
-                        id.clone(),
-                        IssueKind::DanglingAssertionRevision {
-                            revision: *revision,
-                        },
-                    ));
-                }
-            }
-        }
-        issues
+        self.dangling_conflicts()
     }
 
     fn assertion_revision(&self, item: &LogicalItemId, revision: &Revision) -> bool {
@@ -528,42 +511,20 @@ fn assertion_subject(record: &AssertionRecord) -> AssertionSubjectKey {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Measurements {
-    pub head_entry_sha256: Option<Sha256Digest>,
-    pub record_count: usize,
-    pub anchored: bool,
-    pub records_checked: usize,
-    pub assets_checked: usize,
-    pub logical_items_checked: usize,
-}
-
-impl VerificationReport {
-    fn assemble(
-        measurements: Measurements,
-        archive_issues: Vec<ArchiveIssue>,
-        issues: Vec<VerificationIssue>,
-    ) -> Self {
-        Self {
-            ok: issues.is_empty() && archive_issues.is_empty(),
-            head_entry_sha256: measurements.head_entry_sha256,
-            record_count: measurements.record_count,
-            anchored: measurements.anchored,
-            records_checked: measurements.records_checked,
-            assets_checked: measurements.assets_checked,
-            logical_items_checked: measurements.logical_items_checked,
-            archive_issues,
-            issues,
-        }
-    }
-}
-
 pub(crate) fn ledger_missing() -> VerificationReport {
-    VerificationReport::assemble(
-        Measurements::default(),
-        vec![ArchiveIssue::LedgerMissing],
-        Vec::new(),
-    )
+    let archive_issues = vec![ArchiveIssue::LedgerMissing];
+    VerificationReport {
+        ok: archive_issues.is_empty(),
+        head_entry_sha256: None,
+        record_count: 0,
+        anchored: false,
+        records_checked: 0,
+        assets_checked: 0,
+        logical_items_checked: 0,
+        archive_issues,
+        issues: Vec::new(),
+        quarantine_inventory: Vec::new(),
+    }
 }
 
 pub(crate) fn verify(
@@ -609,18 +570,18 @@ pub(crate) fn verify(
             cause: UnreadableCause::of(&error),
         }),
     }
-    VerificationReport::assemble(
-        Measurements {
-            head_entry_sha256: valid_hashes.last().cloned(),
-            record_count: valid_hashes.len(),
-            anchored,
-            records_checked: records.len(),
-            assets_checked,
-            logical_items_checked: audit.item_count(),
-        },
+    VerificationReport {
+        ok: issues.is_empty() && archive_issues.is_empty(),
+        head_entry_sha256: valid_hashes.last().cloned(),
+        record_count: valid_hashes.len(),
+        anchored,
+        records_checked: records.len(),
+        assets_checked,
+        logical_items_checked: audit.item_count(),
         archive_issues,
         issues,
-    )
+        quarantine_inventory: quarantine_inventory(root),
+    }
 }
 
 pub(crate) fn referenced_paths<'a>(
@@ -731,6 +692,29 @@ pub(crate) fn stray_assets(
     walk_archive(&archive, &archive, references, &mut strays)?;
     strays.sort();
     Ok(strays.into_iter().map(ArchiveIssue::from).collect())
+}
+
+fn quarantine_inventory(root: &Path) -> Vec<AssetDigestRef> {
+    let directory = fsx::quarantine_dir(root);
+    let mut inventory: Vec<AssetDigestRef> = std::fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| quarantined(&entry.path()))
+        .collect();
+    inventory.sort_by(|left, right| left.path.cmp(&right.path));
+    inventory
+}
+
+fn quarantined(path: &Path) -> Option<AssetDigestRef> {
+    if !path.is_file() {
+        return None;
+    }
+    let name = fsx::file_name_str(path).ok()?;
+    Some(AssetDigestRef {
+        path: fsx::quarantine_relative(name).ok()?,
+        sha256: fsx::hash_file(path).ok()?,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

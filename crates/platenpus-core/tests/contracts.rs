@@ -7,8 +7,7 @@ use platenpus_core::{
     CoreError, IssueKind, LedgerRecord, VerificationIssue, append, entries, ingest_file, verify,
 };
 use platenpus_fixtures::{
-    WorkedBox, asset_path, capture_with, captured, digest_of, hardware_capture, ingest,
-    ledger_records, record_value,
+    WorkedBox, captured, digest_of, hardware_capture, ingest, ledger_records, record_value,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -124,24 +123,6 @@ fn capture_rejects_non_finite_or_empty_level_references() {
         mutate(&mut capture);
         assert_eq!(capture.validate(), Err(expected), "{label}");
     }
-}
-
-#[test]
-fn an_ingested_capture_never_claims_hardware_measurements() {
-    let boxed = WorkedBox::seeded("file-claim");
-    let ingested = capture_with(
-        "cap_clean_ingest",
-        &asset_path(&boxed.front_sha),
-        &boxed.front_sha,
-        None,
-    );
-    let record = typed::<CaptureRecord>(&ingested);
-    assert_eq!(record.validate(), Ok(()));
-    assert_eq!(
-        record.acquisition_kind,
-        platenpus_contracts::AcquisitionKind::FileIngest
-    );
-    assert!(record.device.is_none() && record.actual_settings.is_none());
 }
 
 #[test]

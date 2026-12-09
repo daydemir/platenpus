@@ -1,4 +1,4 @@
-use platenpus_contracts::{RelativeAssetPath, Sha256Digest};
+use platenpus_contracts::{AssetDigestRef, RelativeAssetPath, Sha256Digest};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -271,7 +271,7 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreEr
     Ok(candidate)
 }
 
-pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreError> {
+pub fn move_new(root: &Path, source: &Path) -> Result<AssetDigestRef, CoreError> {
     let dir = quarantine_dir(root);
     ensure_dir(&dir)?;
     let name = file_name_str(source)?.to_owned();
@@ -284,15 +284,21 @@ pub fn move_new(root: &Path, source: &Path) -> Result<RelativeAssetPath, CoreErr
     let written = stream_hash(source, &destination, &mut output);
     drop(output);
     let finished = written
-        .and_then(|digest| seal(&destination, &digest, read_only, &relative))
-        .and_then(|()| sync_dir(&dir));
-    if let Err(error) = finished {
-        discard(&destination);
-        return Err(error);
-    }
+        .and_then(|digest| seal(&destination, &digest, read_only, &relative).map(|()| digest))
+        .and_then(|digest| sync_dir(&dir).map(|()| digest));
+    let digest = match finished {
+        Ok(digest) => digest,
+        Err(error) => {
+            discard(&destination);
+            return Err(error);
+        }
+    };
     remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
-    Ok(relative)
+    Ok(AssetDigestRef {
+        path: relative,
+        sha256: digest,
+    })
 }
 
 pub fn remove_file_clearing_readonly(path: &Path) -> Result<(), CoreError> {
@@ -388,6 +394,13 @@ impl StagedBytes {
                 Ok(())
             }
             Some(AssetFault::Missing) => self.seal_into_place(),
+            Some(fault) => Err(asset_error(&self.relative, fault)),
+        }
+    }
+
+    pub fn preflight(&self) -> Result<(), CoreError> {
+        match asset_fault(&self.destination, &self.digest) {
+            None | Some(AssetFault::Missing) => Ok(()),
             Some(fault) => Err(asset_error(&self.relative, fault)),
         }
     }
@@ -653,7 +666,13 @@ mod tests {
         let source = dir.join("ledger-tail.bin");
         fs::write(&source, b"tail-bytes").expect("source");
         let moved = move_new(&dir, &source).expect("move");
-        assert_eq!(moved, quarantine_relative("ledger-tail.bin").expect("path"));
+        assert_eq!(
+            moved,
+            AssetDigestRef {
+                path: quarantine_relative("ledger-tail.bin").expect("path"),
+                sha256: hash_bytes(b"tail-bytes"),
+            }
+        );
         let destination = quarantine_dir(&dir).join("ledger-tail.bin");
         assert_eq!(fs::read(&destination).expect("moved"), b"tail-bytes");
         assert!(!source.exists());
@@ -805,7 +824,13 @@ mod tests {
             fs::read(quarantine_dir(&dir).join("ledger-tail.bin")).expect("moved"),
             b"tail-bytes"
         );
-        assert_eq!(moved, quarantine_relative("ledger-tail.bin").expect("path"));
+        assert_eq!(
+            moved,
+            AssetDigestRef {
+                path: quarantine_relative("ledger-tail.bin").expect("path"),
+                sha256: hash_bytes(b"tail-bytes"),
+            }
+        );
         assert!(!source.exists());
         let _ = fs::remove_dir_all(&dir);
     }

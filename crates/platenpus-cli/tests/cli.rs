@@ -581,7 +581,7 @@ fn an_invalid_contract_entry_serializes_a_clean_verifier_report() {
         producer_version: ProducerVersion::new("platenpus-cli/0.1.0").expect("producer"),
         batch_id: platenpus_contracts::BatchId::new("batch_it").expect("batch"),
         physical_side: PhysicalSide::Front,
-        pass_index: std::num::NonZeroU32::MIN,
+        pass_index: None,
         acquisition_kind: platenpus_contracts::AcquisitionKind::FileIngest,
         device: None,
         backend: None,
@@ -739,7 +739,10 @@ fn repair_manifest_quarantines_an_orphan_and_refuses_a_stray_directory() {
     let repaired = workspace.repair();
     assert_eq!(
         repaired["quarantined_assets"],
-        json!(["quarantine/orphan_left_by_crash.tif"])
+        json!([{
+            "path": "quarantine/orphan_left_by_crash.tif",
+            "sha256": digest_of(b"unreferenced"),
+        }])
     );
     assert_eq!(repaired["ledger_action"]["kind"], "none");
     assert!(!orphan.exists());
@@ -749,6 +752,15 @@ fn repair_manifest_quarantines_an_orphan_and_refuses_a_stray_directory() {
         json!(workspace.head())
     );
     assert_eq!(count(&workspace.value(&["status"]), "capture_count"), 1);
+    let healed = workspace.value(&["verify"]);
+    assert_eq!(healed["ok"], Value::Bool(true), "{healed}");
+    assert_eq!(
+        healed["quarantine_inventory"],
+        json!([{
+            "path": "quarantine/orphan_left_by_crash.tif",
+            "sha256": digest_of(b"unreferenced"),
+        }])
+    );
     workspace.assert_ok();
 
     std::fs::create_dir_all(workspace.archive().join("scratch")).expect("scratch");
@@ -875,8 +887,21 @@ fn a_torn_multibyte_tail_repairs_without_utf8_errors() {
     assert_eq!(value["archive_issues"][0]["line"], json!(2));
     assert_eq!(value["archive_issues"][0]["byte_offset"], json!(offset));
 
-    workspace.repair();
-    workspace.assert_ok();
+    let repaired = workspace.repair();
+    assert_eq!(repaired["ledger_action"]["kind"], "truncated");
+    assert_eq!(
+        repaired["ledger_action"]["quarantined"]["sha256"],
+        json!(digest_of(&torn))
+    );
+    let healed = workspace.value(&["verify"]);
+    assert_eq!(healed["ok"], Value::Bool(true), "{healed}");
+    assert_eq!(
+        healed["quarantine_inventory"],
+        json!([{
+            "path": format!("quarantine/ledger-tail-{offset}.bin"),
+            "sha256": digest_of(&torn),
+        }])
+    );
     assert_eq!(workspace.raw_count(), 1);
 }
 
@@ -1263,4 +1288,49 @@ fn log_prints_every_verified_ledger_entry() {
     assert_eq!(entries[1]["record"], second["record"]);
     assert_eq!(entries[0]["record"]["id"], "cap_log_a");
     assert_eq!(entries[0]["prev_entry_sha256"], Value::Null);
+}
+
+fn seal_record(workspace: &Workspace, record: LedgerRecord) {
+    let entry = LedgerEntry::seal(Some(workspace.head()), record).expect("seal");
+    seal_into_root(&workspace.root, &entry);
+}
+
+#[test]
+fn log_status_and_append_fail_fast_on_a_logically_invalid_ledger() {
+    let workspace = Workspace::new("log-invalid");
+    workspace.init();
+    workspace.ingest("a.tif", b"log-invalid-a", "cap_log_invalid_a");
+    let record = geometry_record(
+        "geom_log_invalid",
+        1,
+        "item_log_invalid",
+        Fact::new("cap_log_invalid_a", &digest_of(b"log-invalid-a")),
+        None,
+    );
+    seal_record(&workspace, record.clone());
+    seal_record(&workspace, record);
+
+    for command in ["log", "status"] {
+        let value = workspace.fails_with(&[command], "invariant");
+        assert_eq!(
+            value["issue"]["record_id"], "geom_log_invalid",
+            "{command}: {value}"
+        );
+        assert_eq!(value["issue"]["kind"]["kind"], "duplicate_id", "{command}");
+    }
+    let appendable = workspace.record(
+        "append.json",
+        &record_value(&geometry_record(
+            "geom_log_appendable",
+            1,
+            "item_log_appendable",
+            Fact::new("cap_log_invalid_a", &digest_of(b"log-invalid-a")),
+            None,
+        )),
+    );
+    let refused = workspace.fails_with(&["append", "--record", &appendable], "invariant");
+    assert_eq!(
+        refused["issue"]["kind"]["kind"], "duplicate_id",
+        "{refused}"
+    );
 }

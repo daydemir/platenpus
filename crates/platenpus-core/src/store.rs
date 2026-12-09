@@ -6,7 +6,6 @@ use platenpus_contracts::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::ledger::{
@@ -69,7 +68,7 @@ pub enum LedgerRepair {
     Truncated {
         byte_offset: u64,
         bytes: u64,
-        quarantined_path: RelativeAssetPath,
+        quarantined: AssetDigestRef,
     },
     Terminated,
 }
@@ -78,7 +77,7 @@ pub enum LedgerRepair {
 pub struct RepairReceipt {
     pub manifest: ArchiveManifest,
     pub ledger_action: LedgerRepair,
-    pub quarantined_assets: Vec<RelativeAssetPath>,
+    pub quarantined_assets: Vec<AssetDigestRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +109,6 @@ pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
     reject_existing(root)?;
     let _lock = fsx::ArchiveLock::create_for_init(root)?;
     reject_existing(root)?;
-    fsx::ensure_dir(&fsx::archive_root(root))?;
     fsx::write_atomic(&fsx::ledger_path(root), b"")?;
     fsx::ensure_dir(&fsx::raw_dir(root))?;
     fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::default())?;
@@ -138,13 +136,12 @@ fn reject_existing(root: &Path) -> Result<(), CoreError> {
 pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
     require(root)?;
-    let chain = preflighted(root)?;
-    summarise(root, &chain)
+    let (chain, audit) = checked(root)?;
+    Ok(summarise(root, &chain, &audit))
 }
 
-fn summarise(root: &Path, chain: &Chain) -> Result<ArchiveSummary, CoreError> {
-    let audit = audited(chain.records())?;
-    Ok(ArchiveSummary {
+fn summarise(root: &Path, chain: &Chain, audit: &LogicalAudit) -> ArchiveSummary {
+    ArchiveSummary {
         archive_root: fsx::archive_root(root),
         head_entry_sha256: chain.valid_hashes().last().cloned(),
         capture_count: audit.capture_count(),
@@ -154,7 +151,7 @@ fn summarise(root: &Path, chain: &Chain) -> Result<ArchiveSummary, CoreError> {
         geometry_revisions_by_item: audit.geometry_revisions(),
         preserved_blank_backs: audit.preserved_blank_backs(),
         evaluation_runs: audit.evaluation_runs(),
-    })
+    }
 }
 
 fn audited<'a>(
@@ -176,20 +173,21 @@ fn fail_fast(issues: Vec<VerificationIssue>) -> Result<(), CoreError> {
     }
 }
 
-fn invariant(record_id: &platenpus_contracts::RecordId, kind: IssueKind) -> CoreError {
+fn invariant(record_id: &RecordId, kind: IssueKind) -> CoreError {
     CoreError::Invariant(VerificationIssue::new(record_id.clone(), kind))
 }
 
 pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
     let _lock = fsx::ArchiveLock::shared(root)?;
     require(root)?;
-    preflighted(root).map(|chain| chain.entries().cloned().collect())
+    checked(root).map(|(chain, _)| chain.entries().cloned().collect())
 }
 
-fn preflighted(root: &Path) -> Result<Chain, CoreError> {
+fn checked(root: &Path) -> Result<(Chain, LogicalAudit), CoreError> {
     let chain = read_chain(root)?;
     preflight(&chain)?;
-    Ok(chain)
+    let audit = audited(chain.records())?;
+    Ok((chain, audit))
 }
 
 fn locked(root: &Path) -> Result<fsx::ArchiveLock, CoreError> {
@@ -199,11 +197,14 @@ fn locked(root: &Path) -> Result<fsx::ArchiveLock, CoreError> {
     Ok(lock)
 }
 
-fn locked_and_preflighted(root: &Path) -> Result<(fsx::ArchiveLock, Chain, ChainAudit), CoreError> {
+fn locked_and_checked(
+    root: &Path,
+) -> Result<(fsx::ArchiveLock, Chain, ChainAudit, LogicalAudit), CoreError> {
     let lock = locked(root)?;
     let chain = read_chain(root)?;
     let audit = preflight(&chain)?;
-    Ok((lock, chain, audit))
+    let logical = audited(chain.records())?;
+    Ok((lock, chain, audit, logical))
 }
 
 fn preflight(chain: &Chain) -> Result<ChainAudit, CoreError> {
@@ -220,7 +221,7 @@ pub fn append(
     attachments: &[Attachment],
 ) -> Result<SealedReceipt, CoreError> {
     let record = record.validated().map_err(CoreError::Contract)?;
-    let (_lock, chain, audit) = locked_and_preflighted(root)?;
+    let (_lock, chain, audit, logical) = locked_and_checked(root)?;
     if let LedgerRecord::Capture(capture) = &record {
         return Err(invariant(
             &capture.id,
@@ -239,7 +240,8 @@ pub fn append(
     if let Some(receipt) = settled(root, &chain, &record)? {
         return Ok(receipt);
     }
-    admit(&chain, &record)?;
+    preflight_staged(&staged)?;
+    admit(&record, logical)?;
     for asset in staged {
         asset.install()?;
     }
@@ -303,10 +305,16 @@ fn settled(
     Ok(Some(SealedReceipt::seal(sequence, entry)))
 }
 
-fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
-    let mut audit = audited(chain.records())?;
+fn admit(record: &LedgerRecord, mut audit: LogicalAudit) -> Result<(), CoreError> {
     fail_fast(audit.observe(record))?;
     fail_fast(audit.final_issues())
+}
+
+fn preflight_staged(staged: &[StagedAsset]) -> Result<(), CoreError> {
+    for asset in staged {
+        asset.preflight()?;
+    }
+    Ok(())
 }
 
 fn check_assets(
@@ -426,7 +434,10 @@ fn truncate_to(root: &Path, byte_offset: u64) -> Result<LedgerRepair, CoreError>
     Ok(LedgerRepair::Truncated {
         byte_offset,
         bytes: tail.len() as u64,
-        quarantined_path: fsx::quarantine_relative(fsx::file_name_str(&written)?)?,
+        quarantined: AssetDigestRef {
+            path: fsx::quarantine_relative(fsx::file_name_str(&written)?)?,
+            sha256: fsx::hash_bytes(&tail),
+        },
     })
 }
 
@@ -440,7 +451,7 @@ fn assert_repaired(audit: &ChainAudit) -> Result<(), CoreError> {
 fn quarantine_orphans(
     root: &Path,
     found: &[ArchiveIssue],
-) -> Result<Vec<RelativeAssetPath>, CoreError> {
+) -> Result<Vec<AssetDigestRef>, CoreError> {
     let orphans: Vec<&RelativeAssetPath> = found
         .iter()
         .filter_map(|issue| match issue {
@@ -460,7 +471,7 @@ fn quarantine_orphans(
 }
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {
-    let (_lock, chain, audit) = locked_and_preflighted(root)?;
+    let (_lock, chain, audit, logical) = locked_and_checked(root)?;
     let rgb = stage(root, &request.source_path, fsx::AssetDir::Raw)?;
     let profile = request
         .icc_profile
@@ -477,8 +488,10 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
     if let Some(receipt) = settled(root, &chain, &pending)? {
         return Ok(receipt);
     }
-    admit(&chain, &pending)?;
-    for asset in [rgb].into_iter().chain(profile).chain(ir) {
+    let staged: Vec<StagedAsset> = [rgb].into_iter().chain(profile).chain(ir).collect();
+    preflight_staged(&staged)?;
+    admit(&pending, logical)?;
+    for asset in staged {
         asset.install()?;
     }
     commit_locked(root, &audit.hashes, pending)
@@ -501,6 +514,10 @@ impl StagedAsset {
 
     fn install(self) -> Result<(), CoreError> {
         self.staged.install()
+    }
+
+    fn preflight(&self) -> Result<(), CoreError> {
+        self.staged.preflight()
     }
 
     fn digest_ref(&self) -> AssetDigestRef {
@@ -542,7 +559,7 @@ fn capture_record(
         producer_version: request.producer_version.clone(),
         batch_id: request.batch_id.clone(),
         physical_side: request.side,
-        pass_index: NonZeroU32::MIN,
+        pass_index: None,
         acquisition_kind: AcquisitionKind::FileIngest,
         device: None,
         backend: None,

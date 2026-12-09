@@ -1,6 +1,7 @@
 use platenpus_contracts::{
-    AssertionState, ClimbName, ContractError, DestinationKind, Field, LogicalItemId, PlaneRole,
-    ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
+    AssertionState, AssetDigestRef, ClimbName, ContractError, DestinationKind, Field,
+    LogicalItemId, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit,
+    Sha256Digest,
 };
 use platenpus_core::{
     ArchiveIssue, AssetFault, Attachment, CoreError, IssueKind, LedgerEntry, LedgerRecord,
@@ -42,6 +43,15 @@ fn digest(seed: &str) -> Sha256Digest {
 
 fn report(root: &Path) -> VerificationReport {
     verify(root, None).expect("verify")
+}
+
+fn seal_all(boxed: &WorkedBox, records: impl IntoIterator<Item = LedgerRecord>) {
+    let mut previous = known_anchor(&boxed.root);
+    for record in records {
+        let entry = LedgerEntry::seal(Some(previous), record).expect("seal");
+        previous = entry.entry_sha256().clone();
+        boxed.sealed(&entry);
+    }
 }
 
 fn entry_count(root: &Path) -> usize {
@@ -272,10 +282,20 @@ fn orphan_assets_are_reported_then_quarantined() {
     .expect("sidecar");
     let repaired = boxed.repair().expect("repair");
     assert_eq!(
-        repaired.quarantined_assets,
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| (asset.path.clone(), asset.sha256.clone()))
+            .collect::<Vec<_>>(),
         [
-            path("quarantine/stale_sidecar"),
-            path("quarantine/decafbad.tif"),
+            (
+                path("quarantine/stale_sidecar"),
+                digest_of(b"never referenced"),
+            ),
+            (
+                path("quarantine/decafbad.tif"),
+                digest_of(b"never referenced"),
+            ),
         ]
     );
     assert!(boxed.report().ok);
@@ -385,12 +405,15 @@ fn a_torn_ledger_tail_is_detected_then_truncated_into_quarantine() {
         let before = std::fs::read(boxed.ledger()).expect("ledger");
         let byte_offset = before.len() as u64;
         let mut text = before.clone();
-        if tail.is_empty() {
-            text.extend_from_slice(&[0u8; 64]);
-            text.push(b'\n');
-        } else {
-            text.extend_from_slice(tail);
-        }
+        let quarantined_tail = match tail.is_empty() {
+            true => [0u8; 64]
+                .iter()
+                .copied()
+                .chain(b"\n".iter().copied())
+                .collect(),
+            false => tail.to_vec(),
+        };
+        text.extend_from_slice(&quarantined_tail);
         std::fs::write(boxed.ledger(), &text).expect("torn");
         let found = boxed.report();
         assert_eq!(
@@ -412,7 +435,10 @@ fn a_torn_ledger_tail_is_detected_then_truncated_into_quarantine() {
             LedgerRepair::Truncated {
                 byte_offset,
                 bytes: expected_len,
-                quarantined_path: path(&format!("quarantine/ledger-tail-{byte_offset}.bin")),
+                quarantined: AssetDigestRef {
+                    path: path(&format!("quarantine/ledger-tail-{byte_offset}.bin")),
+                    sha256: digest_of(&quarantined_tail),
+                },
             },
             "{label}"
         );
@@ -1126,7 +1152,18 @@ fn quarantine_filenames_never_overwrite() {
     let second = repair_manifest(&boxed.root, None).expect("second repair");
     assert_eq!(first.quarantined_assets.len(), 1);
     assert_eq!(second.quarantined_assets.len(), 1);
-    assert_ne!(first.quarantined_assets[0], second.quarantined_assets[0]);
+    assert_ne!(
+        first.quarantined_assets[0].path,
+        second.quarantined_assets[0].path
+    );
+    assert_eq!(
+        first.quarantined_assets[0].sha256,
+        digest_of(b"first-unreferenced")
+    );
+    assert_eq!(
+        second.quarantined_assets[0].sha256,
+        digest_of(b"second-unreferenced")
+    );
     let quarantine = boxed.root.join("archive/quarantine");
     assert_eq!(
         std::fs::read(quarantine.join("orphan.tif")).expect("first"),
@@ -1140,7 +1177,7 @@ fn quarantine_filenames_never_overwrite() {
 }
 
 #[test]
-fn quarantine_contents_are_never_audited_as_orphans() {
+fn quarantine_contents_are_never_audited_as_orphans_but_are_inventoried() {
     let boxed = WorkedBox::seeded("quarantine-ignored");
     std::fs::create_dir_all(boxed.root.join("archive/quarantine")).expect("quarantine");
     std::fs::write(
@@ -1148,7 +1185,15 @@ fn quarantine_contents_are_never_audited_as_orphans() {
         b"already quarantined",
     )
     .expect("quarantined file");
-    assert!(boxed.report().ok);
+    let found = boxed.report();
+    assert!(found.ok);
+    assert_eq!(
+        found.quarantine_inventory,
+        [AssetDigestRef {
+            path: path("quarantine/old_orphan.tif"),
+            sha256: digest_of(b"already quarantined"),
+        }]
+    );
     assert!(
         boxed
             .repair()
@@ -1559,6 +1604,13 @@ fn logical_invalidity_in_an_existing_ledger_fails_reads_fast() {
     );
     assert!(matches!(
         status(&boxed.root),
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::DuplicateId,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        entries(&boxed.root),
         Err(CoreError::Invariant(VerificationIssue {
             kind: IssueKind::DuplicateId,
             ..
@@ -2089,14 +2141,16 @@ fn logical_audit_reports_duplicates_dangling_captures_and_hash_mismatches() {
     let boxed = WorkedBox::seeded("references-audit");
     let dangling = geometry("geom_p1_rev3", 3, "item_P1", &boxed.front_sha)
         .replace("cap_front_01", "cap_missing");
-    boxed.seal(LedgerRecord::from_json(&dangling).expect("geometry"));
-    boxed.seal(
-        LedgerRecord::from_json(&geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha))
-            .expect("geometry"),
-    );
     let wrong = digest("9");
-    boxed.seal(
-        LedgerRecord::from_json(&geometry("geom_p9_rev1", 1, "item_P9", &wrong)).expect("geometry"),
+    seal_all(
+        &boxed,
+        [
+            LedgerRecord::from_json(&dangling).expect("geometry"),
+            LedgerRecord::from_json(&geometry("geom_p2_rev2", 2, "item_P2", &boxed.front_sha))
+                .expect("geometry"),
+            LedgerRecord::from_json(&geometry("geom_p9_rev1", 1, "item_P9", &wrong))
+                .expect("geometry"),
+        ],
     );
     assert_eq!(
         boxed.report().issues,
@@ -2344,9 +2398,14 @@ fn a_ledger_write_failure_after_staging_leaves_a_quarantinable_orphan() {
 
     let repaired = boxed.repair().expect("repair");
     assert_eq!(
-        repaired.quarantined_assets,
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>(),
         [path(&format!("quarantine/{}", payload_digest.hex()))]
     );
+    assert_eq!(repaired.quarantined_assets[0].sha256, digest_of(payload));
     assert!(!boxed.root.join("archive").join(&orphan).exists());
     assert!(boxed.report().ok);
 }
@@ -2492,28 +2551,56 @@ fn same_pid_stale_temp_files_never_brick_writes() {
 }
 
 #[test]
-fn settled_capture_retry_with_a_different_pass_index_is_rejected() {
+fn a_sealed_measured_capture_never_settles_a_differing_file_retry() {
     let boxed = WorkedBox::seeded("settled-pass-index");
-    let mut capture = capture_value("cap_settled_pass", "raw/x", &boxed.front_sha);
-    capture["pass_index"] = serde_json::json!(2);
-    boxed.seal(LedgerRecord::from_json(&capture.to_string()).expect("capture"));
+    let hardware = serde_json::to_string(&platenpus_fixtures::hardware_capture()).expect("json");
+    let capture = hardware.replace("cap_hw", "cap_settled_pass");
+    boxed.seal(LedgerRecord::from_json(&capture).expect("capture"));
+    let shadow = platenpus_fixtures::ingest(
+        &boxed.root,
+        "cap_front_01.tif",
+        std::fs::read(boxed.raw(&boxed.front_sha))
+            .expect("front bytes")
+            .as_slice(),
+        "cap_settled_pass",
+    );
+    let mut differing_side = shadow.clone();
+    differing_side.side = platenpus_contracts::PhysicalSide::Back;
+    let mut differing_stamp = shadow;
+    differing_stamp.captured_at_utc =
+        platenpus_contracts::UtcTimestamp::parse("2026-12-09T09:00:00Z").expect("stamp");
+    for request in [differing_side, differing_stamp] {
+        assert!(matches!(
+            ingest_file(&boxed.root, request),
+            Err(CoreError::Invariant(VerificationIssue {
+                kind: IssueKind::DuplicateId,
+                ..
+            }))
+        ));
+    }
+}
+
+#[test]
+fn a_file_ingest_can_never_declare_a_pass_index() {
+    let boxed = WorkedBox::seeded("file-pass-index");
+    let mut capture = capture_value(
+        "cap_file_pass",
+        &asset_path(&boxed.front_sha),
+        &boxed.front_sha,
+    );
+    capture["pass_index"] = serde_json::json!(1);
     assert!(matches!(
-        ingest_file(
+        append(
             &boxed.root,
-            ingest(
-                &boxed.root,
-                "cap_front_01.tif",
-                std::fs::read(boxed.raw(&boxed.front_sha))
-                    .expect("front bytes")
-                    .as_slice(),
-                "cap_settled_pass",
-            )
+            LedgerRecord::from_json(&capture.to_string()).expect("capture"),
+            &[],
         ),
-        Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::DuplicateId,
-            ..
-        }))
+        Err(CoreError::Contract(ContractError::FieldValueMismatch(
+            Field::PassIndex
+        )))
     ));
+    assert_eq!(entry_count(&boxed.root), SEEDED);
+    assert!(boxed.report().ok);
 }
 
 #[cfg(unix)]
@@ -2694,8 +2781,8 @@ fn an_unpromising_name_never_hides_the_rest_of_the_stray_scan() {
     let boxed = WorkedBox::seeded("non-portable");
     let raw = boxed.root.join("archive/raw");
     std::fs::write(raw.join("orphan.tif"), b"orphan").expect("orphan");
-    #[cfg(unix)]
-    std::fs::write(raw.join("a:b"), b"colon").expect("non-portable entry");
+    std::fs::write(boxed.root.join("archive/ leading.tif"), b"leading space")
+        .expect("non-portable entry");
     let found = boxed.report();
     assert_eq!(
         found.archive_issues,
@@ -2703,9 +2790,8 @@ fn an_unpromising_name_never_hides_the_rest_of_the_stray_scan() {
             ArchiveIssue::OrphanAsset {
                 path: path("raw/orphan.tif"),
             },
-            #[cfg(unix)]
             ArchiveIssue::NonPortableEntry {
-                path_lossy: "raw/a:b".to_owned(),
+                path_lossy: " leading.tif".to_owned(),
             },
         ],
         "one unpromising name must never hide the rest of the scan"
@@ -2720,16 +2806,11 @@ fn an_unpromising_name_never_hides_the_rest_of_the_stray_scan() {
     );
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
     assert!(raw.join("orphan.tif").is_file());
-    #[cfg(unix)]
-    {
-        assert!(matches!(
-            repaired,
-            Err(CoreError::Archive(ArchiveIssue::NonPortableEntry { .. }))
-        ));
-        assert!(raw.join("a:b").is_file());
-    }
-    #[cfg(not(unix))]
-    assert!(repaired.is_ok());
+    assert!(matches!(
+        repaired,
+        Err(CoreError::Archive(ArchiveIssue::NonPortableEntry { .. }))
+    ));
+    assert!(boxed.root.join("archive/ leading.tif").is_file());
 }
 
 #[test]
@@ -2924,7 +3005,14 @@ fn a_quarantine_failure_is_recoverable_by_a_second_repair() {
     );
 
     let repaired = boxed.repair().expect("second repair converges");
-    assert_eq!(repaired.quarantined_assets, [path("quarantine/orphan.tif")]);
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>(),
+        [path("quarantine/orphan.tif")]
+    );
     assert!(!orphan.exists());
     assert!(boxed.report().ok);
 }
@@ -2992,7 +3080,10 @@ fn every_offset_repairs(label: &str, behind: bool) {
             false => LedgerRepair::Truncated {
                 byte_offset: offset,
                 bytes: cut as u64,
-                quarantined_path: path(&format!("quarantine/ledger-tail-{offset}.bin")),
+                quarantined: AssetDigestRef {
+                    path: path(&format!("quarantine/ledger-tail-{offset}.bin")),
+                    sha256: digest_of(&line[..cut]),
+                },
             },
         };
         assert_eq!(repaired.ledger_action, expected, "{label} offset {cut}");
@@ -3049,7 +3140,18 @@ fn a_read_only_orphan_is_quarantined_portably() {
     let repaired = boxed
         .repair()
         .expect("repair quarantines a read-only orphan");
-    assert_eq!(repaired.quarantined_assets, [path("quarantine/orphan.tif")]);
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>(),
+        [path("quarantine/orphan.tif")]
+    );
+    assert_eq!(
+        repaired.quarantined_assets[0].sha256,
+        digest_of(b"read-only-orphan-bytes")
+    );
     assert!(!orphan.exists());
     assert_eq!(
         std::fs::read(boxed.root.join("archive/quarantine/orphan.tif")).expect("quarantined"),
@@ -3188,5 +3290,130 @@ fn an_undecodable_linked_entry_never_counts_as_an_anchor() {
             |issue| matches!(issue, ArchiveIssue::UnparseableEntry { line } if *line == SEEDED + 1)
         ),
         "{found:?}"
+    );
+}
+
+#[test]
+fn a_squatted_second_destination_aborts_before_any_install() {
+    let boxed = WorkedBox::seeded("staged-preflight");
+    let profile =
+        platenpus_fixtures::sidecar_source(&boxed.root, "staged.icc", b"staged-profile-bytes");
+    let squatter = format!("profiles/{}", digest_of(b"staged-profile-bytes").hex());
+    std::fs::write(
+        boxed.root.join("archive").join(&squatter),
+        b"foreign bytes at the content address",
+    )
+    .expect("squatter");
+    let mut request = ingest(&boxed.root, "staged.tif", b"staged-rgb-bytes", "cap_staged");
+    request.icc_profile = Some(profile);
+    assert!(matches!(
+        ingest_file(&boxed.root, request),
+        Err(CoreError::Asset(platenpus_core::AssetIssue {
+            fault: AssetFault::HashMismatch { .. },
+            ..
+        }))
+    ));
+    assert!(
+        !boxed.raw(&digest_of(b"staged-rgb-bytes")).exists(),
+        "the first destination must never be installed when a later one is squatted"
+    );
+    assert_eq!(raw_count(&boxed.root), 2);
+    assert_eq!(entry_count(&boxed.root), SEEDED);
+    let refused = boxed.report();
+    assert!(refused.issues.is_empty(), "{refused:?}");
+    assert_eq!(
+        refused.archive_issues,
+        [ArchiveIssue::OrphanAsset {
+            path: path(&squatter),
+        }],
+        "the aborted ingest adds no orphan of its own"
+    );
+
+    let repaired = boxed.repair().expect("repair the squatter");
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| (asset.path.clone(), asset.sha256.clone()))
+            .collect::<Vec<_>>(),
+        [(
+            path(&format!(
+                "quarantine/{}",
+                digest_of(b"staged-profile-bytes").hex()
+            )),
+            digest_of(b"foreign bytes at the content address"),
+        )]
+    );
+    let found = boxed.report();
+    assert!(found.ok, "{found:?}");
+    assert_eq!(found.quarantine_inventory.len(), 1);
+    assert_eq!(
+        found.quarantine_inventory[0].sha256,
+        digest_of(b"foreign bytes at the content address")
+    );
+}
+
+#[test]
+fn a_causally_inverted_render_is_refused_and_reported() {
+    let boxed = WorkedBox::seeded("causal-inversion");
+    seal_all(
+        &boxed,
+        [
+            render_record(
+                "ren_inverted_rev1",
+                1,
+                "item_inverted",
+                "cap_front_01",
+                &boxed.front_sha,
+                1,
+            ),
+            geometry_record(
+                "geom_inverted_rev1",
+                1,
+                "item_inverted",
+                Fact::new("cap_front_01", &boxed.front_sha),
+                None,
+            ),
+        ],
+    );
+    let found = boxed.report();
+    assert_eq!(
+        found.issues,
+        [VerificationIssue::new(
+            id("ren_inverted_rev1"),
+            IssueKind::DanglingGeometryRevision {
+                revision: revision(1),
+            },
+        )]
+    );
+    assert!(!found.ok);
+    for result in [
+        status(&boxed.root).map(|_| ()),
+        entries(&boxed.root).map(|_| ()),
+        append_record(
+            &boxed.root,
+            &geometry(
+                "geom_after_inversion_rev1",
+                1,
+                "item_after",
+                &boxed.front_sha,
+            ),
+        ),
+    ] {
+        let denied = matches!(
+            result,
+            Err(CoreError::Invariant(VerificationIssue {
+                kind: IssueKind::DanglingGeometryRevision { .. },
+                ..
+            }))
+        );
+        assert!(denied, "a causally inverted ledger fails every reader");
+    }
+    assert_eq!(
+        std::fs::read_to_string(boxed.ledger())
+            .expect("ledger")
+            .lines()
+            .count(),
+        SEEDED + 2
     );
 }
