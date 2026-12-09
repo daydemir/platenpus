@@ -11,6 +11,7 @@ pub enum ErrorKind {
     AlreadyInitialized,
     DirtyArchive,
     CorruptAsset,
+    LockMissing,
     Archive,
     Invariant,
     UnknownContract,
@@ -31,6 +32,8 @@ pub enum CoreError {
     DirtyArchive(PathBuf),
     #[error("content-addressed asset bytes do not match their digest: {0}")]
     CorruptAsset(PathBuf),
+    #[error("archive is missing its lock file at {0}")]
+    LockMissing(PathBuf),
     #[error("archive integrity failure: {0}")]
     Archive(ArchiveIssue),
     #[error("record would break a verified archive invariant: {0}")]
@@ -70,6 +73,7 @@ impl CoreError {
             Self::AlreadyInitialized(_) => ErrorKind::AlreadyInitialized,
             Self::DirtyArchive(_) => ErrorKind::DirtyArchive,
             Self::CorruptAsset(_) => ErrorKind::CorruptAsset,
+            Self::LockMissing(_) => ErrorKind::LockMissing,
             Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,

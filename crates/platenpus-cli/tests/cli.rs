@@ -4,7 +4,7 @@ use platenpus_contracts::{
 use platenpus_core::{LedgerEntry, LedgerRecord};
 use platenpus_fixtures::{
     Fact, assertion_record, digest_of, evaluation_record, export_record, geometry_record,
-    record_value, render_record, sandbox, seal_into_root, tamper,
+    record_value, remove_asset, render_record, sandbox, seal_into_root, tamper,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -78,6 +78,17 @@ impl Workspace {
         std::fs::read_dir(self.archive().join("raw"))
             .expect("raw dir")
             .count()
+    }
+
+    fn staged_count(&self) -> usize {
+        ["profiles", "preview", "export_spool"]
+            .into_iter()
+            .map(|name| {
+                std::fs::read_dir(self.archive().join(name))
+                    .map(|listing| listing.count())
+                    .unwrap_or(0)
+            })
+            .sum()
     }
 
     fn ingest_args<'a>(&'a self, source: &'a str, capture_id: &'a str) -> Vec<&'a str> {
@@ -597,7 +608,7 @@ fn verify_anchor_catches_a_rollback_with_a_rewritten_manifest() {
         .as_str()
         .expect("path")
         .to_owned();
-    std::fs::remove_file(workspace.archive().join(&dropped)).expect("drop asset");
+    remove_asset(&workspace.archive().join(&dropped));
     let text = std::fs::read_to_string(workspace.ledger()).expect("ledger");
     let kept: Vec<&str> = text.lines().take(1).collect();
     std::fs::write(workspace.ledger(), format!("{}\n", kept.join("\n"))).expect("truncate");
@@ -672,7 +683,11 @@ fn append_drives_every_contract_record_through_the_cli() {
     let report = workspace.value(&["verify"]);
     assert_eq!(report["ok"], Value::Bool(true), "{report}");
     assert_eq!(report["records_checked"], json!(6));
+    assert_eq!(report["record_count"], json!(6));
+    assert_eq!(report["anchored"], Value::Bool(false));
+    assert_eq!(report["head_entry_sha256"], json!(workspace.head()));
     let summary = workspace.value(&["status"]);
+    assert_eq!(summary["head_entry_sha256"], json!(workspace.head()));
     assert_eq!(count(&summary, "capture_count"), 1);
     assert_eq!(count(&summary, "evaluation_runs"), 1);
     assert_eq!(summary["logical_item_ids"], json!(["item_append"]));
@@ -880,7 +895,7 @@ fn stage_places_a_sidecar_at_its_content_address_read_only() {
         "a staged sidecar is read-only"
     );
     assert_eq!(
-        workspace.value(&["stage", "--dir", "export-spool", "--file", &source])["path"],
+        workspace.value(&["stage", "--dir", "export_spool", "--file", &source])["path"],
         json!(format!("export_spool/{}.jpg", digest.hex()))
     );
     assert_eq!(
@@ -908,6 +923,43 @@ fn stage_places_a_sidecar_at_its_content_address_read_only() {
         &["stage", "--dir", "raw", "--file", &source],
         "invalid_arguments",
     );
+}
+
+#[test]
+fn stage_refuses_a_rolled_back_or_future_archive_without_writing_anything() {
+    for label in ["rollback", "future"] {
+        let workspace = Workspace::new(&format!("stage-{label}"));
+        workspace.init();
+        workspace.ingest("scan.tif", b"stage-preflight", "cap_stage_preflight");
+        workspace.ingest("scan.tif", b"stage-preflight-2", "cap_stage_preflight_two");
+        match label {
+            "rollback" => {
+                let text = std::fs::read_to_string(workspace.ledger()).expect("ledger");
+                let kept: Vec<&str> = text.lines().take(1).collect();
+                std::fs::write(workspace.ledger(), format!("{}\n", kept.join("\n")))
+                    .expect("rollback");
+            }
+            _ => std::fs::write(
+                workspace.manifest(),
+                json!({ "format_version": 2, "head_entry_sha256": null, "record_count": 0 })
+                    .to_string(),
+            )
+            .expect("future manifest"),
+        }
+        let before = workspace.staged_count();
+        let source = workspace.scan("sidecars", "preview.jpg", b"never-staged-bytes");
+        let refused = workspace.fails(&["stage", "--dir", "preview", "--file", &source]);
+        assert_eq!(refused["error_kind"], "archive", "{label}: {refused}");
+        assert!(
+            matches!(
+                refused["archive_issue"]["kind"].as_str(),
+                Some("manifest_mismatch" | "manifest_version_unsupported")
+            ),
+            "{label}: {refused}"
+        );
+        assert_eq!(workspace.staged_count(), before, "{label}");
+        assert_eq!(workspace.raw_count(), 2, "{label}");
+    }
 }
 
 #[test]

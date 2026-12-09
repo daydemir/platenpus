@@ -144,6 +144,9 @@ pub enum ArchiveIssue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerificationReport {
     pub ok: bool,
+    pub head_entry_sha256: Option<Sha256Digest>,
+    pub record_count: usize,
+    pub anchored: bool,
     pub records_checked: usize,
     pub assets_checked: usize,
     pub logical_items_checked: usize,
@@ -566,6 +569,9 @@ fn assertion_subject(record: &AssertionRecord) -> AssertionSubjectKey {
 pub(crate) fn ledger_missing() -> VerificationReport {
     VerificationReport {
         ok: false,
+        head_entry_sha256: None,
+        record_count: 0,
+        anchored: false,
         records_checked: 0,
         assets_checked: 0,
         logical_items_checked: 0,
@@ -581,12 +587,12 @@ pub(crate) fn verify(
 ) -> VerificationReport {
     let mut audit = LogicalAudit::default();
     let mut issues = Vec::new();
-    let mut archive_issues = chain.damage();
-    if let Some(issue) = chain.manifest_issue() {
-        archive_issues.push(issue);
-    }
+    let chain_audit = chain.audit();
+    let valid_hashes = chain.valid_hashes();
+    let mut archive_issues = chain_audit.issues();
+    let anchored = anchor.is_some();
     if let Some(anchor) = anchor
-        && !chain.valid_hashes().contains(&anchor)
+        && !valid_hashes.contains(&anchor)
     {
         archive_issues.push(ArchiveIssue::AnchorMissing { anchor });
     }
@@ -605,6 +611,8 @@ pub(crate) fn verify(
         issues.extend(checked.issues);
     }
     issues.extend(audit.final_issues());
+    let head_entry_sha256 = valid_hashes.last().cloned();
+    let record_count = valid_hashes.len();
     let scan = stray_assets(root, &referenced_paths(records.iter().copied()));
     let scan = match scan {
         Ok(scan) => scan,
@@ -614,6 +622,9 @@ pub(crate) fn verify(
             });
             return VerificationReport {
                 ok: false,
+                head_entry_sha256,
+                record_count,
+                anchored,
                 records_checked: records.len(),
                 assets_checked,
                 logical_items_checked: audit.item_count(),
@@ -645,6 +656,9 @@ pub(crate) fn verify(
     let ok = issues.is_empty() && archive_issues.is_empty();
     VerificationReport {
         ok,
+        head_entry_sha256,
+        record_count,
+        anchored,
         records_checked: records.len(),
         assets_checked,
         logical_items_checked: audit.item_count(),
@@ -733,11 +747,14 @@ struct CheckedAssets {
 fn checked_assets(root: &Path, record: &LedgerRecord) -> CheckedAssets {
     let record_id = record.id();
     let findings = asset_refs(record);
+    let addressed: Vec<_> = findings
+        .into_iter()
+        .filter(|(dir, path, sha256)| content_addressed(*dir, path, sha256))
+        .collect();
     CheckedAssets {
-        checked: findings.len(),
-        issues: findings
+        checked: addressed.len(),
+        issues: addressed
             .into_iter()
-            .filter(|(dir, path, sha256)| content_addressed(*dir, path, sha256))
             .filter_map(|(_, path, sha256)| digest_issue(root, &path, &sha256))
             .map(|kind| VerificationIssue::new(record_id.clone(), kind))
             .collect(),

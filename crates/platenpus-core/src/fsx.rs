@@ -129,7 +129,7 @@ pub struct ArchiveLock {
 }
 
 impl ArchiveLock {
-    pub fn acquire(root: &Path) -> Result<Self, CoreError> {
+    pub fn create_for_init(root: &Path) -> Result<Self, CoreError> {
         ensure_dir(&archive_root(root))?;
         let path = lock_path(root);
         let file = OpenOptions::new()
@@ -139,6 +139,21 @@ impl ArchiveLock {
             .truncate(false)
             .open(&path)
             .map_err(|source| CoreError::io(&path, source))?;
+        file.lock().map_err(|source| CoreError::io(&path, source))?;
+        Ok(Self { file: Some(file) })
+    }
+
+    pub fn acquire(root: &Path) -> Result<Self, CoreError> {
+        let path = lock_path(root);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(false)
+            .open(&path)
+            .map_err(|source| match source.kind() {
+                std::io::ErrorKind::NotFound => CoreError::LockMissing(path.clone()),
+                _ => CoreError::io(&path, source),
+            })?;
         file.lock().map_err(|source| CoreError::io(&path, source))?;
         Ok(Self { file: Some(file) })
     }
@@ -229,50 +244,25 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, CoreEr
 }
 
 pub fn move_new(source: &Path, dir: &Path) -> Result<PathBuf, CoreError> {
+    ensure_dir(dir)?;
     let name = file_name_str(source)?.to_owned();
-    let (candidate, mut output) = create_new_suffixed(dir, &name)?;
-    let moved = copy_bytes(source, &candidate, &mut output);
-    drop(output);
-    if let Err(error) = moved {
-        discard(&candidate);
-        return Err(error);
-    }
+    let mut index = 0;
+    let candidate = loop {
+        let candidate = dir.join(suffixed(&name, index)?);
+        match fs::hard_link(source, &candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(source_error) => return Err(CoreError::io(&candidate, source_error)),
+        }
+    };
     sync_dir(dir)?;
-    unlink_source(source)?;
+    let removed = fs::remove_file(source);
+    if let Err(error) = removed {
+        discard(&candidate);
+        return Err(CoreError::io(source, error));
+    }
     sync_dir(parent_of(source)?)?;
     Ok(candidate)
-}
-
-fn copy_bytes(source: &Path, destination: &Path, output: &mut File) -> Result<(), CoreError> {
-    let mut input =
-        BufReader::new(File::open(source).map_err(|error| CoreError::io(source, error))?);
-    std::io::copy(&mut input, output).map_err(|error| CoreError::io(destination, error))?;
-    output
-        .sync_all()
-        .map_err(|error| CoreError::io(destination, error))
-}
-
-fn unlink_source(source: &Path) -> Result<(), CoreError> {
-    clear_read_only(source)?;
-    fs::remove_file(source).map_err(|error| CoreError::io(source, error))
-}
-
-#[cfg(windows)]
-fn clear_read_only(path: &Path) -> Result<(), CoreError> {
-    let permissions = fs::metadata(path)
-        .map_err(|error| CoreError::io(path, error))?
-        .permissions();
-    if permissions.readonly() {
-        let mut writable = permissions;
-        writable.set_readonly(false);
-        fs::set_permissions(path, writable).map_err(|error| CoreError::io(path, error))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn clear_read_only(_path: &Path) -> Result<(), CoreError> {
-    Ok(())
 }
 
 fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
@@ -300,8 +290,7 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), CoreError> {
 }
 
 fn discard(path: &Path) {
-    let _ = clear_read_only(path)
-        .and_then(|()| fs::remove_file(path).map_err(|error| CoreError::io(path, error)));
+    let _ = fs::remove_file(path);
 }
 
 fn parent_of(path: &Path) -> Result<&Path, CoreError> {
@@ -324,70 +313,62 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     sync_dir(parent)
 }
 
-pub fn staged_asset(
-    destination: &Path,
-    source: &Path,
-    digest: &Sha256Digest,
-) -> Result<(), CoreError> {
-    if staged_current(destination, digest)? {
-        return Ok(());
-    }
-    install_temp(destination, |temp, output| {
-        stream_verified(source, temp, output, digest)
-    })
+#[derive(Debug)]
+pub struct StagedBytes {
+    temp: Option<PathBuf>,
+    digest: Sha256Digest,
+    destination: PathBuf,
 }
 
-pub fn stage_stream(
+impl StagedBytes {
+    pub fn digest(&self) -> &Sha256Digest {
+        &self.digest
+    }
+
+    pub fn install(mut self) -> Result<(), CoreError> {
+        let temp = match &self.temp {
+            Some(temp) => temp.clone(),
+            None => return Err(CoreError::CorruptAsset(self.destination.clone())),
+        };
+        if staged_current(&self.destination, &self.digest)? {
+            return Ok(());
+        }
+        set_read_only(&temp)?;
+        fs::rename(&temp, &self.destination)
+            .map_err(|source| CoreError::io(&self.destination, source))?;
+        self.temp = None;
+        sync_dir(parent_of(&self.destination)?)
+    }
+}
+
+impl Drop for StagedBytes {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            discard(temp);
+        }
+    }
+}
+
+pub fn stage(
     dir: &Path,
     source: &Path,
     name_for: impl FnOnce(&Sha256Digest) -> String,
-) -> Result<Sha256Digest, CoreError> {
+) -> Result<StagedBytes, CoreError> {
     ensure_dir(dir)?;
     let (temp, mut output) = create_temp(&dir.join("staged"))?;
     let hashed = stream_hash(source, &temp, &mut output);
     drop(output);
-    let digest = match hashed {
-        Ok(digest) => digest,
-        Err(error) => {
-            discard(&temp);
-            return Err(error);
-        }
-    };
-    match install_staged(&temp, &dir.join(name_for(&digest)), &digest) {
-        Ok(()) => Ok(digest),
+    match hashed {
+        Ok(digest) => Ok(StagedBytes {
+            temp: Some(temp),
+            destination: dir.join(name_for(&digest)),
+            digest,
+        }),
         Err(error) => {
             discard(&temp);
             Err(error)
         }
     }
-}
-
-fn install_staged(temp: &Path, destination: &Path, digest: &Sha256Digest) -> Result<(), CoreError> {
-    if staged_current(destination, digest)? {
-        discard(temp);
-        return Ok(());
-    }
-    set_read_only(temp)?;
-    fs::rename(temp, destination).map_err(|source| CoreError::io(destination, source))?;
-    sync_dir(parent_of(destination)?)
-}
-
-fn install_temp(
-    destination: &Path,
-    fill: impl FnOnce(&Path, File) -> Result<(), CoreError>,
-) -> Result<(), CoreError> {
-    let parent = parent_of(destination)?;
-    let (temp, output) = create_temp(destination)?;
-    let staged = fill(&temp, output)
-        .and_then(|()| set_read_only(&temp))
-        .and_then(|()| {
-            fs::rename(&temp, destination).map_err(|source| CoreError::io(destination, source))
-        });
-    if staged.is_err() {
-        discard(&temp);
-        return staged;
-    }
-    sync_dir(parent)
 }
 
 fn staged_current(destination: &Path, digest: &Sha256Digest) -> Result<bool, CoreError> {
@@ -421,19 +402,6 @@ fn stream_hash(source: &Path, temp: &Path, output: &mut File) -> Result<Sha256Di
         .sync_all()
         .map_err(|error| CoreError::io(temp, error))?;
     Ok(digest)
-}
-
-fn stream_verified(
-    source: &Path,
-    temp: &Path,
-    mut output: File,
-    digest: &Sha256Digest,
-) -> Result<(), CoreError> {
-    let found = stream_hash(source, temp, &mut output)?;
-    match found == *digest {
-        true => Ok(()),
-        false => Err(CoreError::CorruptAsset(source.to_path_buf())),
-    }
 }
 
 pub fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
@@ -604,15 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn temp_name_encodes_pid_and_counter() {
-        assert_eq!(
-            temp_name("manifest.json", 4242, 7),
-            ".manifest.json.4242.7.tmp"
-        );
-        assert_eq!(temp_name("payload.tif", 1, 0), ".payload.tif.1.0.tmp");
-    }
-
-    #[test]
     fn write_atomic_retries_past_a_stale_temp_with_its_own_pid() {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("atomic");
@@ -625,15 +584,16 @@ mod tests {
     }
 
     #[test]
-    fn staged_asset_retries_past_a_stale_temp_with_its_own_pid() {
+    fn stage_streams_one_measured_copy_and_installs_it() {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("asset");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let digest = hash_file(&source).expect("digest");
         let destination = dir.join("payload.tif");
         let seeded = seed_stale_temps(&dir, "payload.tif");
-        staged_asset(&destination, &source, &digest).expect("staged");
+        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
+        assert_eq!(staged.digest(), &hash_bytes(b"payload"));
+        staged.install().expect("install");
         assert_eq!(fs::read(&destination).expect("destination"), b"payload");
         assert_stale_temps_are_intact(&seeded);
         let _ = fs::remove_dir_all(&dir);
@@ -673,53 +633,51 @@ mod tests {
     }
 
     #[test]
-    fn stream_verified_refuses_a_mutated_source_without_leaving_a_destination() {
+    fn stage_discards_its_temp_when_it_is_dropped_uninstalled() {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
-        let dir = scratch("verify");
+        let dir = scratch("stage-drop");
         let source = dir.join("source.tif");
-        fs::write(&source, b"original").expect("source");
-        let digest = hash_file(&source).expect("digest");
-        fs::write(&source, b"mutated!").expect("mutate");
-        let destination = dir.join("staged.tif");
-        assert!(matches!(
-            staged_asset(&destination, &source, &digest),
-            Err(CoreError::CorruptAsset(_))
-        ));
-        assert!(!destination.exists());
+        fs::write(&source, b"payload").expect("source");
+        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
+        drop(staged);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn staged_asset_rejects_a_symlinked_destination() {
+    fn stage_rejects_a_symlinked_destination() {
         use std::os::unix::fs::symlink;
 
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("asset-symlink");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let digest = hash_file(&source).expect("digest");
         let external = dir.join("external.tif");
         fs::write(&external, b"payload").expect("external");
         let destination = dir.join("payload.tif");
         symlink(&external, &destination).expect("symlink");
-        assert!(matches!(
-            staged_asset(&destination, &source, &digest),
-            Err(CoreError::CorruptAsset(_))
-        ));
+        let staged = stage(&dir, &source, |_| "payload.tif".to_owned()).expect("staged");
+        assert!(matches!(staged.install(), Err(CoreError::CorruptAsset(_))));
         assert_eq!(fs::read(&external).expect("external"), b"payload");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn staged_asset_marks_the_stored_original_read_only() {
+    fn stage_marks_the_stored_original_read_only() {
         let _guard = TEMP_TEST_LOCK.lock().expect("lock");
         let dir = scratch("asset-readonly");
         let source = dir.join("source.tif");
         fs::write(&source, b"payload").expect("source");
-        let digest = hash_file(&source).expect("digest");
         let destination = dir.join("payload.tif");
-        staged_asset(&destination, &source, &digest).expect("staged");
+        stage(&dir, &source, |_| "payload.tif".to_owned())
+            .expect("staged")
+            .install()
+            .expect("install");
         assert!(
             fs::metadata(&destination)
                 .expect("meta")

@@ -540,8 +540,35 @@ pub fn record_value(record: &LedgerRecord) -> serde_json::Value {
 }
 
 pub fn tamper(path: &Path, bytes: &[u8]) {
-    set_mode(path, 0o644);
+    clear_readonly(path);
     std::fs::write(path, bytes).expect("tamper");
+}
+
+pub fn remove_asset(path: &Path) {
+    clear_readonly(path);
+    std::fs::remove_file(path).expect("remove asset");
+}
+
+pub fn clear_readonly(path: &Path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let permissions = metadata.permissions();
+    if !permissions.readonly() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+            .expect("clear readonly");
+    }
+    #[cfg(not(unix))]
+    {
+        let mut writable = permissions;
+        writable.set_readonly(false);
+        std::fs::set_permissions(path, writable).expect("clear readonly");
+    }
 }
 
 pub fn set_mode(path: &Path, mode: u32) {

@@ -152,10 +152,7 @@ pub(crate) enum PlaneMatcher {
 impl PlaneMatcher {
     pub(crate) const fn matches(self, role: PlaneRole) -> bool {
         match self {
-            Self::Primary => matches!(
-                role,
-                PlaneRole::Rgb | PlaneRole::Gray | PlaneRole::RawOriginal
-            ),
+            Self::Primary => role.is_primary(),
             Self::Ir => matches!(role, PlaneRole::Ir),
         }
     }
@@ -520,8 +517,22 @@ impl Chain {
         }
     }
 
-    pub fn manifest_issue(&self) -> Option<ArchiveIssue> {
+    pub fn audit(&self) -> ChainAudit {
         let hashes = self.hashes();
+        let damage = self.damage();
+        let manifest = self.manifest_issue(&hashes, &damage);
+        ChainAudit {
+            hashes,
+            damage,
+            manifest,
+        }
+    }
+
+    fn manifest_issue(
+        &self,
+        hashes: &[Sha256Digest],
+        damage: &[ArchiveIssue],
+    ) -> Option<ArchiveIssue> {
         match &self.manifest {
             ManifestState::Missing => Some(ArchiveIssue::ManifestMissing),
             ManifestState::Unreadable(cause) => {
@@ -533,9 +544,9 @@ impl Chain {
                     expected: *expected,
                 })
             }
-            ManifestState::Parsed(manifest) => match manifest.relation(&hashes) {
+            ManifestState::Parsed(manifest) => match manifest.relation(hashes) {
                 ManifestRelation::Current => None,
-                ManifestRelation::Behind if self.is_linked() => {
+                ManifestRelation::Behind if self.is_linked(damage) => {
                     Some(ArchiveIssue::ManifestBehindLedger {
                         manifest_seq: manifest.record_count,
                         ledger_seq: hashes.len(),
@@ -553,12 +564,32 @@ impl Chain {
         }
     }
 
-    fn is_linked(&self) -> bool {
-        !self
-            .damage()
+    fn is_linked(&self, damage: &[ArchiveIssue]) -> bool {
+        !damage
             .iter()
             .any(|issue| matches!(issue, ArchiveIssue::TornLedgerTail { .. }))
             && self.lines.iter().all(|line| line.linked)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainAudit {
+    pub hashes: Vec<Sha256Digest>,
+    pub damage: Vec<ArchiveIssue>,
+    pub manifest: Option<ArchiveIssue>,
+}
+
+impl ChainAudit {
+    pub fn first(&self) -> Option<&ArchiveIssue> {
+        self.damage.first().or(self.manifest.as_ref())
+    }
+
+    pub fn issues(&self) -> Vec<ArchiveIssue> {
+        self.damage
+            .iter()
+            .cloned()
+            .chain(self.manifest.iter().cloned())
+            .collect()
     }
 }
 

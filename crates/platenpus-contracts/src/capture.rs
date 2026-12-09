@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use crate::{
@@ -165,6 +166,12 @@ pub enum PlaneRole {
     Gray,
     Ir,
     RawOriginal,
+}
+
+impl PlaneRole {
+    pub const fn is_primary(self) -> bool {
+        matches!(self, Self::Rgb | Self::Gray | Self::RawOriginal)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +360,14 @@ impl CaptureRecord {
         }
         for plane in &self.channel_planes {
             plane.validate()?;
+        }
+        let roles = self
+            .channel_planes
+            .iter()
+            .map(|plane| plane.role)
+            .collect::<BTreeSet<_>>();
+        if roles.len() != self.channel_planes.len() || !roles.iter().any(|role| role.is_primary()) {
+            return Err(ContractError::FieldValueMismatch(Field::ChannelPlanes));
         }
         let declares_ir_plane = self
             .channel_planes
@@ -620,6 +635,42 @@ mod tests {
         );
 
         assert_eq!(ingest().validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_capture_always_carries_at_least_one_primary_plane() {
+        let mut ir_only = ingest();
+        ir_only.channel_planes = vec![plane(PlaneRole::Ir, ChannelOrder::Gray, 2)];
+        assert_eq!(
+            ir_only.validate(),
+            Err(ContractError::FieldValueMismatch(Field::ChannelPlanes))
+        );
+        for (role, channel_order) in [
+            (PlaneRole::Rgb, ChannelOrder::Rgb),
+            (PlaneRole::Gray, ChannelOrder::Gray),
+            (PlaneRole::RawOriginal, ChannelOrder::Unknown),
+        ] {
+            let mut primary = ingest();
+            primary.channel_planes = vec![plane(role, channel_order, 3)];
+            assert_eq!(primary.validate(), Ok(()), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_can_never_repeat_a_plane_role() {
+        let mut duplicated = ingest();
+        duplicated
+            .channel_planes
+            .push(plane(PlaneRole::RawOriginal, ChannelOrder::Unknown, 2));
+        assert_eq!(
+            duplicated.validate(),
+            Err(ContractError::FieldValueMismatch(Field::ChannelPlanes))
+        );
+        let mut paired = ingest();
+        paired
+            .channel_planes
+            .push(plane(PlaneRole::Ir, ChannelOrder::Gray, 2));
+        assert_eq!(paired.validate(), Ok(()));
     }
 
     #[test]

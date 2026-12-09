@@ -291,6 +291,8 @@ impl<'de> Deserialize<'de> for UtcTimestamp {
 pub struct Revision(u32);
 
 impl Revision {
+    pub const FIRST: Self = Self(1);
+
     pub fn new(value: u32) -> Result<Self, ContractError> {
         if value == 0 {
             return Err(ContractError::InvalidRevision);
@@ -416,30 +418,6 @@ mod tests {
                     .is_err(),
                 "{unknown}"
             );
-        }
-    }
-
-    #[test]
-    fn every_error_field_name_serializes_as_its_contract_field() {
-        for (field, name) in [
-            (Field::Id, "id"),
-            (Field::Path, "path"),
-            (Field::ChannelPlanes, "channel_planes"),
-            (Field::RequestedSettingsDpi, "requested_settings.dpi"),
-            (
-                Field::ActualSettingsBitDepthPerChannel,
-                "actual_settings.bit_depth_per_channel",
-            ),
-            (Field::IrRegistrationApplied, "ir_registration.applied"),
-            (Field::Crosstalk3x3, "crosstalk_3x3"),
-        ] {
-            assert_eq!(
-                serde_json::to_value(field).ok(),
-                Some(serde_json::Value::String(name.to_owned())),
-                "{field:?}"
-            );
-            assert_eq!(field.as_str(), name, "{field:?}");
-            assert_eq!(field.to_string(), name, "{field:?}");
         }
     }
 

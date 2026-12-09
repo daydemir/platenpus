@@ -81,7 +81,7 @@ enum Command {
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
     #[command(
-        about = "Recover a torn ledger tail, rebuild manifest.json and quarantine unreferenced raw files"
+        about = "Recover a torn ledger tail, rebuild manifest.json and quarantine unreferenced archive files"
     )]
     RepairManifest {
         #[arg(long, value_name = "SHA256")]

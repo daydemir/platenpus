@@ -315,7 +315,12 @@ mod tests {
             let built = record(field, value.clone());
             assert_eq!(built.subject.kind(), field.subject_kind(), "{field:?}");
             assert_eq!(built.validate(), Ok(()), "{field:?}");
-            for other in [caption(), date(), place("Bodrum", 37.03, 27.43, 250.0)] {
+            for other in [
+                caption(),
+                date(),
+                place("Bodrum", 37.03, 27.43, 250.0),
+                person(),
+            ] {
                 if core::mem::discriminant(&other) == core::mem::discriminant(&value) {
                     continue;
                 }

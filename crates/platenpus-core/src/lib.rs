@@ -8,7 +8,6 @@ mod store;
 mod verify;
 
 pub use error::{CoreError, ErrorKind};
-pub use fsx::AssetDir;
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
     ArchiveSummary, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt, SidecarDir, append,

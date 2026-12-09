@@ -3,15 +3,15 @@ use platenpus_contracts::{
     ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
-    ArchiveIssue, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair, VerificationIssue,
-    VerificationReport, append, entries, ingest_file, init, records, repair_manifest, status,
-    verify,
+    ArchiveIssue, CoreError, IssueKind, LedgerEntry, LedgerRecord, LedgerRepair, SidecarDir,
+    VerificationIssue, VerificationReport, append, entries, ingest_file, init, records,
+    repair_manifest, stage_sidecar, status, verify,
 };
 use platenpus_fixtures::{
     Fact, WorkedBox, archive_kinds, asset_path, capture_value, captured, digest_of,
     evaluation_record, export_record, geometry, geometry_record, ingest, kinds, known_anchor,
-    record_value, render_record, rewrite_ledger, sandbox, set_mode, stored_manifest, tamper,
-    write_manifest,
+    record_value, remove_asset, render_record, rewrite_ledger, sandbox, set_mode, stored_manifest,
+    tamper, write_manifest,
 };
 use std::path::{Path, PathBuf};
 
@@ -103,9 +103,16 @@ fn worked_box_verifies_and_round_trips_every_record() {
     let found = boxed.report();
     assert!(found.ok, "{found:?}");
     assert_eq!(found.records_checked, SEEDED);
+    assert_eq!(found.record_count, SEEDED);
+    assert_eq!(
+        found.head_entry_sha256.as_ref(),
+        boxed.entries().last().map(LedgerEntry::entry_sha256)
+    );
+    assert!(!found.anchored);
     assert_eq!(found.assets_checked, 7);
     assert_eq!(found.logical_items_checked, 3);
     assert!(found.issues.is_empty() && found.archive_issues.is_empty());
+    assert_eq!(boxed.summary().head_entry_sha256, found.head_entry_sha256);
 
     let stored = boxed.records();
     for entry in boxed.entries() {
@@ -142,6 +149,20 @@ fn entry_id(entry: &LedgerEntry) -> RecordId {
 }
 
 #[test]
+fn verify_declares_its_anchor_and_status_declares_the_same_head() {
+    let boxed = WorkedBox::seeded("anchor-declared");
+    let head = known_anchor(&boxed.root);
+    let unanchored = boxed.report();
+    assert!(!unanchored.anchored);
+    assert_eq!(unanchored.head_entry_sha256.as_ref(), Some(&head));
+    let anchored = verify(&boxed.root, Some(head.clone())).expect("anchored verify");
+    assert!(anchored.anchored);
+    assert!(anchored.ok, "{anchored:?}");
+    assert_eq!(anchored.head_entry_sha256, Some(head.clone()));
+    assert_eq!(boxed.summary().head_entry_sha256, Some(head));
+}
+
+#[test]
 fn status_reports_only_the_measured_head_state() {
     let boxed = WorkedBox::seeded("head-only");
     let unpair = geometry("geom_p3_rev2", 2, "item_P3", &boxed.front_sha)
@@ -167,7 +188,7 @@ fn every_failing_asset_kind_is_reported_apart() {
     );
 
     let missing = WorkedBox::seeded("missing");
-    std::fs::remove_file(missing.raw(&missing.front_sha)).expect("remove");
+    remove_asset(&missing.raw(&missing.front_sha));
     assert_eq!(
         kinds(&report(&missing.root)),
         [&IssueKind::AssetMissing {
@@ -177,7 +198,7 @@ fn every_failing_asset_kind_is_reported_apart() {
 
     let not_regular = WorkedBox::seeded("unreadable");
     let in_place = not_regular.raw(&not_regular.front_sha);
-    std::fs::remove_file(&in_place).expect("remove");
+    remove_asset(&in_place);
     std::fs::create_dir(&in_place).expect("directory in place of asset");
     let found = report(&not_regular.root);
     assert!(
@@ -476,7 +497,7 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .join(platenpus_fixtures::icc_path()),
         sidecar.root.join("archive").join(&sidecar.preview_path),
     ] {
-        std::fs::remove_file(path).expect("remove sidecar");
+        remove_asset(&path);
     }
     let expected = [
         ("cap_front_01", platenpus_fixtures::icc_path()),
@@ -498,7 +519,7 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
 
     let payload = WorkedBox::seeded("payload-missing");
     let payload_path = payload.root.join("archive").join(&payload.payload_path);
-    std::fs::remove_file(&payload_path).expect("remove payload");
+    remove_asset(&payload_path);
     assert_eq!(
         report(&payload.root).issues,
         ["exp_gp_p2_attempt1", "exp_gp_p2_attempt2_reconciled"]
@@ -680,6 +701,87 @@ fn a_rolled_back_ledger_is_refused_by_every_reader_and_writer() {
         original
     );
     assert_eq!(raw_count(&boxed.root), 2);
+}
+
+#[test]
+fn a_damaged_archive_refuses_staging_before_any_byte_is_written() {
+    for label in ["rollback", "future"] {
+        let boxed = WorkedBox::seeded(&format!("stage-preflight-{label}"));
+        match label {
+            "rollback" => rewrite_ledger(&boxed.root, |mut lines| {
+                lines.pop();
+                lines
+            }),
+            _ => write_manifest(&boxed.root, 2, None, 0),
+        }
+        let before = staging_snapshot(&boxed.root);
+        let source = boxed.root.join("fresh-sidecar.jpg");
+        std::fs::write(&source, b"never-staged-bytes").expect("source");
+        let refused = stage_sidecar(&boxed.root, SidecarDir::Preview, &source);
+        assert!(
+            matches!(
+                refused,
+                Err(CoreError::Archive(
+                    ArchiveIssue::ManifestMismatch { .. }
+                        | ArchiveIssue::ManifestVersionUnsupported { .. }
+                ))
+            ),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(staging_snapshot(&boxed.root), before, "{label}");
+    }
+}
+
+fn staging_snapshot(root: &Path) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    for name in ["raw", "profiles", "preview", "export_spool"] {
+        let Ok(listing) = std::fs::read_dir(root.join("archive").join(name)) else {
+            continue;
+        };
+        for entry in listing.flatten() {
+            let path = entry.path();
+            let file = path
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let bytes = std::fs::metadata(&path)
+                .map(|meta| meta.len())
+                .unwrap_or_default();
+            found.push((format!("{name}/{file}"), bytes));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_damaged_archive_refuses_ingest_before_any_source_is_hashed_or_written() {
+    for label in ["rollback", "future"] {
+        let boxed = WorkedBox::seeded(&format!("ingest-preflight-{label}"));
+        match label {
+            "rollback" => rewrite_ledger(&boxed.root, |mut lines| {
+                lines.pop();
+                lines
+            }),
+            _ => write_manifest(&boxed.root, 2, None, 0),
+        }
+        let before = staging_snapshot(&boxed.root);
+        let refused = ingest_file(
+            &boxed.root,
+            ingest(&boxed.root, "later.tif", b"never-ingested", "cap_later"),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(CoreError::Archive(
+                    ArchiveIssue::ManifestMismatch { .. }
+                        | ArchiveIssue::ManifestVersionUnsupported { .. }
+                ))
+            ),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(staging_snapshot(&boxed.root), before, "{label}");
+    }
 }
 
 #[test]
@@ -920,7 +1022,7 @@ fn a_settled_capture_retry_rejects_a_deleted_raw_file() {
         ),
     )
     .expect("ingest");
-    std::fs::remove_file(boxed.raw(&captured(&receipt).channel_planes[0].sha256)).expect("remove");
+    remove_asset(&boxed.raw(&captured(&receipt).channel_planes[0].sha256));
     assert!(matches!(
         ingest_file(
             &boxed.root,
@@ -1164,7 +1266,7 @@ fn a_measured_sidecar_outside_raw_is_never_quarantined() {
     let mut request = ingest(&boxed.root, "new.tif", b"new-bytes", "cap_sidecar_01");
     request.icc_profile = Some(profile.clone());
     ingest_file(&boxed.root, request).expect("ingest with profile");
-    std::fs::remove_file(&profile).expect("remove source profile");
+    remove_asset(&profile);
     assert!(boxed.report().ok);
 
     let repaired = boxed.repair().expect("repair");
@@ -1627,7 +1729,7 @@ fn a_behind_manifest_with_a_missing_asset_is_refused_before_any_mutation() {
         .map(|entry| entry.entry_sha256().clone())
         .collect();
     write_manifest(&boxed.root, 1, hashes.get(SEEDED - 2), SEEDED - 1);
-    std::fs::remove_file(boxed.raw(&boxed.back_sha)).expect("remove asset");
+    remove_asset(&boxed.raw(&boxed.back_sha));
     let ledger = std::fs::read(boxed.ledger()).expect("ledger");
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
@@ -2304,7 +2406,7 @@ fn a_symlinked_raw_asset_is_rejected_as_not_a_regular_file() {
     let external = boxed.root.join("external-copy.tif");
     std::fs::copy(&asset, &external).expect("copy");
     let bytes = std::fs::read(&asset).expect("bytes");
-    std::fs::remove_file(&asset).expect("remove");
+    remove_asset(&asset);
     symlink(&external, &asset).expect("symlink");
 
     assert_eq!(
@@ -2421,25 +2523,20 @@ fn an_unterminated_tail_with_a_one_behind_manifest_is_reported_and_repaired() {
 }
 
 #[test]
-fn a_non_portable_entry_is_reported_alongside_every_other_stray() {
+fn an_unpromising_name_never_hides_the_rest_of_the_stray_scan() {
     let boxed = WorkedBox::seeded("non-portable");
     let raw = boxed.root.join("archive/raw");
-    std::fs::write(raw.join("a:b"), b"colon").expect("non-portable entry");
     std::fs::write(raw.join("orphan.tif"), b"orphan").expect("orphan");
+    #[cfg(unix)]
+    std::fs::write(raw.join("a:b"), b"colon").expect("non-portable entry");
     let found = boxed.report();
-    assert!(
-        found
-            .archive_issues
-            .iter()
-            .any(|issue| matches!(issue, ArchiveIssue::NonPortableEntry { .. })),
-        "{found:?}"
-    );
     assert_eq!(
         found.archive_issues,
         [
             ArchiveIssue::OrphanAsset {
                 path: path("raw/orphan.tif"),
             },
+            #[cfg(unix)]
             ArchiveIssue::NonPortableEntry {
                 path_lossy: "raw/a:b".to_owned(),
             },
@@ -2448,14 +2545,24 @@ fn a_non_portable_entry_is_reported_alongside_every_other_stray() {
     );
     let ledger = std::fs::read(boxed.ledger()).expect("ledger");
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
-    assert!(matches!(
-        boxed.repair(),
-        Err(CoreError::Archive(ArchiveIssue::NonPortableEntry { .. }))
-    ));
-    assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), ledger);
+    let repaired = boxed.repair();
+    assert_eq!(
+        std::fs::read(boxed.ledger()).expect("ledger"),
+        ledger,
+        "a refused repair must never truncate the ledger"
+    );
     assert_eq!(std::fs::read(boxed.manifest()).expect("manifest"), manifest);
-    assert!(raw.join("a:b").is_file());
     assert!(raw.join("orphan.tif").is_file());
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            repaired,
+            Err(CoreError::Archive(ArchiveIssue::NonPortableEntry { .. }))
+        ));
+        assert!(raw.join("a:b").is_file());
+    }
+    #[cfg(not(unix))]
+    assert!(repaired.is_ok());
 }
 
 #[test]
@@ -2555,12 +2662,43 @@ fn a_read_only_archive_without_a_lock_never_creates_one() {
     set_mode(&archive, 0o555);
     let found = boxed.report();
     let summary = boxed.summary();
+    let refused = ingest_file(
+        &boxed.root,
+        ingest(&boxed.root, "no-lock.tif", b"no-lock-bytes", "cap_no_lock"),
+    );
+    let staged = stage_sidecar(
+        &boxed.root,
+        SidecarDir::Preview,
+        &platenpus_fixtures::sidecar_source(&boxed.root, "no-lock.jpg", b"no-lock"),
+    );
     set_mode(&archive, 0o755);
     assert!(found.ok, "{found:?}");
     assert_eq!(summary.capture_count, 2);
     assert!(
         !archive.join(".lock").exists(),
         "a read-only verify must never create .lock"
+    );
+    assert!(
+        matches!(refused, Err(CoreError::LockMissing(_))),
+        "{refused:?}"
+    );
+    assert!(
+        matches!(staged, Err(CoreError::LockMissing(_))),
+        "{staged:?}"
+    );
+    assert_eq!(raw_count(&boxed.root), 2);
+    let preview_bytes = std::fs::read(archive.join(&boxed.preview_path)).expect("preview");
+    assert_eq!(
+        preview_bytes,
+        platenpus_fixtures::PREVIEW_BYTES,
+        "a stage refused for a missing lock must never install its bytes"
+    );
+    assert_eq!(
+        std::fs::read_dir(archive.join("preview"))
+            .expect("preview dir")
+            .count(),
+        1,
+        "a refused stage must leave no temp behind"
     );
 }
 
