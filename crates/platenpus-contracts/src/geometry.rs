@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 
 use crate::{
     Contract, ContractError, Field, LogicalItemId, NonBlankText, ProducerVersion, RecordId,
-    Revision, Sha256Digest,
+    Revision, Sha256Digest, UnitInterval,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -245,7 +245,7 @@ pub struct BackAssociation {
     pub capture: Option<CaptureDigestRef>,
     pub polygon_px: Option<Vec<PointPx>>,
     pub rotation_deg: Option<f64>,
-    pub pair_confidence: Option<f64>,
+    pub pair_confidence: Option<UnitInterval>,
     pub flip_model_used: FlipModel,
     pub candidate_alternatives: Vec<CandidateAlternative>,
 }
@@ -275,12 +275,6 @@ impl BackAssociation {
             return Err(ContractError::FieldValueMismatch(
                 Field::BackAssociationRotationDeg,
             ));
-        }
-        if self
-            .pair_confidence
-            .is_some_and(|confidence| !(0.0..=1.0).contains(&confidence))
-        {
-            return Err(ContractError::FieldValueMismatch(Field::PairConfidence));
         }
         if self.capture.is_none()
             && (self.polygon_px.is_some()

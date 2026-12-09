@@ -237,7 +237,8 @@ fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -
     buffer
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct JsonRecord(Box<RawValue>);
 
 impl JsonRecord {
@@ -251,18 +252,6 @@ impl JsonRecord {
 
     pub fn as_raw(&self) -> &RawValue {
         &self.0
-    }
-}
-
-impl Serialize for JsonRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for JsonRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Box::<RawValue>::deserialize(deserializer).map(Self)
     }
 }
 

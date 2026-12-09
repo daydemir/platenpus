@@ -4,9 +4,9 @@ use platenpus_contracts::{
     Sha256Digest,
 };
 use platenpus_core::{
-    ArchiveIssue, AssetFault, Attachment, CoreError, IssueKind, LedgerEntry, LedgerRecord,
-    LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append, entries, ingest_file,
-    init, repair_manifest, status, verify,
+    ArchiveIssue, AssetFault, AssetIssue, Attachment, CoreError, IssueKind, LedgerEntry,
+    LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append, entries,
+    ingest_file, init, repair_manifest, status, verify,
 };
 #[cfg(unix)]
 use platenpus_fixtures::set_mode;
@@ -194,22 +194,22 @@ fn every_failing_asset_kind_is_reported_apart() {
     tamper(&asset, &bytes);
     assert_eq!(
         kinds(&report(&tampered.root)),
-        [&IssueKind::Asset {
+        [&IssueKind::Asset(AssetIssue {
             path: path(&asset_path(&tampered.back_sha)),
             fault: AssetFault::HashMismatch {
                 found: digest_of(&bytes),
             },
-        }]
+        })]
     );
 
     let missing = WorkedBox::seeded("missing");
     remove_asset(&missing.raw(&missing.front_sha));
     assert_eq!(
         kinds(&report(&missing.root)),
-        [&IssueKind::Asset {
+        [&IssueKind::Asset(AssetIssue {
             path: path(&asset_path(&missing.front_sha)),
             fault: AssetFault::Missing,
-        }]
+        })]
     );
 
     let not_regular = WorkedBox::seeded("unreadable");
@@ -219,17 +219,17 @@ fn every_failing_asset_kind_is_reported_apart() {
     let found = report(&not_regular.root);
     assert!(found.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::Asset {
+        IssueKind::Asset(AssetIssue {
             fault: AssetFault::NotRegularFile,
             ..
-        }
+        })
     )));
     assert!(!found.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::Asset {
+        IssueKind::Asset(AssetIssue {
             fault: AssetFault::Missing,
             ..
-        }
+        })
     )));
 }
 
@@ -243,17 +243,17 @@ fn an_unreadable_regular_asset_is_reported_as_unreadable() {
     set_mode(&asset, 0o444);
     assert!(found.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::Asset {
+        IssueKind::Asset(AssetIssue {
             fault: AssetFault::Unreadable { .. },
             ..
-        }
+        })
     )));
     assert!(!found.issues.iter().any(|issue| matches!(
         issue.kind,
-        IssueKind::Asset {
+        IssueKind::Asset(AssetIssue {
             fault: AssetFault::NotRegularFile,
             ..
-        }
+        })
     )));
 }
 
@@ -534,12 +534,12 @@ fn every_tampered_sidecar_is_caught_by_its_recorded_digest() {
     );
     assert_eq!(
         kinds(&preview.report()),
-        [&IssueKind::Asset {
+        [&IssueKind::Asset(AssetIssue {
             path: path(&preview.preview_path),
             fault: AssetFault::HashMismatch {
                 found: digest_of(b"tampered-preview-bytes"),
             },
-        }]
+        })]
     );
 }
 
@@ -566,10 +566,10 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .into_iter()
             .map(|(record, relative)| VerificationIssue::new(
                 id(record),
-                IssueKind::Asset {
+                IssueKind::Asset(AssetIssue {
                     path: path(&relative),
                     fault: AssetFault::Missing,
-                },
+                }),
             ))
             .collect::<Vec<_>>()
     );
@@ -583,10 +583,10 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
             .into_iter()
             .map(|record| VerificationIssue::new(
                 id(record),
-                IssueKind::Asset {
+                IssueKind::Asset(AssetIssue {
                     path: path(&payload.payload_path),
                     fault: AssetFault::Missing,
-                },
+                }),
             ))
             .collect::<Vec<_>>()
     );
@@ -598,10 +598,10 @@ fn missing_sidecars_and_payloads_are_reported_by_record() {
     assert_eq!(mismatched.len(), 2);
     for kind in mismatched {
         assert!(
-            matches!(kind, IssueKind::Asset {
+            matches!(kind, IssueKind::Asset(AssetIssue {
                 path,
                 fault: AssetFault::HashMismatch { .. },
-            } if path.as_str() == hash.payload_path),
+            }) if path.as_str() == hash.payload_path),
             "{kind:?}"
         );
     }
@@ -763,13 +763,32 @@ fn a_rolled_back_ledger_is_refused_by_every_reader_and_writer() {
 fn a_damaged_archive_refuses_an_attached_append_before_any_byte_is_written() {
     for label in ["rollback", "future"] {
         let boxed = WorkedBox::seeded(&format!("attach-preflight-{label}"));
-        match label {
-            "rollback" => rewrite_ledger(&boxed.root, |mut lines| {
-                lines.pop();
-                lines
-            }),
-            _ => write_manifest(&boxed.root, 2, None, 0),
-        }
+        let hashes: Vec<Sha256Digest> = boxed
+            .entries()
+            .iter()
+            .map(|entry| entry.entry_sha256().clone())
+            .collect();
+        let damage = match label {
+            "rollback" => {
+                rewrite_ledger(&boxed.root, |mut lines| {
+                    lines.pop();
+                    lines
+                });
+                ArchiveIssue::ManifestMismatch {
+                    expected_head: hashes.last().cloned(),
+                    found_head: hashes.get(SEEDED - 2).cloned(),
+                    expected_count: SEEDED,
+                    found_count: SEEDED - 1,
+                }
+            }
+            _ => {
+                write_manifest(&boxed.root, 2, None, 0);
+                ArchiveIssue::ManifestVersionUnsupported {
+                    found: 2,
+                    expected: 1,
+                }
+            }
+        };
         let before = staging_snapshot(&boxed.root);
         let source =
             platenpus_fixtures::sidecar_source(&boxed.root, "fresh-preview.jpg", b"never-staged");
@@ -786,16 +805,10 @@ fn a_damaged_archive_refuses_an_attached_append_before_any_byte_is_written() {
             record,
             &[Attachment::new(SidecarDir::Preview, &source)],
         );
-        assert!(
-            matches!(
-                refused,
-                Err(CoreError::Archive(
-                    ArchiveIssue::ManifestMismatch { .. }
-                        | ArchiveIssue::ManifestVersionUnsupported { .. }
-                ))
-            ),
-            "{label}: {refused:?}"
-        );
+        match refused {
+            Err(CoreError::Archive(issue)) => assert_eq!(issue, damage, "{label}"),
+            other => panic!("{label}: a damaged archive must refuse the append: {other:?}"),
+        }
         assert_eq!(staging_snapshot(&boxed.root), before, "{label}");
     }
 }
@@ -826,28 +839,41 @@ fn staging_snapshot(root: &Path) -> Vec<(String, u64)> {
 fn a_damaged_archive_refuses_ingest_before_any_source_is_hashed_or_written() {
     for label in ["rollback", "future"] {
         let boxed = WorkedBox::seeded(&format!("ingest-preflight-{label}"));
-        match label {
-            "rollback" => rewrite_ledger(&boxed.root, |mut lines| {
-                lines.pop();
-                lines
-            }),
-            _ => write_manifest(&boxed.root, 2, None, 0),
-        }
+        let hashes: Vec<Sha256Digest> = boxed
+            .entries()
+            .iter()
+            .map(|entry| entry.entry_sha256().clone())
+            .collect();
+        let damage = match label {
+            "rollback" => {
+                rewrite_ledger(&boxed.root, |mut lines| {
+                    lines.pop();
+                    lines
+                });
+                ArchiveIssue::ManifestMismatch {
+                    expected_head: hashes.last().cloned(),
+                    found_head: hashes.get(SEEDED - 2).cloned(),
+                    expected_count: SEEDED,
+                    found_count: SEEDED - 1,
+                }
+            }
+            _ => {
+                write_manifest(&boxed.root, 2, None, 0);
+                ArchiveIssue::ManifestVersionUnsupported {
+                    found: 2,
+                    expected: 1,
+                }
+            }
+        };
         let before = staging_snapshot(&boxed.root);
         let refused = ingest_file(
             &boxed.root,
             ingest(&boxed.root, "later.tif", b"never-ingested", "cap_later"),
         );
-        assert!(
-            matches!(
-                refused,
-                Err(CoreError::Archive(
-                    ArchiveIssue::ManifestMismatch { .. }
-                        | ArchiveIssue::ManifestVersionUnsupported { .. }
-                ))
-            ),
-            "{label}: {refused:?}"
-        );
+        match refused {
+            Err(CoreError::Archive(issue)) => assert_eq!(issue, damage, "{label}"),
+            other => panic!("{label}: a damaged archive must refuse the ingest: {other:?}"),
+        }
         assert_eq!(staging_snapshot(&boxed.root), before, "{label}");
     }
 }
@@ -1043,6 +1069,32 @@ fn intra_call_duplicate_bytes_are_deduplicated_without_orphans() {
 }
 
 #[test]
+fn an_attachment_filename_with_surrounding_spaces_is_accepted() {
+    let boxed = WorkedBox::seeded("attach-space-name");
+    let payload = b"spaced-attachment-payload";
+    let payload_sha = digest_of(payload);
+    let source = platenpus_fixtures::sidecar_source(&boxed.root, " payload .jpg", payload);
+    append(
+        &boxed.root,
+        export_attachment_record(&payload_sha),
+        &[Attachment::new(SidecarDir::ExportSpool, &source)],
+    )
+    .expect("a valid OS filename with spaces attaches cleanly");
+    assert_eq!(entry_count(&boxed.root), SEEDED + 1);
+    assert_eq!(
+        std::fs::read(
+            boxed
+                .root
+                .join("archive/export_spool")
+                .join(payload_sha.hex())
+        )
+        .expect("stored attachment"),
+        payload
+    );
+    assert!(boxed.report().ok);
+}
+
+#[test]
 fn ingest_is_content_addressed_for_every_filename_shape() {
     let boxed = WorkedBox::seeded("ingest-shapes");
     let record = captured(
@@ -1151,11 +1203,8 @@ fn a_settled_capture_retry_rejects_a_deleted_raw_file() {
                 "cap_settled"
             )
         ),
-        Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::Asset {
-                fault: AssetFault::Missing,
-                ..
-            },
+        Err(CoreError::Asset(AssetIssue {
+            fault: AssetFault::Missing,
             ..
         }))
     ));
@@ -1390,8 +1439,9 @@ fn a_crashed_quarantine_temp_is_reported_then_recovered_by_repair() {
     assert!(!found.ok, "{found:?}");
     assert_eq!(
         found.archive_issues,
-        [ArchiveIssue::UnexpectedEntry {
+        [ArchiveIssue::CrashedQuarantineTemp {
             path: path("quarantine/.orphan.tif.4242.0.tmp"),
+            original: "orphan.tif".to_owned(),
         }]
     );
     assert!(found.quarantine_inventory.is_empty());
@@ -1441,8 +1491,9 @@ fn a_refused_crashed_quarantine_recovery_never_discards_the_temp() {
     );
     assert_eq!(
         boxed.report().archive_issues,
-        [ArchiveIssue::UnexpectedEntry {
+        [ArchiveIssue::CrashedQuarantineTemp {
             path: path("quarantine/.orphan.tif.4242.0.tmp"),
+            original: "orphan.tif".to_owned(),
         }]
     );
 
@@ -2176,11 +2227,8 @@ fn a_behind_manifest_with_a_missing_asset_is_refused_before_any_mutation() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::Asset {
-                fault: AssetFault::Missing,
-                ..
-            },
+        Err(CoreError::Asset(AssetIssue {
+            fault: AssetFault::Missing,
             ..
         }))
     ));
@@ -2202,11 +2250,8 @@ fn a_behind_manifest_with_a_corrupt_asset_is_refused_before_any_mutation() {
     let manifest = std::fs::read(boxed.manifest()).expect("manifest");
     assert!(matches!(
         boxed.repair(),
-        Err(CoreError::Invariant(VerificationIssue {
-            kind: IssueKind::Asset {
-                fault: AssetFault::HashMismatch { .. },
-                ..
-            },
+        Err(CoreError::Asset(AssetIssue {
+            fault: AssetFault::HashMismatch { .. },
             ..
         }))
     ));
@@ -2709,7 +2754,14 @@ fn a_ledger_write_failure_after_staging_leaves_a_quarantinable_orphan() {
         ingest(&boxed.root, "fault.tif", payload, "cap_fault"),
     );
     set_mode(&boxed.ledger(), 0o644);
-    assert!(failed.is_err(), "read-only ledger must refuse the append");
+    match failed {
+        Err(CoreError::Io { path, .. }) => assert_eq!(
+            path,
+            boxed.ledger(),
+            "the ledger append is the failed write"
+        ),
+        other => panic!("a read-only ledger must refuse the append: {other:?}"),
+    }
     assert_eq!(std::fs::read(boxed.ledger()).expect("ledger"), before);
 
     let orphan = asset_path(&payload_digest);
@@ -2943,10 +2995,10 @@ fn a_symlinked_raw_asset_is_rejected_as_not_a_regular_file() {
 
     assert_eq!(
         kinds(&boxed.report()),
-        [&IssueKind::Asset {
+        [&IssueKind::Asset(AssetIssue {
             path: path(&asset_path(&boxed.front_sha)),
             fault: AssetFault::NotRegularFile,
-        }]
+        })]
     );
     assert_eq!(std::fs::read(&external).expect("external copy"), bytes);
 }
@@ -3369,6 +3421,27 @@ fn a_missing_archive_lock_is_recreated_by_repair_manifest() {
 
     let second = boxed.repair().expect("second repair");
     assert!(!second.lock_recreated, "a present lock is never recreated");
+}
+
+#[test]
+fn concurrent_repairs_recreate_one_missing_lock_cleanly() {
+    let boxed = WorkedBox::seeded("concurrent-repair-lock");
+    let lock = boxed.root.join("archive/.lock");
+    std::fs::remove_file(&lock).expect("drop lock");
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let root = boxed.root.clone();
+            std::thread::spawn(move || repair_manifest(&root, None))
+        })
+        .collect();
+    let mut recreated = 0;
+    for handle in handles {
+        let receipt = handle.join().expect("join").expect("concurrent repair");
+        recreated += usize::from(receipt.lock_recreated);
+    }
+    assert_eq!(recreated, 1, "exactly one repair recreates the lost lock");
+    assert!(lock.is_file(), "repair must recreate archive/.lock");
+    assert!(boxed.report().ok);
 }
 
 #[test]

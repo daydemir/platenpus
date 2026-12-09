@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::error::{AssetFault, UnreadableCause};
+use crate::error::{AssetIssue, UnreadableCause};
 use crate::ledger::{CaptureReference, Chain, ReferenceCheck};
 use crate::{LedgerRecord, fsx};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -29,12 +29,8 @@ pub enum IssueKind {
     DuplicateId,
     #[error("invalid contract: {0}")]
     InvalidContract(#[from] platenpus_contracts::ContractError),
-    #[error("stored asset {path}: {fault}")]
-    Asset {
-        path: RelativeAssetPath,
-        #[serde(flatten)]
-        fault: AssetFault,
-    },
+    #[error("stored asset {0}")]
+    Asset(AssetIssue),
     #[error("capture bytes were never measured before append: {capture_id}")]
     UnmeasuredCaptureAppend { capture_id: RecordId },
     #[error("non-monotonic revision: {revisions:?}")]
@@ -103,6 +99,11 @@ pub enum ArchiveIssue {
     OrphanAsset { path: RelativeAssetPath },
     #[error("unexpected archive entry: {path}")]
     UnexpectedEntry { path: RelativeAssetPath },
+    #[error("crashed quarantine temp {path} holds the bytes of {original}")]
+    CrashedQuarantineTemp {
+        path: RelativeAssetPath,
+        original: String,
+    },
     #[error("unexpected archive directory: {path}")]
     UnexpectedDirectory { path: RelativeAssetPath },
     #[error("archive entry name is not portable: {path_lossy}")]
@@ -194,6 +195,16 @@ pub(crate) struct LogicalAudit {
 }
 
 impl LogicalAudit {
+    pub(crate) fn note(&mut self, record: &LedgerRecord, issues: &mut Vec<VerificationIssue>) {
+        if let Err(error) = record.validate() {
+            issues.push(VerificationIssue::new(
+                record.id().clone(),
+                IssueKind::InvalidContract(error),
+            ));
+        }
+        issues.extend(self.observe(record));
+    }
+
     pub(crate) fn observe(&mut self, record: &LedgerRecord) -> Vec<VerificationIssue> {
         let id = record.id().clone();
         let mut issues = Vec::new();
@@ -534,11 +545,10 @@ pub(crate) fn verify(
     let mut audit = LogicalAudit::default();
     let mut issues = Vec::new();
     let chain_audit = chain.audit();
-    let valid_hashes = chain.valid_hashes();
     let mut archive_issues = chain_audit.issues();
     let anchored = anchor
         .as_ref()
-        .is_some_and(|anchor| valid_hashes.contains(anchor));
+        .is_some_and(|anchor| chain_audit.hashes.contains(anchor));
     if let Some(anchor) = anchor
         && !anchored
     {
@@ -547,13 +557,7 @@ pub(crate) fn verify(
     let records = chain.records();
     let mut assets_checked = 0;
     for record in &records {
-        if let Err(error) = record.validate() {
-            issues.push(VerificationIssue::new(
-                record.id().clone(),
-                IssueKind::InvalidContract(error),
-            ));
-        }
-        issues.extend(audit.observe(record));
+        audit.note(record, &mut issues);
         let (verified, found) = asset_issues(root, record, &[]);
         assets_checked += verified;
         issues.extend(
@@ -575,8 +579,8 @@ pub(crate) fn verify(
     }
     VerificationReport {
         ok: issues.is_empty() && archive_issues.is_empty(),
-        head_entry_sha256: valid_hashes.last().cloned(),
-        record_count: valid_hashes.len(),
+        head_entry_sha256: chain_audit.hashes.last().cloned(),
+        record_count: chain_audit.hashes.len(),
         anchored,
         records_checked: records.len(),
         assets_checked,
@@ -635,8 +639,10 @@ fn digest_issue(
     expected: &Sha256Digest,
 ) -> Option<IssueKind> {
     let candidate = fsx::archive_root(root).join(path.as_str());
-    fsx::asset_fault(&candidate, expected).map(|fault| IssueKind::Asset {
-        path: path.clone(),
-        fault,
+    fsx::asset_fault(&candidate, expected).map(|fault| {
+        IssueKind::Asset(AssetIssue {
+            path: path.clone(),
+            fault,
+        })
     })
 }

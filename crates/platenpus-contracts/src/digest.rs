@@ -41,7 +41,7 @@ impl Sha256Digest {
     }
 
     pub fn hex(&self) -> &str {
-        self.0.trim_start_matches("sha256:")
+        self.0.strip_prefix("sha256:").unwrap_or(&self.0)
     }
 }
 

@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use crate::{
-    BatchId, Contract, ContractError, Field, NonBlankText, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, UtcTimestamp,
+    BatchId, Contract, ContractError, Field, NonBlankText, PositiveFinite, ProducerVersion,
+    RecordId, RelativeAssetPath, Revision, Sha256Digest, UtcTimestamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -186,7 +186,7 @@ pub struct Backend {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestedSettings {
-    pub dpi: f64,
+    pub dpi: PositiveFinite,
     pub bit_depth_per_channel: BitDepth,
     pub media_source: MediaSource,
     pub request_ir: bool,
@@ -195,11 +195,6 @@ pub struct RequestedSettings {
 
 impl RequestedSettings {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if !(self.dpi.is_finite() && self.dpi > 0.0) {
-            return Err(ContractError::FieldValueMismatch(
-                Field::RequestedSettingsDpi,
-            ));
-        }
         if self.exposure_ev.is_some_and(|value| !value.is_finite()) {
             return Err(ContractError::FieldValueMismatch(
                 Field::RequestedSettingsExposureEv,
@@ -212,21 +207,11 @@ impl RequestedSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActualSettings {
-    pub dpi_x: f64,
-    pub dpi_y: f64,
+    pub dpi_x: PositiveFinite,
+    pub dpi_y: PositiveFinite,
     pub bit_depth_per_channel: BitDepth,
     pub effective_bit_depth_verified: bool,
     pub ir_verified_non_synthetic: bool,
-}
-
-impl ActualSettings {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        let positive = |value: f64| value.is_finite() && value > 0.0;
-        if !positive(self.dpi_x) || !positive(self.dpi_y) {
-            return Err(ContractError::FieldValueMismatch(Field::ActualSettingsDpi));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,9 +322,6 @@ impl CaptureRecord {
         if file_ingest && self.requested_settings.is_some() {
             return Err(ContractError::FieldValueMismatch(Field::RequestedSettings));
         }
-        if let Some(actual) = &self.actual_settings {
-            actual.validate()?;
-        }
         if let Some(requested) = &self.requested_settings {
             requested.validate()?;
         }
@@ -410,6 +392,10 @@ mod tests {
         NonBlankText::new(value).expect("text")
     }
 
+    fn positive(value: f64) -> PositiveFinite {
+        PositiveFinite::new(value).expect("positive")
+    }
+
     fn plane(role: PlaneRole, channel_order: ChannelOrder, seed: u8) -> ChannelPlane {
         ChannelPlane {
             role,
@@ -441,15 +427,15 @@ mod tests {
                 version: text("1"),
             }),
             requested_settings: Some(RequestedSettings {
-                dpi: 600.0,
+                dpi: positive(600.0),
                 bit_depth_per_channel: BitDepth::Bit16,
                 media_source: MediaSource::Platen,
                 request_ir: false,
                 exposure_ev: None,
             }),
             actual_settings: Some(ActualSettings {
-                dpi_x: 600.0,
-                dpi_y: 600.0,
+                dpi_x: positive(600.0),
+                dpi_y: positive(600.0),
                 bit_depth_per_channel: BitDepth::Bit16,
                 effective_bit_depth_verified: true,
                 ir_verified_non_synthetic: false,
@@ -609,8 +595,8 @@ mod tests {
     fn file_ingest_can_never_claim_hardware_settings_or_a_hardware_transport() {
         let mut measured = ingest();
         measured.actual_settings = Some(ActualSettings {
-            dpi_x: 600.0,
-            dpi_y: 600.0,
+            dpi_x: positive(600.0),
+            dpi_y: positive(600.0),
             bit_depth_per_channel: BitDepth::Bit16,
             effective_bit_depth_verified: false,
             ir_verified_non_synthetic: false,
@@ -622,7 +608,7 @@ mod tests {
 
         let mut requested = ingest();
         requested.requested_settings = Some(RequestedSettings {
-            dpi: 600.0,
+            dpi: positive(600.0),
             bit_depth_per_channel: BitDepth::Bit16,
             media_source: MediaSource::Platen,
             request_ir: false,

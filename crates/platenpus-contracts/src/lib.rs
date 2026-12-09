@@ -9,6 +9,7 @@ mod edtf;
 mod evaluation;
 mod export;
 mod geometry;
+mod range;
 mod render;
 mod scalar;
 
@@ -40,6 +41,7 @@ pub use geometry::{
     FlipModel, FrontRegion, ItemGeometryRecord, ItemKind, Matrix3x3, OutputDimensions, PointPx,
     RectF64, RetainedBorderIntent, ReviewState,
 };
+pub use range::{Latitude, Longitude, PositiveFinite, UnitInterval};
 pub use render::{
     ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
     IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,

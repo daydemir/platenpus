@@ -65,8 +65,9 @@ pub(crate) struct QuarantineTemp {
 
 impl QuarantineTemp {
     pub(crate) fn issue(&self) -> ArchiveIssue {
-        ArchiveIssue::UnexpectedEntry {
+        ArchiveIssue::CrashedQuarantineTemp {
             path: self.path.clone(),
+            original: self.original.clone(),
         }
     }
 }

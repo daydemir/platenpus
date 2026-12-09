@@ -160,10 +160,9 @@ fn audited<'a>(
 ) -> Result<LogicalAudit, CoreError> {
     let mut audit = LogicalAudit::default();
     for record in records {
-        record
-            .validate()
-            .map_err(|error| invariant(record.id(), IssueKind::InvalidContract(error)))?;
-        fail_fast(audit.observe(record))?;
+        let mut issues = Vec::new();
+        audit.note(record, &mut issues);
+        fail_fast(issues)?;
     }
     fail_fast(audit.final_issues())?;
     Ok(audit)
@@ -204,11 +203,21 @@ fn locked_for_repair(root: &Path) -> Result<(fsx::ArchiveLock, bool), CoreError>
     require(root)?;
     let (lock, recreated) = match fsx::ArchiveLock::acquire(root) {
         Ok(lock) => (lock, false),
-        Err(CoreError::LockMissing(_)) => (fsx::ArchiveLock::recreate(root)?, true),
+        Err(CoreError::LockMissing(_)) => recreate_lock(root)?,
         Err(error) => return Err(error),
     };
     require(root)?;
     Ok((lock, recreated))
+}
+
+fn recreate_lock(root: &Path) -> Result<(fsx::ArchiveLock, bool), CoreError> {
+    match fsx::ArchiveLock::recreate(root) {
+        Ok(lock) => Ok((lock, true)),
+        Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok((fsx::ArchiveLock::acquire(root)?, false))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn locked_and_checked(
@@ -246,7 +255,7 @@ pub fn append(
     }
     let staged = attachments
         .iter()
-        .map(|attachment| stage(root, &attachment.path, attachment.dir.asset_dir()))
+        .map(|attachment| fsx::stage(root, attachment.dir.asset_dir(), &attachment.path))
         .collect::<Result<Vec<_>, _>>()?;
     let staged_refs = staged_refs(&staged);
     require_attached(&record, &staged_refs)?;
@@ -256,9 +265,7 @@ pub fn append(
     }
     preflight_staged(&staged)?;
     admit(&record, logical)?;
-    for asset in staged {
-        asset.install()?;
-    }
+    install_staged(staged)?;
     commit_locked(root, &audit.hashes, record)
 }
 
@@ -278,8 +285,14 @@ fn require_attached(record: &LedgerRecord, staged: &[AssetDigestRef]) -> Result<
     }
 }
 
-fn staged_refs(staged: &[StagedAsset]) -> Vec<AssetDigestRef> {
-    staged.iter().map(StagedAsset::digest_ref).collect()
+fn staged_refs(staged: &[fsx::StagedBytes]) -> Vec<AssetDigestRef> {
+    staged
+        .iter()
+        .map(|staged| AssetDigestRef {
+            path: staged.relative().clone(),
+            sha256: staged.digest().clone(),
+        })
+        .collect()
 }
 
 fn commit_locked(
@@ -322,11 +335,37 @@ fn admit(record: &LedgerRecord, mut audit: LogicalAudit) -> Result<(), CoreError
     fail_fast(audit.final_issues())
 }
 
-fn preflight_staged(staged: &[StagedAsset]) -> Result<(), CoreError> {
-    for asset in staged {
-        asset.preflight()?;
+trait StagedAssetOps {
+    fn preflight(&self) -> Result<(), CoreError>;
+    fn install(self) -> Result<(), CoreError>;
+}
+
+impl StagedAssetOps for fsx::StagedBytes {
+    fn preflight(&self) -> Result<(), CoreError> {
+        fsx::StagedBytes::preflight(self)
     }
-    Ok(())
+
+    fn install(self) -> Result<(), CoreError> {
+        fsx::StagedBytes::install(self)
+    }
+}
+
+impl StagedAssetOps for StagedAsset {
+    fn preflight(&self) -> Result<(), CoreError> {
+        self.staged.preflight()
+    }
+
+    fn install(self) -> Result<(), CoreError> {
+        self.staged.install()
+    }
+}
+
+fn preflight_staged<T: StagedAssetOps>(staged: &[T]) -> Result<(), CoreError> {
+    staged.iter().try_for_each(StagedAssetOps::preflight)
+}
+
+fn install_staged<T: StagedAssetOps>(staged: Vec<T>) -> Result<(), CoreError> {
+    staged.into_iter().try_for_each(StagedAssetOps::install)
 }
 
 fn check_assets(
@@ -334,9 +373,20 @@ fn check_assets(
     record: &LedgerRecord,
     staged: &[AssetDigestRef],
 ) -> Result<(), CoreError> {
-    match crate::verify::asset_issues(root, record, staged).1.first() {
+    match crate::verify::asset_issues(root, record, staged)
+        .1
+        .into_iter()
+        .next()
+    {
         None => Ok(()),
-        Some(kind) => Err(invariant(record.id(), kind.clone())),
+        Some(kind) => Err(asset_failure(record, kind)),
+    }
+}
+
+fn asset_failure(record: &LedgerRecord, kind: IssueKind) -> CoreError {
+    match kind {
+        IssueKind::Asset(issue) => CoreError::Asset(issue),
+        kind => invariant(record.id(), kind),
     }
 }
 
@@ -493,16 +543,16 @@ fn quarantine_orphans(
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {
     let (_lock, chain, audit, logical) = locked_and_checked(root)?;
-    let rgb = stage(root, &request.source_path, fsx::AssetDir::Raw)?;
+    let rgb = stage_named(root, &request.source_path, fsx::AssetDir::Raw)?;
     let profile = request
         .icc_profile
         .as_deref()
-        .map(|path| stage(root, path, fsx::AssetDir::Profiles))
+        .map(|path| stage_named(root, path, fsx::AssetDir::Profiles))
         .transpose()?;
     let ir = request
         .ir_plane
         .as_deref()
-        .map(|path| stage(root, path, fsx::AssetDir::Raw))
+        .map(|path| stage_named(root, path, fsx::AssetDir::Raw))
         .transpose()?;
     let record = capture_record(&request, &rgb, profile.as_ref(), ir.as_ref())?;
     let pending = LedgerRecord::Capture(Box::new(record));
@@ -512,9 +562,7 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
     let staged: Vec<StagedAsset> = [rgb].into_iter().chain(profile).chain(ir).collect();
     preflight_staged(&staged)?;
     admit(&pending, logical)?;
-    for asset in staged {
-        asset.install()?;
-    }
+    install_staged(staged)?;
     commit_locked(root, &audit.hashes, pending)
 }
 
@@ -525,14 +573,6 @@ pub(crate) struct StagedAsset {
 }
 
 impl StagedAsset {
-    fn install(self) -> Result<(), CoreError> {
-        self.staged.install()
-    }
-
-    fn preflight(&self) -> Result<(), CoreError> {
-        self.staged.preflight()
-    }
-
     fn digest_ref(&self) -> AssetDigestRef {
         AssetDigestRef {
             path: self.staged.relative().clone(),
@@ -551,10 +591,15 @@ impl StagedAsset {
     }
 }
 
-fn stage(root: &Path, source: &Path, directory: fsx::AssetDir) -> Result<StagedAsset, CoreError> {
+fn stage_named(
+    root: &Path,
+    source: &Path,
+    directory: fsx::AssetDir,
+) -> Result<StagedAsset, CoreError> {
+    let original_filename = NonBlankText::new(fsx::file_name_str(source)?)?;
     let staged = fsx::stage(root, directory, source)?;
     Ok(StagedAsset {
-        original_filename: NonBlankText::new(fsx::file_name_str(source)?)?,
+        original_filename,
         staged,
     })
 }

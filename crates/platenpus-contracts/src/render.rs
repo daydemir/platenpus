@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BoundsPx, Contract, ContractError, Field, LogicalItemId, Matrix3x3, NonBlankText,
-    ProducerVersion, RecordId, RelativeAssetPath, Revision, Sha256Digest,
+    ProducerVersion, RecordId, RelativeAssetPath, Revision, Sha256Digest, UnitInterval,
     validate_base_transmittance, validate_epsilon,
 };
 
@@ -75,7 +75,7 @@ pub enum Operation {
     },
     BeerLambertFade {
         enabled: bool,
-        survival_rgb: [f64; 3],
+        survival_rgb: [UnitInterval; 3],
         model_or_algo_hash: NonBlankText,
     },
     HdPrintCurve {
@@ -93,11 +93,10 @@ pub enum Operation {
 impl Operation {
     pub fn validate(&self) -> Result<(), ContractError> {
         let params_valid = match self {
-            Self::IccTransform { .. } | Self::CrosstalkUnmix { .. } => true,
-            Self::BeerLambertFade { survival_rgb, .. } => {
-                survival_rgb.iter().all(|value| (0.0..=1.0).contains(value))
-            }
             Self::HdPrintCurve { toe, shoulder, .. } => toe.is_finite() && shoulder.is_finite(),
+            Self::IccTransform { .. }
+            | Self::BeerLambertFade { .. }
+            | Self::CrosstalkUnmix { .. } => true,
         };
         if params_valid {
             Ok(())
@@ -164,17 +163,14 @@ impl IrRegistration {
 pub struct RepairSafety {
     pub candidate_mask_sha256: Option<Sha256Digest>,
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
-    pub changed_fraction: f64,
+    pub changed_fraction: UnitInterval,
     pub user_protected_regions_px: Vec<BoundsPx>,
     pub user_overrides: Vec<UserOverrideKind>,
 }
 
 impl RepairSafety {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if !(0.0..=1.0).contains(&self.changed_fraction) {
-            return Err(ContractError::FieldValueMismatch(Field::ChangedFraction));
-        }
-        if self.changed_fraction > 0.0 && self.actual_changed_mask_sha256.is_none() {
+        if self.changed_fraction.get() > 0.0 && self.actual_changed_mask_sha256.is_none() {
             return Err(ContractError::FieldValueMismatch(
                 Field::ActualChangedMaskSha256,
             ));
@@ -276,7 +272,7 @@ mod tests {
         RepairSafety {
             candidate_mask_sha256: None,
             actual_changed_mask_sha256: None,
-            changed_fraction: 0.0,
+            changed_fraction: UnitInterval::new(0.0).expect("fraction"),
             user_protected_regions_px: Vec::new(),
             user_overrides: Vec::new(),
         }
@@ -398,17 +394,23 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_params_are_validated_without_a_runtime_blank_check() {
-        let mut bad = record();
-        bad.operations = vec![Operation::BeerLambertFade {
-            enabled: true,
-            survival_rgb: [0.5, 1.5, 0.5],
-            model_or_algo_hash: text("openscan-fade:0.1.0"),
-        }];
-        assert_eq!(
-            bad.validate(),
-            Err(ContractError::FieldValueMismatch(Field::Params))
-        );
+    fn beer_lambert_survival_is_refused_at_parse_time() {
+        for survival in [
+            serde_json::json!([0.5, 1.5, 0.5]),
+            serde_json::json!([-0.1, 0.5, 0.5]),
+        ] {
+            let mut value = serde_json::to_value(record()).expect("json");
+            value["operations"] = serde_json::json!([{
+                "op": "beer_lambert_fade",
+                "enabled": true,
+                "survival_rgb": survival,
+                "model_or_algo_hash": "openscan-fade:0.1.0",
+            }]);
+            assert!(
+                serde_json::from_value::<RenderRepairRecord>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
         let mut blank = serde_json::to_value(record()).expect("json");
         blank["operations"] = serde_json::json!([{
             "op": "crosstalk_unmix",

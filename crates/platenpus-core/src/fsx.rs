@@ -164,62 +164,72 @@ pub struct ArchiveLock {
     _file: File,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LockAccess {
+    Exclusive,
+    Shared,
+}
+
+fn lock_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    options
+}
+
 impl ArchiveLock {
+    fn locked(path: &Path, file: File, access: LockAccess) -> Result<Self, CoreError> {
+        match access {
+            LockAccess::Exclusive => file.lock(),
+            LockAccess::Shared => file.lock_shared(),
+        }
+        .map_err(|source| CoreError::io(path, source))?;
+        Ok(Self { _file: file })
+    }
+
     pub fn create_for_init(root: &Path) -> Result<Self, CoreError> {
         ensure_dir(&archive_root(root))?;
         let path = lock_path(root);
         require_regular(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
+        let file = lock_options()
             .create(true)
             .truncate(false)
             .open(&path)
             .map_err(|source| CoreError::io(&path, source))?;
-        file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { _file: file })
+        Self::locked(&path, file, LockAccess::Exclusive)
     }
 
     pub fn acquire(root: &Path) -> Result<Self, CoreError> {
         let path = lock_path(root);
         require_regular(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(false)
-            .open(&path)
-            .map_err(|source| match source.kind() {
-                std::io::ErrorKind::NotFound => CoreError::LockMissing(path.clone()),
-                _ => CoreError::io(&path, source),
-            })?;
-        file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { _file: file })
+        let file =
+            lock_options()
+                .create(false)
+                .open(&path)
+                .map_err(|source| match source.kind() {
+                    std::io::ErrorKind::NotFound => CoreError::LockMissing(path.clone()),
+                    _ => CoreError::io(&path, source),
+                })?;
+        Self::locked(&path, file, LockAccess::Exclusive)
     }
 
     pub fn recreate(root: &Path) -> Result<Self, CoreError> {
         let path = lock_path(root);
         require_regular(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
+        let file = lock_options()
             .create_new(true)
             .open(&path)
             .map_err(|source| CoreError::io(&path, source))?;
-        file.lock().map_err(|source| CoreError::io(&path, source))?;
-        Ok(Self { _file: file })
+        Self::locked(&path, file, LockAccess::Exclusive)
     }
 
     pub fn shared(root: &Path) -> Result<Option<Self>, CoreError> {
         let path = lock_path(root);
         require_regular(&path)?;
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(CoreError::io(&path, source)),
-        };
-        file.lock_shared()
-            .map_err(|source| CoreError::io(&path, source))?;
-        Ok(Some(Self { _file: file }))
+        match File::open(&path) {
+            Ok(file) => Self::locked(&path, file, LockAccess::Shared).map(Some),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(CoreError::io(&path, source)),
+        }
     }
 }
 
@@ -294,7 +304,7 @@ fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
         if fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
-        match fs::hard_link(temp, &candidate) {
+        match fs::rename(temp, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(source) => return Err(CoreError::io(&candidate, source)),
@@ -312,7 +322,6 @@ fn stage_into_quarantine(
     let sealed = seal_temp(temp, digest).and_then(|()| publish(dir, temp, name));
     match sealed {
         Ok(candidate) => {
-            discard(temp);
             set_read_only(&candidate, true)?;
             sync_dir(dir)?;
             Ok(candidate)

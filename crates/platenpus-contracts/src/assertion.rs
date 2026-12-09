@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Contract, ContractError, CoordinateSpace, EdtfDate, Field, LogicalItemId, NonBlankText,
-    PersonId, ProducerVersion, RecordId, RectF64, Revision,
+    Contract, ContractError, CoordinateSpace, EdtfDate, Field, Latitude, LogicalItemId, Longitude,
+    NonBlankText, PersonId, ProducerVersion, RecordId, RectF64, Revision, UnitInterval,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -75,8 +75,8 @@ pub enum AssertionValue {
     },
     Place {
         place_label: NonBlankText,
-        lat: f64,
-        lon: f64,
+        lat: Latitude,
+        lon: Longitude,
         uncertainty_radius_m: f64,
         iptc_hierarchy: Vec<NonBlankText>,
     },
@@ -89,14 +89,6 @@ pub enum AssertionValue {
     Text {
         text: NonBlankText,
     },
-}
-
-fn finite_lat(lat: f64) -> bool {
-    lat.is_finite() && (-90.0..=90.0).contains(&lat)
-}
-
-fn finite_lon(lon: f64) -> bool {
-    lon.is_finite() && (-180.0..=180.0).contains(&lon)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,7 +106,7 @@ pub struct Evidence {
 pub struct Provenance {
     pub asserted_by: AssertedBy,
     pub model_id: Option<NonBlankText>,
-    pub confidence: f64,
+    pub confidence: UnitInterval,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,9 +132,6 @@ impl AssertionRecord {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
-        if !(0.0..=1.0).contains(&self.provenance.confidence) {
-            return Err(ContractError::FieldValueMismatch(Field::Confidence));
-        }
         self.field_name.accepts(&self.value)?;
         if self.subject.kind() != self.field_name.subject_kind() {
             return Err(ContractError::FieldValueMismatch(Field::Subject));
@@ -176,17 +165,10 @@ impl FieldName {
             (
                 Self::DepictedPlace,
                 AssertionValue::Place {
-                    lat,
-                    lon,
                     uncertainty_radius_m,
                     ..
                 },
-            ) => {
-                finite_lat(*lat)
-                    && finite_lon(*lon)
-                    && uncertainty_radius_m.is_finite()
-                    && *uncertainty_radius_m >= 0.0
-            }
+            ) => uncertainty_radius_m.is_finite() && *uncertainty_radius_m >= 0.0,
             (
                 Self::BackAddressText | Self::CaptionText | Self::FilmStockNote,
                 AssertionValue::Text { .. },
@@ -233,7 +215,7 @@ mod tests {
             provenance: Provenance {
                 asserted_by: AssertedBy::User,
                 model_id: None,
-                confidence: 1.0,
+                confidence: UnitInterval::new(1.0).expect("confidence"),
             },
             state: AssertionState::Confirmed,
             superseded_revision: None,
@@ -251,8 +233,8 @@ mod tests {
     fn place(label: &str, lat: f64, lon: f64, radius: f64) -> AssertionValue {
         AssertionValue::Place {
             place_label: text(label),
-            lat,
-            lon,
+            lat: Latitude::new(lat).expect("latitude"),
+            lon: Longitude::new(lon).expect("longitude"),
             uncertainty_radius_m: radius,
             iptc_hierarchy: vec![text("Turkey")],
         }

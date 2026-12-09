@@ -56,17 +56,17 @@ fn every_archived_record_round_trips_byte_for_byte() {
 
 #[test]
 fn capture_rejects_every_out_of_domain_numeric_field() {
-    for dpi in [0.0, -1.0, f64::NAN] {
-        let mut capture = hardware_capture();
-        if let Some(settings) = capture.requested_settings.as_mut() {
-            settings.dpi = dpi;
-        }
-        assert_eq!(
-            capture.validate(),
-            Err(ContractError::FieldValueMismatch(
-                Field::RequestedSettingsDpi
-            )),
-            "dpi {dpi}"
+    for (pointer, value) in [
+        ("/requested_settings/dpi", serde_json::json!(0.0)),
+        ("/requested_settings/dpi", serde_json::json!(-1.0)),
+        ("/actual_settings/dpi_x", serde_json::json!(0.0)),
+        ("/actual_settings/dpi_y", serde_json::json!(-600.0)),
+    ] {
+        let mut capture = serde_json::to_value(hardware_capture()).expect("capture json");
+        *capture.pointer_mut(pointer).expect("numeric field") = value.clone();
+        assert!(
+            serde_json::from_value::<CaptureRecord>(capture).is_err(),
+            "{pointer} = {value} must never deserialize"
         );
     }
     let mut exposure = hardware_capture();
@@ -79,17 +79,6 @@ fn capture_rejects_every_out_of_domain_numeric_field() {
             Field::RequestedSettingsExposureEv
         ))
     );
-    for (x, y) in [(0.0, 600.0), (600.0, 0.0)] {
-        let mut capture = hardware_capture();
-        if let Some(actual) = capture.actual_settings.as_mut() {
-            actual.dpi_x = x;
-            actual.dpi_y = y;
-        }
-        assert_eq!(
-            capture.validate(),
-            Err(ContractError::FieldValueMismatch(Field::ActualSettingsDpi))
-        );
-    }
 }
 
 #[test]
@@ -169,7 +158,8 @@ fn geometry_rejects_a_non_finite_rotation_and_a_back_without_a_capture() {
     let mut unpaired: ItemGeometryRecord = typed(&value(&boxed, "geom_p2_rev2"));
     unpaired.back_association.capture = None;
     unpaired.back_association.status = BackStatus::NoneCaptured;
-    unpaired.back_association.pair_confidence = Some(1.0);
+    unpaired.back_association.pair_confidence =
+        Some(platenpus_contracts::UnitInterval::new(1.0).expect("confidence"));
     assert_eq!(
         unpaired.validate(),
         Err(ContractError::FieldValueMismatch(Field::CaptureId))
@@ -308,7 +298,8 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
     let boxed = WorkedBox::seeded("repair-safety");
     let mut render: RenderRepairRecord = typed(&value(&boxed, "ren_p1_rev1"));
     assert_eq!(render.validate(), Ok(()));
-    render.repair_safety.changed_fraction = 0.5;
+    render.repair_safety.changed_fraction =
+        platenpus_contracts::UnitInterval::new(0.5).expect("changed fraction");
     assert_eq!(
         render.validate(),
         Err(ContractError::FieldValueMismatch(
@@ -320,6 +311,9 @@ fn a_changed_fraction_needs_its_measured_mask_and_positive_regions() {
     render.repair_safety.user_protected_regions_px =
         vec![platenpus_contracts::BoundsPx::new([10, 10, 20, 20]).expect("region")];
     assert_eq!(render.validate(), Ok(()));
+    let mut json = serde_json::to_value(&render).expect("json");
+    json["repair_safety"]["changed_fraction"] = serde_json::json!(1.5);
+    assert!(serde_json::from_value::<RenderRepairRecord>(json).is_err());
     let mut json = serde_json::to_value(&render).expect("json");
     json["repair_safety"]["user_protected_regions_px"] = serde_json::json!([[10, 10, 10, 20]]);
     assert!(serde_json::from_value::<RenderRepairRecord>(json).is_err());

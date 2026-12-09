@@ -1168,11 +1168,12 @@ fn attach_refuses_a_rolled_back_or_future_archive_without_writing_anything() {
             &format!("preview={preview}"),
         ]);
         assert_eq!(refused["error_kind"], "archive", "{label}: {refused}");
-        assert!(
-            matches!(
-                refused["archive_issue"]["kind"].as_str(),
-                Some("manifest_mismatch" | "manifest_version_unsupported")
-            ),
+        let expected_kind = match label {
+            "rollback" => "manifest_mismatch",
+            _ => "manifest_version_unsupported",
+        };
+        assert_eq!(
+            refused["archive_issue"]["kind"], expected_kind,
             "{label}: {refused}"
         );
         assert_eq!(workspace.staged_count(), before, "{label}");
@@ -1254,6 +1255,18 @@ fn a_stored_asset_conflict_reports_its_path_and_fault() {
         receipt["record"]["channel_planes"][0]["path"]
     );
     assert_eq!(refused["asset_issue"]["fault"], "hash_mismatch");
+    let settled_retry = workspace.fails_with(
+        &workspace.ingest_args(
+            &workspace.scan("incoming", "scan.tif", b"asset-conflict-payload"),
+            "cap_asset",
+        ),
+        "asset",
+    );
+    assert_eq!(
+        settled_retry["asset_issue"]["path"],
+        receipt["record"]["channel_planes"][0]["path"]
+    );
+    assert_eq!(settled_retry["asset_issue"]["fault"], "hash_mismatch");
     let message = refused["message"].as_str().expect("message");
     assert!(
         message.contains("hash mismatch"),
