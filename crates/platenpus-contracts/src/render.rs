@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Contract, ContractError, LogicalItemId, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest,
+    Sha256Digest, require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -177,13 +177,36 @@ impl IrRegistration {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ByteIdenticalOutsideMask {
+    #[default]
+    Verified,
+}
+
+impl Serialize for ByteIdenticalOutsideMask {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteIdenticalOutsideMask {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match bool::deserialize(deserializer)? {
+            true => Ok(Self::Verified),
+            false => Err(serde::de::Error::custom(
+                "outside_mask_byte_identical must be true",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairSafety {
     pub candidate_mask_sha256: Option<Sha256Digest>,
     pub actual_changed_mask_sha256: Option<Sha256Digest>,
     pub changed_fraction: f64,
-    pub outside_mask_byte_identical: bool,
+    pub outside_mask_byte_identical: ByteIdenticalOutsideMask,
     pub user_protected_regions_px: Vec<[u32; 4]>,
     pub user_overrides: Vec<UserOverrideKind>,
 }
@@ -192,11 +215,6 @@ impl RepairSafety {
     pub fn validate(&self) -> Result<(), ContractError> {
         if !(0.0..=1.0).contains(&self.changed_fraction) {
             return Err(ContractError::FieldValueMismatch("changed_fraction"));
-        }
-        if !self.outside_mask_byte_identical {
-            return Err(ContractError::FieldValueMismatch(
-                "outside_mask_byte_identical",
-            ));
         }
         Ok(())
     }
@@ -209,6 +227,12 @@ pub struct OutputArtifacts {
     pub master_ir_tiff_sha256: Option<Sha256Digest>,
     pub master_icc_profile: String,
     pub preview_srgb_sha256: Sha256Digest,
+}
+
+impl OutputArtifacts {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        require_text(&self.master_icc_profile, "master_icc_profile")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,8 +259,12 @@ impl RenderRepairRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.repair_safety.validate()?;
+        self.output_artifacts.validate()?;
         if let Some(registration) = &self.ir_registration {
             registration.validate()?;
+            if registration.applied && self.immutable_original_ref.ir_sha256.is_none() {
+                return Err(ContractError::FieldValueMismatch("ir_registration.applied"));
+            }
         }
         for operation in &self.operations {
             operation.validate()?;
@@ -264,4 +292,90 @@ fn validate_film_physics(physics: &FilmPhysics) -> Result<(), ContractError> {
         return Err(ContractError::FieldValueMismatch("crosstalk_3x3"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> RenderRepairRecord {
+        RenderRepairRecord {
+            schema_version: RenderRepairRecord::SCHEMA,
+            id: RecordId::new("ren_unit").unwrap(),
+            revision: Revision::new(1).unwrap(),
+            producer_version: ProducerVersion::new("test/1").unwrap(),
+            logical_item_id: LogicalItemId::new("item_unit").unwrap(),
+            immutable_original_ref: ImmutableOriginalRef {
+                capture_id: RecordId::new("cap_unit").unwrap(),
+                item_geometry_revision: Revision::new(1).unwrap(),
+                rgb_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
+                ir_sha256: None,
+            },
+            working_space: WorkingSpace::LinearSrgb,
+            film_physics: None,
+            ir_registration: None,
+            operations: Vec::new(),
+            repair_safety: RepairSafety {
+                candidate_mask_sha256: None,
+                actual_changed_mask_sha256: None,
+                changed_fraction: 0.0,
+                outside_mask_byte_identical: ByteIdenticalOutsideMask::Verified,
+                user_protected_regions_px: Vec::new(),
+                user_overrides: Vec::new(),
+            },
+            output_artifacts: OutputArtifacts {
+                master_rgb_tiff_sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
+                master_ir_tiff_sha256: None,
+                master_icc_profile: "Display P3".to_owned(),
+                preview_srgb_sha256: Sha256Digest::from_hex(&"3".repeat(64)).unwrap(),
+            },
+            preview_path: None,
+        }
+    }
+
+    #[test]
+    fn ir_registration_can_never_apply_without_an_ir_digest() {
+        let mut record = record();
+        record.ir_registration = Some(IrRegistration {
+            applied: true,
+            bailout_reason: None,
+            row_drift_px: 0.0,
+            col_drift_px: 0.0,
+            ghost_correlation: Some(0.9),
+        });
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("ir_registration.applied"))
+        );
+        record.immutable_original_ref.ir_sha256 =
+            Some(Sha256Digest::from_hex(&"4".repeat(64)).unwrap());
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn repair_outside_the_mask_can_never_claim_a_difference() {
+        let safety = RepairSafety {
+            candidate_mask_sha256: None,
+            actual_changed_mask_sha256: None,
+            changed_fraction: 0.0,
+            outside_mask_byte_identical: ByteIdenticalOutsideMask::Verified,
+            user_protected_regions_px: Vec::new(),
+            user_overrides: Vec::new(),
+        };
+        assert_eq!(safety.validate(), Ok(()));
+        let text = serde_json::to_string(&safety).unwrap();
+        assert!(text.contains("\"outside_mask_byte_identical\":true"));
+        let broken = text.replace(":true", ":false");
+        assert!(serde_json::from_str::<RepairSafety>(&broken).is_err());
+    }
+
+    #[test]
+    fn master_icc_profile_can_never_be_blank() {
+        let mut record = record();
+        record.output_artifacts.master_icc_profile = "   ".to_owned();
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::EmptyField("master_icc_profile"))
+        );
+    }
 }

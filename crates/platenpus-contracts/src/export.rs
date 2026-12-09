@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     AttemptId, Contract, ContractError, EdtfDate, LogicalItemId, ProducerVersion, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest,
+    RelativeAssetPath, Revision, Sha256Digest, require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -92,6 +92,13 @@ pub struct Destination {
     pub contract_version: String,
 }
 
+impl Destination {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        require_text(&self.target_id, "destination.target_id")?;
+        require_text(&self.contract_version, "destination.contract_version")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemRevisionRefs {
@@ -134,6 +141,7 @@ impl ExportIntentAndReceipt {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
+        self.destination.validate()?;
         match (self.status, &self.retained_payload_path, &self.remote_id) {
             (ReceiptStatus::UncertainLostAck, None, _) => {
                 Err(ContractError::FieldValueMismatch("retained_payload_path"))
@@ -148,5 +156,40 @@ impl ExportIntentAndReceipt {
                 _ => Ok(()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_identity_can_never_be_blank() {
+        for (target_id, contract_version, field) in [
+            ("", "gphotos_v1", "destination.target_id"),
+            ("  ", "gphotos_v1", "destination.target_id"),
+            ("album", "", "destination.contract_version"),
+            ("album", "\t", "destination.contract_version"),
+        ] {
+            let destination = Destination {
+                kind: DestinationKind::GooglePhotos,
+                target_id: target_id.to_owned(),
+                contract_version: contract_version.to_owned(),
+            };
+            assert_eq!(
+                destination.validate(),
+                Err(ContractError::EmptyField(field)),
+                "{field}"
+            );
+        }
+        assert!(
+            Destination {
+                kind: DestinationKind::GooglePhotos,
+                target_id: "album".to_owned(),
+                contract_version: "gphotos_v1".to_owned(),
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }

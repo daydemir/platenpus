@@ -8,10 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use crate::ledger::{
-    ArchiveManifest, Chain, LedgerEntry, LedgerRecord, ManifestRelation, ManifestState, read_chain,
-};
-use crate::verify::{ArchiveIssue, LogicalAudit};
+use crate::ledger::{ArchiveManifest, Chain, LedgerEntry, LedgerRecord, read_chain};
+use crate::verify::{ArchiveIssue, IssueKind, LogicalAudit};
 use crate::{CoreError, VerificationReport, fsx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +37,7 @@ pub struct ArchiveSummary {
     pub logical_item_ids: Vec<LogicalItemId>,
     pub assertions_by_state: BTreeMap<AssertionState, usize>,
     pub export_receipts_by_status: BTreeMap<ReceiptStatus, usize>,
-    pub geometry_revisions_by_item: BTreeMap<LogicalItemId, Vec<u32>>,
+    pub geometry_revisions_by_item: BTreeMap<LogicalItemId, Vec<Revision>>,
     pub preserved_blank_backs: usize,
     pub evaluation_runs: usize,
 }
@@ -69,7 +67,17 @@ pub fn init(root: &Path) -> Result<ArchiveSummary, CoreError> {
     fsx::ensure_root(root)?;
     fsx::write_atomic(&fsx::ledger_path(root), b"")?;
     fsx::write_json_atomic(&fsx::manifest_path(root), &ArchiveManifest::default())?;
-    Ok(LogicalAudit::default().summary(root))
+    Ok(ArchiveSummary {
+        archive_root: fsx::archive_root(root),
+        capture_count: 0,
+        logical_item_count: 0,
+        logical_item_ids: Vec::new(),
+        assertions_by_state: BTreeMap::new(),
+        export_receipts_by_status: BTreeMap::new(),
+        geometry_revisions_by_item: BTreeMap::new(),
+        preserved_blank_backs: 0,
+        evaluation_runs: 0,
+    })
 }
 
 fn reject_existing(root: &Path) -> Result<(), CoreError> {
@@ -105,11 +113,26 @@ pub fn status(root: &Path) -> Result<ArchiveSummary, CoreError> {
 }
 
 fn summarise(root: &Path, chain: &Chain) -> Result<ArchiveSummary, CoreError> {
+    let audit = audited(chain)?;
+    Ok(ArchiveSummary {
+        archive_root: fsx::archive_root(root),
+        capture_count: audit.capture_count(),
+        logical_item_count: audit.item_count(),
+        logical_item_ids: audit.logical_item_ids(),
+        assertions_by_state: audit.assertions_by_state(),
+        export_receipts_by_status: audit.receipts_by_status(),
+        geometry_revisions_by_item: audit.geometry_revisions(),
+        preserved_blank_backs: audit.preserved_blank_backs(),
+        evaluation_runs: audit.evaluation_runs(),
+    })
+}
+
+fn audited(chain: &Chain) -> Result<LogicalAudit, CoreError> {
     let mut audit = LogicalAudit::default();
     for record in chain.records()? {
         audit.observe(&record);
     }
-    Ok(audit.summary(root))
+    Ok(audit)
 }
 
 pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
@@ -128,53 +151,21 @@ fn preflight(chain: &Chain) -> Result<(), CoreError> {
     if let Some(issue) = chain.damage().into_iter().next() {
         return Err(CoreError::Archive(issue));
     }
-    require_manifest(chain, ManifestPolicy::Write)
-}
-
-#[derive(Clone, Copy)]
-enum ManifestPolicy {
-    Write,
-    Repair,
-}
-
-impl ManifestPolicy {
-    fn accepts(self, relation: ManifestRelation) -> bool {
-        match self {
-            Self::Write => matches!(relation, ManifestRelation::Current),
-            Self::Repair => !matches!(relation, ManifestRelation::Mismatch),
-        }
+    match chain.manifest_issue(true) {
+        None => Ok(()),
+        Some(issue) => Err(CoreError::Archive(issue)),
     }
 }
 
-fn require_manifest(chain: &Chain, policy: ManifestPolicy) -> Result<(), CoreError> {
-    let hashes = chain.hashes();
-    match &chain.manifest {
-        ManifestState::Parsed(manifest) => match policy.accepts(manifest.relation(&hashes)) {
-            true => Ok(()),
-            false => Err(CoreError::Archive(ArchiveIssue::ManifestMismatch {
-                expected_head: manifest.head_entry_sha256.clone(),
-                found_head: hashes.last().cloned(),
-                expected_count: manifest.record_count,
-                found_count: hashes.len(),
-            })),
-        },
-        ManifestState::Missing | ManifestState::Unreadable(_)
-            if matches!(policy, ManifestPolicy::Repair) =>
-        {
-            Ok(())
-        }
-        ManifestState::Missing => Err(CoreError::Archive(ArchiveIssue::ManifestMissing)),
-        ManifestState::Unreadable(detail) => {
-            Err(CoreError::Archive(ArchiveIssue::ManifestUnreadable {
-                detail: detail.clone(),
-            }))
-        }
-        ManifestState::UnsupportedVersion { found, expected } => Err(CoreError::Archive(
-            ArchiveIssue::ManifestVersionUnsupported {
-                found: *found,
-                expected: *expected,
-            },
-        )),
+fn require_repairable(chain: &Chain) -> Result<(), CoreError> {
+    match chain.manifest_issue(true) {
+        None => Ok(()),
+        Some(
+            ArchiveIssue::ManifestBehindLedger { .. }
+            | ArchiveIssue::ManifestMissing
+            | ArchiveIssue::ManifestUnreadable { .. },
+        ) => Ok(()),
+        Some(issue) => Err(CoreError::Archive(issue)),
     }
 }
 
@@ -205,10 +196,7 @@ fn commit_locked(
 }
 
 fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
-    let mut audit = LogicalAudit::default();
-    for existing in chain.records()? {
-        audit.observe(&existing);
-    }
+    let mut audit = audited(chain)?;
     let mut issues = audit.observe(record);
     issues.extend(audit.final_issues());
     match issues.into_iter().next() {
@@ -218,11 +206,11 @@ fn admit(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
 }
 
 fn check_capture_assets(root: &Path, record: &LedgerRecord) -> Result<(), CoreError> {
-    match record
-        .channel_planes()
-        .iter()
-        .find_map(|plane| crate::verify::asset_issue(root, plane))
-    {
+    let issue = match record {
+        LedgerRecord::Capture(capture) => crate::verify::capture_assets_issue(root, capture),
+        _ => None,
+    };
+    match issue {
         None => Ok(()),
         Some(issue) => Err(CoreError::Invariant(issue)),
     }
@@ -232,7 +220,7 @@ pub fn repair_manifest(root: &Path) -> Result<RepairReceipt, CoreError> {
     fsx::require(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = read_chain(root)?;
-    require_manifest(&chain, ManifestPolicy::Repair)?;
+    require_repairable(&chain)?;
     let ledger_action = repair_ledger(root, &chain)?;
     let chain = read_chain(root)?;
     assert_repaired(&chain)?;
@@ -254,13 +242,13 @@ fn repair_ledger(root: &Path, chain: &Chain) -> Result<LedgerRepair, CoreError> 
     let damage = chain.damage();
     let byte_offset = match damage.as_slice() {
         [] => return Ok(LedgerRepair::None),
+        [ArchiveIssue::UnterminatedLedgerTail { .. }] => {
+            fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
+            return Ok(LedgerRepair::Terminated);
+        }
         [ArchiveIssue::TornLedgerTail { byte_offset, .. }] => *byte_offset,
         [issue, ..] => return Err(CoreError::Archive(issue.clone())),
     };
-    if byte_offset == chain.length {
-        fsx::append_bytes(&fsx::ledger_path(root), b"\n")?;
-        return Ok(LedgerRepair::Terminated);
-    }
     let tail = fsx::read_tail(&fsx::ledger_path(root), byte_offset)?;
     let name = format!("ledger-tail-{byte_offset}.bin");
     let written = fsx::write_new(&fsx::quarantine_dir(root), &name, &tail)?;
@@ -313,7 +301,7 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
     let record = capture_record(&request, &relative, &digest, &original_filename)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = preflighted(root)?;
-    if let Some(receipt) = settled_capture(&chain, &record)? {
+    if let Some(receipt) = settled_capture(root, &chain, &record)? {
         return Ok(receipt);
     }
     admit(&chain, &LedgerRecord::Capture(Box::new(record.clone())))?;
@@ -332,43 +320,55 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<IngestReceipt,
 }
 
 fn settled_capture(
+    root: &Path,
     chain: &Chain,
     record: &CaptureRecord,
 ) -> Result<Option<IngestReceipt>, CoreError> {
-    let capture = chain
-        .entries()
-        .enumerate()
-        .find_map(|(position, entry)| match entry.parse() {
-            Ok(LedgerRecord::Capture(prior)) if prior.id == record.id => {
+    let settled = chain.entries().zip(chain.records()?).enumerate().find_map(
+        |(position, (entry, existing))| match existing {
+            LedgerRecord::Capture(prior) if prior.id == record.id => {
                 Some((position, prior, entry.entry_sha256.clone()))
             }
             _ => None,
-        });
-    match capture {
-        None => Ok(None),
-        Some((position, prior, entry_sha256)) if same_capture(&prior, record) => {
-            Ok(Some(IngestReceipt {
-                record: *prior,
-                entry_sha256,
-                sequence: position + 1,
-            }))
-        }
-        Some(_) => Err(CoreError::Invariant(crate::verify::IssueKind::DuplicateId)),
+        },
+    );
+    let Some((position, prior, entry_sha256)) = settled else {
+        return Ok(None);
+    };
+    prior.validate().map_err(CoreError::Contract)?;
+    if !same_capture(&prior, record) {
+        return Err(CoreError::Invariant(IssueKind::DuplicateId));
     }
+    if let Some(issue) = crate::verify::capture_assets_issue(root, &prior) {
+        return Err(CoreError::Invariant(issue));
+    }
+    Ok(Some(IngestReceipt {
+        record: *prior,
+        entry_sha256,
+        sequence: position + 1,
+    }))
 }
 
 fn same_capture(prior: &CaptureRecord, record: &CaptureRecord) -> bool {
-    let digests = |capture: &CaptureRecord| {
+    let planes = |capture: &CaptureRecord| {
         capture
             .channel_planes
             .iter()
-            .map(|plane| plane.sha256.clone())
+            .map(|plane| {
+                (
+                    plane.role,
+                    plane.path.clone(),
+                    plane.original_filename.clone(),
+                    plane.sha256.clone(),
+                )
+            })
             .collect::<Vec<_>>()
     };
-    prior.batch_id == record.batch_id
+    prior.acquisition_kind == record.acquisition_kind
+        && prior.batch_id == record.batch_id
         && prior.physical_side == record.physical_side
         && prior.captured_at_utc == record.captured_at_utc
-        && digests(prior) == digests(record)
+        && planes(prior) == planes(record)
 }
 
 fn file_parts(source: &Path) -> Result<(String, String), CoreError> {
@@ -422,9 +422,9 @@ fn capture_record(
     Ok(record)
 }
 
-pub fn verify(root: &Path) -> Result<VerificationReport, CoreError> {
+pub fn verify(root: &Path, anchor: Option<Sha256Digest>) -> Result<VerificationReport, CoreError> {
     fsx::require(root)?;
     let _lock = fsx::ArchiveLock::acquire(root)?;
     let chain = read_chain(root)?;
-    crate::verify::verify(root, &chain)
+    crate::verify::verify(root, &chain, anchor)
 }

@@ -17,8 +17,6 @@ pub enum ContractError {
     InvalidContainerBitDepth(u16),
     #[error("invalid exif orientation: {0}")]
     InvalidExifOrientation(u8),
-    #[error("invalid physical side: {0}")]
-    InvalidPhysicalSide(String),
     #[error("transmittance must be finite and not negative")]
     InvalidTransmittance,
     #[error("base transmittance must be finite and within (0, 1]")]
@@ -37,6 +35,13 @@ pub enum ContractError {
     SchemaMismatch { expected: Contract, found: Contract },
     #[error("value does not match field {0}")]
     FieldValueMismatch(&'static str),
+}
+
+pub(crate) fn require_text(value: &str, field: &'static str) -> Result<(), ContractError> {
+    if value.trim().is_empty() {
+        return Err(ContractError::EmptyField(field));
+    }
+    Ok(())
 }
 
 macro_rules! string_newtype {

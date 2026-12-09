@@ -168,9 +168,9 @@ fn help_and_version_exit_zero_with_human_text() {
     for side in [
         "front",
         "back",
-        "duplex-front",
-        "duplex-back",
-        "film-strip",
+        "duplex_front",
+        "duplex_back",
+        "film_strip",
         "unknown",
     ] {
         assert!(stdout.contains(side), "--side must list {side}: {stdout}");
@@ -730,4 +730,49 @@ fn stale_manifest_temp_does_not_brick_the_cli() {
     let source = workspace.scan("incoming", "scan.tif", b"after-crash");
     workspace.value(&workspace.ingest_args(&source, "cap_after"));
     assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+}
+
+#[test]
+fn verify_anchor_catches_a_rollback_with_a_rewritten_manifest() {
+    let workspace = Workspace::new("anchor");
+    workspace.value(&["init"]);
+    let first = workspace.value(&workspace.ingest_args(
+        &workspace.scan("dir_a", "scan.tif", b"anchor-payload-a"),
+        "cap_anchor_01",
+    ));
+    let second = workspace.value(&workspace.ingest_args(
+        &workspace.scan("dir_b", "scan.tif", b"anchor-payload-b"),
+        "cap_anchor_02",
+    ));
+    let anchor = first["entry_sha256"].as_str().expect("anchor").to_owned();
+    let head = second["entry_sha256"].as_str().expect("head").to_owned();
+    let dropped = second["record"]["channel_planes"][0]["path"]
+        .as_str()
+        .expect("path")
+        .to_owned();
+    std::fs::remove_file(workspace.archive().join(&dropped)).expect("drop asset");
+    let ledger = workspace.archive().join("ledger.jsonl");
+    let text = std::fs::read_to_string(&ledger).expect("ledger");
+    let kept: Vec<&str> = text.lines().take(1).collect();
+    std::fs::write(&ledger, format!("{}\n", kept.join("\n"))).expect("truncate ledger");
+    std::fs::write(
+        workspace.archive().join("manifest.json"),
+        serde_json::json!({
+            "format_version": 1,
+            "head_entry_sha256": anchor,
+            "record_count": 1,
+        })
+        .to_string(),
+    )
+    .expect("rewrite manifest");
+    assert_eq!(workspace.value(&["verify"])["ok"], Value::Bool(true));
+
+    let (success, report, _) = workspace.invoke(&["verify", "--anchor", &head]);
+    assert!(!success);
+    let value = parse(&report);
+    assert_eq!(value["archive_issues"][0]["kind"], "anchor_missing");
+    assert_eq!(value["archive_issues"][0]["anchor"], head);
+
+    let (success, report, _) = workspace.invoke(&["verify", "--anchor", &anchor]);
+    assert!(success, "{report}");
 }

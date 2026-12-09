@@ -261,7 +261,7 @@ Produced by: `climb-color` & `climb-restore` → Consumed by: `climb-design`, `c
         "candidate_mask_sha256": { "type": ["string", "null"] },
         "actual_changed_mask_sha256": { "type": ["string", "null"] },
         "changed_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
-        "outside_mask_byte_identical": { "type": "boolean" },
+        "outside_mask_byte_identical": { "const": true, "description": "Compile-time verified: no pixel outside the declared repair mask may change." },
         "user_protected_regions_px": { "type": "array" },
         "user_overrides": { "type": "array" }
       }
@@ -300,13 +300,14 @@ Produced by: `climb-enrich` (OCR/VLM/Face Clustering) and user edits → Consume
     "subject_kind": { "enum": ["item", "face_region", "inscription_span"] },
     "subject_key": {
       "type": ["string", "null"],
-      "description": "Stable face identity anchor (the face-cluster id). Required for face_region, null otherwise. Supersede lineage for faces is keyed on this value, never on box_px."
+      "description": "Stable face identity anchor (the face-cluster id). Required for face_region and forbidden for item and inscription_span. Supersede lineage for faces is keyed on this value, never on box_px."
     },
     "field_name": {
       "enum": [
         "exposure_date_edtf", "lab_processing_date_edtf", "depicted_place",
         "back_address_text", "caption_text", "person_identity", "film_stock_note"
-      ]
+      ],
+      "description": "Each field_name owns exactly one subject_kind: person_identity is face_region; every other field is item."
     },
     "value": {
       "type": "object",
@@ -435,7 +436,17 @@ Produced by: Every `$climb` runner → Consumed by: Common Attempt Log & Promoti
         "point_estimate": { "type": "number" },
         "ci95_low": { "type": "number" },
         "ci95_high": { "type": "number" },
-        "per_stratum": { "type": "object" }
+        "per_stratum": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["point_estimate", "sample_count"],
+            "properties": {
+              "point_estimate": { "type": "number" },
+              "sample_count": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
       }
     },
     "cost_and_time": {

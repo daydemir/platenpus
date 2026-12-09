@@ -155,20 +155,37 @@ impl AssertionRecord {
         {
             return Err(ContractError::FieldValueMismatch("region_px"));
         }
-        match (self.subject_kind, &self.subject_key) {
-            (SubjectKind::FaceRegion, Some(_)) => {}
+        let required = self.field_name.subject_kind();
+        if self.subject_kind != required {
+            return Err(ContractError::FieldValueMismatch("subject_kind"));
+        }
+        match (required, &self.subject_key) {
             (SubjectKind::FaceRegion, None) => {
                 return Err(ContractError::EmptyField("subject_key"));
             }
-            (SubjectKind::Item | SubjectKind::InscriptionSpan, None) => {}
             (SubjectKind::Item | SubjectKind::InscriptionSpan, Some(_)) => {
                 return Err(ContractError::FieldValueMismatch("subject_key"));
             }
+            _ => {}
         }
         match (self.state, self.superseded_revision) {
             (AssertionState::Confirmed | AssertionState::Suggested, None) => Ok(()),
             (_, Some(previous)) if previous.get() < self.revision.get() => Ok(()),
             _ => Err(ContractError::FieldValueMismatch("superseded_revision")),
+        }
+    }
+}
+
+impl FieldName {
+    pub const fn subject_kind(self) -> SubjectKind {
+        match self {
+            Self::PersonIdentity => SubjectKind::FaceRegion,
+            Self::ExposureDateEdtf
+            | Self::LabProcessingDateEdtf
+            | Self::DepictedPlace
+            | Self::BackAddressText
+            | Self::CaptionText
+            | Self::FilmStockNote => SubjectKind::Item,
         }
     }
 }
@@ -218,14 +235,19 @@ mod tests {
     use super::*;
 
     fn record(field_name: FieldName, value: AssertionValue) -> AssertionRecord {
+        let subject_kind = field_name.subject_kind();
+        let subject_key = match subject_kind {
+            SubjectKind::FaceRegion => Some(RecordId::new("face_01").unwrap()),
+            SubjectKind::Item | SubjectKind::InscriptionSpan => None,
+        };
         AssertionRecord {
             schema_version: AssertionRecord::SCHEMA,
             id: RecordId::new("asrt").unwrap(),
             revision: Revision::new(1).unwrap(),
             producer_version: ProducerVersion::new("test/1").unwrap(),
             logical_item_id: LogicalItemId::new("item_P1").unwrap(),
-            subject_kind: SubjectKind::Item,
-            subject_key: None,
+            subject_kind,
+            subject_key,
             field_name,
             value,
             evidence: None,
@@ -281,7 +303,40 @@ mod tests {
             ),
         ];
         for (field, value) in cases {
-            assert_eq!(record(field, value).validate(), Ok(()), "{field:?}");
+            let built = record(field, value.clone());
+            assert_eq!(built.subject_kind, field.subject_kind(), "{field:?}");
+            assert_eq!(built.validate(), Ok(()), "{field:?}");
+            for other in [
+                AssertionValue::Text {
+                    text: "Summer".to_owned(),
+                },
+                AssertionValue::Date {
+                    edtf: EdtfDate::parse("1986-22").unwrap(),
+                    human_label: "Summer 1986".to_owned(),
+                },
+                place("Bodrum", 37.03, 27.43, 250.0),
+            ] {
+                if core::mem::discriminant(&other) == core::mem::discriminant(&value) {
+                    continue;
+                }
+                assert_eq!(
+                    record(field, other).validate(),
+                    Err(ContractError::FieldValueMismatch("value")),
+                    "{field:?} must reject a different value variant"
+                );
+            }
+            for subject_kind in [SubjectKind::Item, SubjectKind::FaceRegion] {
+                if subject_kind == built.subject_kind {
+                    continue;
+                }
+                let mut wrong = built.clone();
+                wrong.subject_kind = subject_kind;
+                assert_eq!(
+                    wrong.validate(),
+                    Err(ContractError::FieldValueMismatch("subject_kind")),
+                    "{field:?} with {subject_kind:?}"
+                );
+            }
         }
         assert_eq!(
             record(
@@ -309,6 +364,45 @@ mod tests {
                 Err(ContractError::FieldValueMismatch("value"))
             );
         }
+    }
+
+    #[test]
+    fn person_identity_belongs_to_a_face_region_and_nothing_else() {
+        let person = AssertionValue::Person {
+            local_person_id: PersonId::new("person_ali").unwrap(),
+            display_name: "Ali".to_owned(),
+            box_px: [10.0, 10.0, 20.0, 20.0],
+            coordinate_space: CoordinateSpace::CanonicalOriented,
+        };
+        let mut item_subject = record(FieldName::PersonIdentity, person.clone());
+        item_subject.subject_kind = SubjectKind::Item;
+        item_subject.subject_key = None;
+        assert_eq!(
+            item_subject.validate(),
+            Err(ContractError::FieldValueMismatch("subject_kind"))
+        );
+        let mut missing_key = record(FieldName::PersonIdentity, person);
+        missing_key.subject_key = None;
+        assert_eq!(
+            missing_key.validate(),
+            Err(ContractError::EmptyField("subject_key"))
+        );
+    }
+
+    #[test]
+    fn item_fields_can_never_be_attached_to_a_face_region() {
+        let mut record = record(
+            FieldName::CaptionText,
+            AssertionValue::Text {
+                text: "Summer".to_owned(),
+            },
+        );
+        record.subject_kind = SubjectKind::FaceRegion;
+        record.subject_key = Some(RecordId::new("face_01").unwrap());
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("subject_kind"))
+        );
     }
 
     #[test]

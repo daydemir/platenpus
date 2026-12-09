@@ -225,6 +225,15 @@ impl BackAssociation {
         if paired != self.capture_id.is_some() {
             return Err(ContractError::FieldValueMismatch("capture_id"));
         }
+        if self
+            .polygon_px
+            .as_ref()
+            .is_some_and(|polygon| polygon.len() < 4)
+        {
+            return Err(ContractError::FieldValueMismatch(
+                "back_association.polygon_px",
+            ));
+        }
         if self.rotation_deg.is_some_and(|value| !value.is_finite()) {
             return Err(ContractError::FieldValueMismatch(
                 "back_association.rotation_deg",
@@ -260,10 +269,16 @@ impl ItemGeometryRecord {
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
         self.back_association.validate()?;
-        match &self.front_region {
-            Some(region) => region.validate(),
-            None if self.item_kind == ItemKind::OrphanBack => Ok(()),
-            None => Err(ContractError::FieldValueMismatch("front_region")),
+        match (self.item_kind, &self.front_region) {
+            (ItemKind::OrphanBack, Some(_)) => Err(ContractError::FieldValueMismatch("item_kind")),
+            (ItemKind::OrphanBack, None)
+                if self.back_association.status == BackStatus::NoneCaptured =>
+            {
+                Err(ContractError::FieldValueMismatch("back_association.status"))
+            }
+            (ItemKind::OrphanBack, None) => Ok(()),
+            (_, Some(region)) => region.validate(),
+            (_, None) => Err(ContractError::FieldValueMismatch("front_region")),
         }
     }
 }
@@ -357,6 +372,85 @@ mod tests {
         assert_eq!(
             OutputDimensions::new(0, 10),
             Err(ContractError::EmptyField("output_dimensions_px"))
+        );
+    }
+
+    fn association(status: &str) -> BackAssociation {
+        serde_json::from_value(serde_json::json!({
+            "status": status,
+            "capture_id": null,
+            "capture_sha256": null,
+            "polygon_px": null,
+            "rotation_deg": null,
+            "pair_confidence": null,
+            "flip_model_used": "none",
+            "blank_back_detected": false,
+            "preserved_in_archive": true,
+            "candidate_alternatives": [],
+        }))
+        .expect("association")
+    }
+
+    fn orphan(item_kind: ItemKind, back: BackAssociation) -> ItemGeometryRecord {
+        ItemGeometryRecord {
+            schema_version: ItemGeometryRecord::SCHEMA,
+            id: RecordId::new("geom_unit").unwrap(),
+            revision: Revision::new(1).unwrap(),
+            producer_version: ProducerVersion::new("test/1").unwrap(),
+            logical_item_id: LogicalItemId::new("item_unit").unwrap(),
+            item_kind,
+            sequence_index: 1,
+            front_region: None,
+            back_association: back,
+            review_state: ReviewState::Confirmed,
+        }
+    }
+
+    #[test]
+    fn a_back_polygon_can_never_have_fewer_than_four_corners() {
+        let mut back = association("unmatched");
+        back.polygon_px = Some(vec![
+            PointPx::from_pair([0.0, 0.0]).unwrap(),
+            PointPx::from_pair([1.0, 0.0]).unwrap(),
+            PointPx::from_pair([1.0, 1.0]).unwrap(),
+        ]);
+        assert_eq!(
+            back.validate(),
+            Err(ContractError::FieldValueMismatch(
+                "back_association.polygon_px"
+            ))
+        );
+        back.polygon_px = Some(polygon([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap());
+        assert_eq!(back.validate(), Ok(()));
+    }
+
+    #[test]
+    fn an_orphan_back_can_never_carry_a_front_or_an_uncaptured_status() {
+        assert_eq!(
+            orphan(ItemKind::OrphanBack, association("unmatched")).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            orphan(ItemKind::OrphanBack, association("none_captured")).validate(),
+            Err(ContractError::FieldValueMismatch("back_association.status"))
+        );
+        let mut with_front = orphan(ItemKind::OrphanBack, association("unmatched"));
+        with_front.front_region = Some(FrontRegion {
+            capture_id: RecordId::new("cap_unit").unwrap(),
+            capture_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
+            coordinate_space: CoordinateSpace::SourceRaw,
+            polygon_px: polygon([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap(),
+            rotation_deg: 0.0,
+            source_to_canonical_3x3: AffineMatrix::new([
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            ])
+            .unwrap(),
+            retained_border_intent: RetainedBorderIntent::TightContent,
+            output_dimensions_px: None,
+        });
+        assert_eq!(
+            with_front.validate(),
+            Err(ContractError::FieldValueMismatch("item_kind"))
         );
     }
 }

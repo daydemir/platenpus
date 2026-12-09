@@ -12,7 +12,7 @@ name = "platenpus"
 path = "src/main.rs"
 
 [dependencies]
-platenpus-contracts.workspace = true
+platenpus-contracts = { workspace = true, features = ["cli"] }
 platenpus-core.workspace = true
 clap.workspace = true
 serde.workspace = true

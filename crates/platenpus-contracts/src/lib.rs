@@ -39,10 +39,11 @@ pub use geometry::{
     RetainedBorderIntent, ReviewState, polygon,
 };
 pub use render::{
-    ColorimetricIntent, DensityFormula, FilmPhysics, ImmutableOriginalRef, IrBailoutReason,
-    IrRegistration, Operation, OutputArtifacts, Polarity, RenderRepairRecord, RepairSafety,
-    StockMedium, UserOverrideKind, WorkingSpace,
+    ByteIdenticalOutsideMask, ColorimetricIntent, DensityFormula, FilmPhysics,
+    ImmutableOriginalRef, IrBailoutReason, IrRegistration, Operation, OutputArtifacts, Polarity,
+    RenderRepairRecord, RepairSafety, StockMedium, UserOverrideKind, WorkingSpace,
 };
+pub(crate) use scalar::require_text;
 pub use scalar::{
     AttemptId, BaselineId, BatchId, Contract, ContractError, CorpusId, GitSha, LogicalItemId,
     MetricName, PersonId, ProducerVersion, RecordId, RelativeAssetPath, Revision, UtcTimestamp,

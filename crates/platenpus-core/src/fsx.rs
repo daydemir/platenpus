@@ -344,17 +344,11 @@ pub struct LedgerLine {
 pub struct LedgerText {
     pub lines: Vec<LedgerLine>,
     pub fragment: Option<LedgerLine>,
-    pub terminated: bool,
-    pub length: u64,
 }
 
 pub fn read_ledger_text(path: &Path) -> Result<LedgerText, CoreError> {
     let bytes = read_bytes(path)?;
-    let mut ledger = LedgerText {
-        terminated: bytes.last() == Some(&b'\n'),
-        length: bytes.len() as u64,
-        ..LedgerText::default()
-    };
+    let mut ledger = LedgerText::default();
     let mut cursor = 0usize;
     let mut offset = 0u64;
     while let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'\n') {

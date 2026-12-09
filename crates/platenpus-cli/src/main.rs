@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand, value_parser};
 use platenpus_contracts::{
-    BatchId, PhysicalSide, ProducerVersion, RecordId, UtcTimestamp, relative_optical_density,
+    BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
+    relative_optical_density,
 };
 use platenpus_core::{
     ArchiveIssue, CoreError, ErrorKind, IngestRequest, ingest_file, init, repair_manifest, status,
@@ -14,8 +14,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-const UNREPRESENTABLE_ERROR: &str =
-    r#"{"error_kind":"json","message":"error output could not be serialized"}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,18 +47,16 @@ enum Command {
         capture_id: RecordId,
         #[arg(long, value_parser = value_parser!(BatchId))]
         batch_id: BatchId,
-        #[arg(
-            long,
-            value_name = "SIDE",
-            value_parser = PossibleValuesParser::new(PhysicalSide::ALL_NAMES)
-                .try_map(|text| text.parse::<PhysicalSide>())
-        )]
+        #[arg(long, value_name = "SIDE", value_enum)]
         side: PhysicalSide,
         #[arg(long, value_name = "RFC3339")]
         captured_at: UtcTimestamp,
     },
     #[command(about = "Verify ledger hash chain, manifest and every asset")]
-    Verify,
+    Verify {
+        #[arg(long, value_name = "SHA256")]
+        anchor: Option<Sha256Digest>,
+    },
     #[command(about = "Summarize captures, items, assertions and receipts")]
     Status,
     #[command(
@@ -134,6 +130,13 @@ impl ErrorOutput<'_> {
             archive_issue: None,
         }
     }
+
+    fn report(&self) -> ExitCode {
+        if let Ok(text) = serde_json::to_string(self) {
+            eprintln!("{text}");
+        }
+        ExitCode::FAILURE
+    }
 }
 
 impl CliError {
@@ -175,8 +178,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Init => emit(&init(root)?),
         Command::Status => emit(&status(root)?),
         Command::RepairManifest => emit(&repair_manifest(root)?),
-        Command::Verify => {
-            let report = verify(root)?;
+        Command::Verify { anchor } => {
+            let report = verify(root, anchor)?;
             emit(&report)?;
             match report.ok {
                 true => Ok(()),
@@ -223,20 +226,14 @@ fn main() -> ExitCode {
     match Cli::try_parse() {
         Ok(cli) => match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(&error.output()),
+            Err(error) => error.output().report(),
         },
         Err(error) if !error.use_stderr() => {
             let _ = error.print();
             ExitCode::SUCCESS
         }
-        Err(error) => fail(&CliError::InvalidArguments(error.to_string()).output()),
+        Err(error) => CliError::InvalidArguments(error.to_string())
+            .output()
+            .report(),
     }
-}
-
-fn fail(output: &ErrorOutput<'_>) -> ExitCode {
-    match serde_json::to_string(output) {
-        Ok(text) => eprintln!("{text}"),
-        Err(_) => eprintln!("{UNREPRESENTABLE_ERROR}"),
-    }
-    ExitCode::FAILURE
 }

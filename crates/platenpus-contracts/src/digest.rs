@@ -59,6 +59,14 @@ impl TryFrom<String> for Sha256Digest {
     }
 }
 
+impl std::str::FromStr for Sha256Digest {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl From<Sha256Digest> for String {
     fn from(value: Sha256Digest) -> Self {
         value.0

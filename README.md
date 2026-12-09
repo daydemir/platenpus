@@ -17,6 +17,19 @@ Platenpus is built **CLI-first** in Rust (`Apache-2.0 OR MIT`), proving each sta
 5. **Stage 5 — Ecosystem Exporters:** Archival MWG 2.0 folders, Apple Photos, Google Photos, and Immich with crash-safe receipts.
 6. **Stage 6 — Cross-Platform Desktop UI:** Thin macOS / Windows / Linux app over the proven CLI/core.
 
+## CLI
+
+```console
+platenpus --root <DIR> init
+platenpus --root <DIR> ingest --source <FILE> --capture-id <ID> --batch-id <ID> --side <SIDE> --captured-at <RFC3339>
+platenpus --root <DIR> status
+platenpus --root <DIR> verify [--anchor <SHA256>]
+platenpus --root <DIR> repair-manifest
+platenpus density --transmittance <T> --base-transmittance <T_b> [--epsilon <EPS>]
+```
+
+`verify` reports every integrity failure as structured JSON and exits non-zero. `--anchor <SHA256>` pins an externally remembered ledger head, so a rollback that also rewrites `manifest.json` still fails with `anchor_missing`. `repair-manifest` recovers a torn or unterminated ledger tail, rebuilds `manifest.json`, and quarantines unreferenced raw files without ever touching a referenced sidecar.
+
 ## Documentation
 
 - [Master Blueprint](docs/blueprint.html)

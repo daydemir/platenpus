@@ -23,6 +23,7 @@ pub struct WorkedBox {
     pub root: PathBuf,
     pub front_sha: Sha256Digest,
     pub back_sha: Sha256Digest,
+    pub payload_sha: Sha256Digest,
 }
 
 impl WorkedBox {
@@ -33,15 +34,21 @@ impl WorkedBox {
         let back = tiff_rgb(0x22, 0x40);
         let front_sha = digest_of(&front);
         let back_sha = digest_of(&back);
+        let payload = b"retained-export-payload";
+        let payload_sha = digest_of(payload);
         write_asset(&root, &front_sha, &front);
         write_asset(&root, &back_sha, &back);
-        for record in records(&front_sha, &back_sha) {
+        write_file(&root, "profiles/v850_reflective.icc", b"icc-profile");
+        write_file(&root, "preview/ren_p1_rev1.jpg", b"preview-bytes");
+        write_file(&root, "export_spool/exp_gp_p2_attempt1.jpg", payload);
+        for record in records(&front_sha, &back_sha, &payload_sha) {
             append(&root, record).expect("append");
         }
         Self {
             root,
             front_sha,
             back_sha,
+            payload_sha,
         }
     }
 
@@ -76,18 +83,29 @@ fn write_asset(root: &Path, digest: &Sha256Digest, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("asset");
 }
 
+fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join("archive").join(relative);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("asset dir");
+    std::fs::write(path, bytes).expect("asset file");
+}
+
 fn tiff_rgb(seed: u8, band: u8) -> Vec<u8> {
     let mut bytes = b"II\x2a\x00\x08\x00\x00\x00front_rgb_plane".to_vec();
     bytes.extend([seed, band]);
     bytes
 }
 
-pub fn records(front: &Sha256Digest, back: &Sha256Digest) -> Vec<LedgerRecord> {
+pub fn records(
+    front: &Sha256Digest,
+    back: &Sha256Digest,
+    payload: &Sha256Digest,
+) -> Vec<LedgerRecord> {
     let boxed = Template {
         front: asset_path(front),
         back: asset_path(back),
         front_sha: front.as_str().to_owned(),
         back_sha: back.as_str().to_owned(),
+        payload_sha: payload.as_str().to_owned(),
     };
     TEMPLATE
         .trim()
@@ -102,6 +120,7 @@ struct Template {
     back: String,
     front_sha: String,
     back_sha: String,
+    payload_sha: String,
 }
 
 impl Template {
@@ -110,6 +129,7 @@ impl Template {
             .replace("{back}", &self.back)
             .replace("{front_sha}", &self.front_sha)
             .replace("{back_sha}", &self.back_sha)
+            .replace("{payload_sha}", &self.payload_sha)
     }
 }
 
@@ -195,7 +215,7 @@ const TEMPLATE: &str = r#"
 { "schema_version": "assertion.v1", "id": "asrt_p2_face_rev1", "revision": 1, "producer_version": "platenpus-enrich/0.1.0", "logical_item_id": "item_P2", "subject_kind": "face_region", "subject_key": "face_mehmet_01", "field_name": "person_identity", "value": { "kind": "person", "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" }, "evidence": { "side": "front", "capture_id": "cap_front_01", "literal_transcription": null, "region_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" }, "provenance": { "asserted_by": "face_cluster", "model_id": "aurafaces-v1-onnx", "confidence": 0.64 }, "state": "suggested", "superseded_revision": null, "conflicts_with_assertion_ids": [] }
 { "schema_version": "assertion.v1", "id": "asrt_p2_face_rev2_reject", "revision": 2, "producer_version": "platenpus-cli/0.1.0", "logical_item_id": "item_P2", "subject_kind": "face_region", "subject_key": "face_mehmet_01", "field_name": "person_identity", "value": { "kind": "person", "local_person_id": "person_mehmet", "display_name": "Mehmet Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" }, "evidence": null, "provenance": { "asserted_by": "user", "model_id": null, "confidence": 1.0 }, "state": "rejected", "superseded_revision": 1, "conflicts_with_assertion_ids": [] }
 { "schema_version": "assertion.v1", "id": "asrt_p2_face_rev3_assign", "revision": 3, "producer_version": "platenpus-cli/0.1.0", "logical_item_id": "item_P2", "subject_kind": "face_region", "subject_key": "face_mehmet_01", "field_name": "person_identity", "value": { "kind": "person", "local_person_id": "person_ali", "display_name": "Ali Aydemir", "box_px": [980.0, 740.0, 1340.0, 1180.0], "coordinate_space": "canonical_oriented" }, "evidence": null, "provenance": { "asserted_by": "user", "model_id": null, "confidence": 1.0 }, "state": "confirmed", "superseded_revision": 2, "conflicts_with_assertion_ids": [] }
-{ "schema_version": "export_receipt.v1", "id": "exp_gp_p2_attempt1", "revision": 1, "producer_version": "platenpus-export/0.1.0", "attempt_id": "batch_exp_20261208_01", "destination": { "kind": "google_photos", "target_id": "album_bodrum_1986", "contract_version": "gphotos_v1_2026" }, "logical_item_id": "item_P2", "item_revision_refs": { "geometry_rev": 2, "render_rev": 1, "assertion_revs": [3] }, "field_projection_policy": { "edtf_display_anchor_used": null, "person_tags_to_keywords": false, "back_handling": "separate_linked_asset", "tz_inference_rule": "location_derived_disclosed" }, "side_selection": "front_primary", "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666", "retained_payload_path": "export_spool/exp_gp_p2_attempt1.jpg", "status": "uncertain_lost_ack", "remote_id": null, "field_outcomes": { "media_bytes": "submitted", "date": "unobservable", "gps": "unobservable", "mwg_faces": "unsupported" } }
-{ "schema_version": "export_receipt.v1", "id": "exp_gp_p2_attempt2_reconciled", "revision": 2, "producer_version": "platenpus-export/0.1.0", "attempt_id": "batch_exp_20261208_02", "destination": { "kind": "google_photos", "target_id": "album_bodrum_1986", "contract_version": "gphotos_v1_2026" }, "logical_item_id": "item_P2", "item_revision_refs": { "geometry_rev": 2, "render_rev": 1, "assertion_revs": [3] }, "field_projection_policy": { "edtf_display_anchor_used": null, "person_tags_to_keywords": false, "back_handling": "separate_linked_asset", "tz_inference_rule": "location_derived_disclosed" }, "side_selection": "front_primary", "payload_sha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666", "retained_payload_path": "export_spool/exp_gp_p2_attempt1.jpg", "status": "reconciled", "remote_id": "GP_MEDIA_ITEM_987654", "field_outcomes": { "media_bytes": "accepted", "date": "visible_searchable", "gps": "visible_searchable", "description": "accepted", "mwg_faces": "unsupported" } }
+{ "schema_version": "export_receipt.v1", "id": "exp_gp_p2_attempt1", "revision": 1, "producer_version": "platenpus-export/0.1.0", "attempt_id": "batch_exp_20261208_01", "destination": { "kind": "google_photos", "target_id": "album_bodrum_1986", "contract_version": "gphotos_v1_2026" }, "logical_item_id": "item_P2", "item_revision_refs": { "geometry_rev": 2, "render_rev": 1, "assertion_revs": [3] }, "field_projection_policy": { "edtf_display_anchor_used": null, "person_tags_to_keywords": false, "back_handling": "separate_linked_asset", "tz_inference_rule": "location_derived_disclosed" }, "side_selection": "front_primary", "payload_sha256": "{payload_sha}", "retained_payload_path": "export_spool/exp_gp_p2_attempt1.jpg", "status": "uncertain_lost_ack", "remote_id": null, "field_outcomes": { "media_bytes": "submitted", "date": "unobservable", "gps": "unobservable", "mwg_faces": "unsupported" } }
+{ "schema_version": "export_receipt.v1", "id": "exp_gp_p2_attempt2_reconciled", "revision": 2, "producer_version": "platenpus-export/0.1.0", "attempt_id": "batch_exp_20261208_02", "destination": { "kind": "google_photos", "target_id": "album_bodrum_1986", "contract_version": "gphotos_v1_2026" }, "logical_item_id": "item_P2", "item_revision_refs": { "geometry_rev": 2, "render_rev": 1, "assertion_revs": [3] }, "field_projection_policy": { "edtf_display_anchor_used": null, "person_tags_to_keywords": false, "back_handling": "separate_linked_asset", "tz_inference_rule": "location_derived_disclosed" }, "side_selection": "front_primary", "payload_sha256": "{payload_sha}", "retained_payload_path": "export_spool/exp_gp_p2_attempt1.jpg", "status": "reconciled", "remote_id": "GP_MEDIA_ITEM_987654", "field_outcomes": { "media_bytes": "accepted", "date": "visible_searchable", "gps": "visible_searchable", "description": "accepted", "mwg_faces": "unsupported" } }
 { "schema_version": "evaluation_run.v1", "id": "eval_crop_20261208_01", "revision": 1, "producer_version": "platenpus-climb/0.1.0", "climb_name": "climb-crop", "corpus_id": "corpus_v0_dev", "split": "v0_dev", "baseline_id": "baseline_crop_v0", "candidate_git_sha": "0350681", "artifact_sha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777", "host_environment": { "os": "macOS", "os_version": "15.4", "cpu": "Apple M4 Max", "memory_bytes": 68719476736 }, "hypothesis": "Edge-only deskew raises corner accuracy without touching content pixels", "preregistered_primary_metric": "corner_rmse_px", "gates": { "primary_metric_non_regression": "pass", "no_sealed_split_leak": "pass", "byte_exact_invariance": "pass", "deterministic_rerun": "pass", "cost_under_budget": "pass" }, "missing_cells": [], "random_seed": 7, "sample_unit": "bed", "scores": { "point_estimate": 1.82, "ci95_low": 1.71, "ci95_high": 1.94, "per_stratum": { "print": { "point_estimate": 1.8, "sample_count": 24 } } }, "cost_and_time": { "wall_seconds": 412.0, "council_tokens_cost_units": 3.5 }, "decision": "keep_new_best" }
 "#;

@@ -80,12 +80,12 @@ pub enum EvalGateResult {
 #[serde(deny_unknown_fields)]
 pub struct EvalStratumScore {
     pub point_estimate: f64,
-    pub sample_count: u32,
+    pub sample_count: std::num::NonZeroU32,
 }
 
 impl EvalStratumScore {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if !self.point_estimate.is_finite() || self.sample_count == 0 {
+        if !self.point_estimate.is_finite() {
             return Err(ContractError::FieldValueMismatch("per_stratum"));
         }
         Ok(())
@@ -187,5 +187,29 @@ impl EvaluationRunRecord {
             score.validate()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn a_stratum_can_never_hold_zero_samples() {
+        assert!(
+            serde_json::from_value::<EvalStratumScore>(serde_json::json!({
+                "point_estimate": 1.5,
+                "sample_count": 0,
+            }))
+            .is_err()
+        );
+        let score: EvalStratumScore = serde_json::from_value(serde_json::json!({
+            "point_estimate": 1.5,
+            "sample_count": 3,
+        }))
+        .expect("score");
+        assert_eq!(score.sample_count, NonZeroU32::new(3).unwrap());
+        assert_eq!(score.validate(), Ok(()));
     }
 }

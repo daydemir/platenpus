@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
-use std::str::FromStr;
 
 use crate::{
     BatchId, Contract, ContractError, ProducerVersion, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest, UtcTimestamp,
+    Sha256Digest, UtcTimestamp, require_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "cli", value(rename_all = "snake_case"))]
 pub enum PhysicalSide {
     Front,
     Back,
@@ -16,33 +17,6 @@ pub enum PhysicalSide {
     DuplexBack,
     FilmStrip,
     Unknown,
-}
-
-impl PhysicalSide {
-    pub const ALL_NAMES: &'static [&'static str] = &[
-        "front",
-        "back",
-        "duplex-front",
-        "duplex-back",
-        "film-strip",
-        "unknown",
-    ];
-}
-
-impl FromStr for PhysicalSide {
-    type Err = ContractError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "front" => Ok(Self::Front),
-            "back" => Ok(Self::Back),
-            "duplex-front" => Ok(Self::DuplexFront),
-            "duplex-back" => Ok(Self::DuplexBack),
-            "film-strip" => Ok(Self::FilmStrip),
-            "unknown" => Ok(Self::Unknown),
-            other => Err(ContractError::InvalidPhysicalSide(other.to_owned())),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -190,11 +164,25 @@ pub struct Device {
     pub serial_hash: Option<Sha256Digest>,
 }
 
+impl Device {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        require_text(&self.manufacturer, "device.manufacturer")?;
+        require_text(&self.model, "device.model")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
     pub name: String,
     pub version: String,
+}
+
+impl Backend {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        require_text(&self.name, "backend.name")?;
+        require_text(&self.version, "backend.version")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +226,11 @@ impl ActualSettings {
         if !positive(self.dpi_x) || !positive(self.dpi_y) {
             return Err(ContractError::FieldValueMismatch("actual_settings.dpi"));
         }
+        if !self.has_ir_plane && self.ir_verified_non_synthetic {
+            return Err(ContractError::FieldValueMismatch(
+                "actual_settings.ir_verified_non_synthetic",
+            ));
+        }
         Ok(())
     }
 }
@@ -259,6 +252,12 @@ pub struct ChannelPlane {
     pub original_filename: String,
     pub sha256: Sha256Digest,
     pub original_raw_sha256: Sha256Digest,
+}
+
+impl ChannelPlane {
+    pub fn validate(&self) -> Result<(), ContractError> {
+        require_text(&self.original_filename, "channel_planes.original_filename")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,6 +313,35 @@ impl CaptureRecord {
         if let Some(requested) = &self.requested_settings {
             requested.validate()?;
         }
+        if let Some(device) = &self.device {
+            device.validate()?;
+        }
+        if let Some(backend) = &self.backend {
+            backend.validate()?;
+        }
+        for plane in &self.channel_planes {
+            plane.validate()?;
+        }
+        let declares_ir_plane = self
+            .channel_planes
+            .iter()
+            .any(|plane| plane.role == PlaneRole::Ir);
+        if self
+            .actual_settings
+            .as_ref()
+            .is_some_and(|actual| actual.has_ir_plane)
+            && !declares_ir_plane
+        {
+            return Err(ContractError::FieldValueMismatch(
+                "actual_settings.has_ir_plane",
+            ));
+        }
+        if let (Some(effective), Some(container)) =
+            (self.effective_bit_depth, self.container_bit_depth)
+            && effective.bits() > container.bits()
+        {
+            return Err(ContractError::FieldValueMismatch("effective_bit_depth"));
+        }
         for (field, levels) in [
             ("black_level_ref", &self.black_level_ref),
             ("white_level_ref", &self.white_level_ref),
@@ -332,6 +360,65 @@ impl CaptureRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture() -> CaptureRecord {
+        CaptureRecord {
+            schema_version: Contract::CaptureV1,
+            id: RecordId::new("cap_unit").unwrap(),
+            revision: Revision::new(1).unwrap(),
+            producer_version: ProducerVersion::new("test/1").unwrap(),
+            batch_id: BatchId::new("batch_unit").unwrap(),
+            physical_side: PhysicalSide::Front,
+            pass_index: NonZeroU32::MIN,
+            acquisition_kind: AcquisitionKind::DirectOs,
+            device: Some(Device {
+                manufacturer: "Epson".to_owned(),
+                model: "V850".to_owned(),
+                transport: Transport::Ica,
+                serial_hash: None,
+            }),
+            backend: Some(Backend {
+                name: "imagecapturecore".to_owned(),
+                version: "1".to_owned(),
+            }),
+            requested_settings: Some(RequestedSettings {
+                dpi: 600.0,
+                bit_depth_per_channel: BitDepth::Bit16,
+                media_source: MediaSource::Platen,
+                request_ir: false,
+                exposure_ev: None,
+            }),
+            actual_settings: Some(ActualSettings {
+                dpi_x: 600.0,
+                dpi_y: 600.0,
+                bit_depth_per_channel: BitDepth::Bit16,
+                effective_bit_depth_verified: true,
+                has_ir_plane: false,
+                ir_verified_non_synthetic: false,
+            }),
+            dimensions_px: Some(DimensionsPx {
+                width: NonZeroU32::MIN,
+                height: NonZeroU32::MIN,
+                exif_orientation: ExifOrientation::Normal,
+            }),
+            effective_bit_depth: Some(BitDepth::Bit16),
+            container_bit_depth: Some(ContainerBitDepth::Bit16),
+            transfer_function: Some(TransferFunction::Linear),
+            icc_profile_ref: None,
+            black_level_ref: None,
+            white_level_ref: None,
+            channel_planes: vec![ChannelPlane {
+                role: PlaneRole::Rgb,
+                channel_order: ChannelOrder::Rgb,
+                path: RelativeAssetPath::new("raw/a.tif").unwrap(),
+                original_filename: "a.tif".to_owned(),
+                sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
+                original_raw_sha256: Sha256Digest::from_hex(&"1".repeat(64)).unwrap(),
+            }],
+            completion_state: CompletionState::Completed,
+            captured_at_utc: UtcTimestamp::parse("2026-12-09T07:00:00Z").unwrap(),
+        }
+    }
 
     #[test]
     fn zero_pass_index_can_never_deserialize() {
@@ -360,5 +447,93 @@ mod tests {
             "captured_at_utc": "2026-12-08T10:01:12Z"
         }"#;
         assert!(serde_json::from_str::<CaptureRecord>(text).is_err());
+    }
+
+    #[test]
+    fn ir_can_never_be_verified_without_an_ir_plane() {
+        let mut record = capture();
+        record
+            .actual_settings
+            .as_mut()
+            .unwrap()
+            .ir_verified_non_synthetic = true;
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(
+                "actual_settings.ir_verified_non_synthetic"
+            ))
+        );
+        record.actual_settings.as_mut().unwrap().has_ir_plane = true;
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(
+                "actual_settings.has_ir_plane"
+            ))
+        );
+        record.channel_planes.push(ChannelPlane {
+            role: PlaneRole::Ir,
+            channel_order: ChannelOrder::Ir,
+            path: RelativeAssetPath::new("raw/ir.tif").unwrap(),
+            original_filename: "ir.tif".to_owned(),
+            sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
+            original_raw_sha256: Sha256Digest::from_hex(&"2".repeat(64)).unwrap(),
+        });
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn effective_bit_depth_can_never_exceed_the_container() {
+        let mut record = capture();
+        record.effective_bit_depth = Some(BitDepth::Bit16);
+        record.container_bit_depth = Some(ContainerBitDepth::Bit8);
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch("effective_bit_depth"))
+        );
+        record.effective_bit_depth = Some(BitDepth::Bit8);
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn identity_fields_can_never_be_blank() {
+        type Mutation = (fn(&mut CaptureRecord), &'static str);
+        let mutations: [Mutation; 5] = [
+            (
+                |record| {
+                    record
+                        .channel_planes
+                        .first_mut()
+                        .unwrap()
+                        .original_filename
+                        .clear();
+                },
+                "channel_planes.original_filename",
+            ),
+            (
+                |record| record.device.as_mut().unwrap().manufacturer = "  ".to_owned(),
+                "device.manufacturer",
+            ),
+            (
+                |record| record.device.as_mut().unwrap().model.clear(),
+                "device.model",
+            ),
+            (
+                |record| record.backend.as_mut().unwrap().name = "\t".to_owned(),
+                "backend.name",
+            ),
+            (
+                |record| record.backend.as_mut().unwrap().version.clear(),
+                "backend.version",
+            ),
+        ];
+        for (mutate, field) in mutations {
+            let mut record = capture();
+            mutate(&mut record);
+            assert_eq!(
+                record.validate(),
+                Err(ContractError::EmptyField(field)),
+                "{field}"
+            );
+        }
     }
 }

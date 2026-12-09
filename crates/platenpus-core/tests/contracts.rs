@@ -270,7 +270,7 @@ fn render_references_its_ir_plane_digest() {
             platenpus_core::IssueKind::CaptureHashMismatch { .. }
         ))
     ));
-    assert!(verify(&boxed.root).expect("verify").ok);
+    assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn ingest_records_never_fabricate_unmeasured_metadata() {
     assert_eq!(receipt.record.channel_planes[0].sha256, digest_of(b"abc"));
     assert_eq!(receipt.sequence, 18);
     assert!(receipt.entry_sha256.as_str().starts_with("sha256:"));
-    let report = verify(&boxed.root).expect("verify");
+    let report = verify(&boxed.root, None).expect("verify");
     assert!(report.ok, "{report:?}");
     assert!(report.issues.is_empty());
 }
@@ -410,5 +410,5 @@ fn append_and_verify_reject_non_finite_levels_before_writing() {
         ))
     ));
     assert_eq!(entries(&boxed.root).expect("entries").len(), before);
-    assert!(verify(&boxed.root).expect("verify").ok);
+    assert!(verify(&boxed.root, None).expect("verify").ok);
 }

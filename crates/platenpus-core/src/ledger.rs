@@ -334,7 +334,6 @@ pub struct ChainLine {
 pub struct Chain {
     pub lines: Vec<ChainLine>,
     pub manifest: ManifestState,
-    pub length: u64,
     pub fragment: Option<LedgerLine>,
 }
 
@@ -384,10 +383,9 @@ impl Chain {
     fn line_damage(&self, line: &ChainLine, last: usize) -> Option<ArchiveIssue> {
         match (&line.outcome, line.linked, line.terminated) {
             (LineOutcome::Parsed(_), true, true) => None,
-            (LineOutcome::Parsed(_), true, false) => Some(ArchiveIssue::TornLedgerTail {
-                line: line.number,
-                byte_offset: self.length,
-            }),
+            (LineOutcome::Parsed(_), true, false) => {
+                Some(ArchiveIssue::UnterminatedLedgerTail { line: line.number })
+            }
             _ if line.number == last && self.torn_tail(line.number, line.terminated) => {
                 Some(ArchiveIssue::TornLedgerTail {
                     line: line.number,
@@ -407,6 +405,39 @@ impl Chain {
         match self.manifest.declared_count() {
             Some(count) => count + 1 == line,
             None => !terminated,
+        }
+    }
+
+    pub fn manifest_issue(&self, chain_valid: bool) -> Option<ArchiveIssue> {
+        let hashes = self.hashes();
+        match &self.manifest {
+            ManifestState::Missing => Some(ArchiveIssue::ManifestMissing),
+            ManifestState::Unreadable(detail) => Some(ArchiveIssue::ManifestUnreadable {
+                detail: detail.clone(),
+            }),
+            ManifestState::UnsupportedVersion { found, expected } => {
+                Some(ArchiveIssue::ManifestVersionUnsupported {
+                    found: *found,
+                    expected: *expected,
+                })
+            }
+            ManifestState::Parsed(manifest) => match manifest.relation(&hashes) {
+                ManifestRelation::Current => None,
+                ManifestRelation::Behind if chain_valid => {
+                    Some(ArchiveIssue::ManifestBehindLedger {
+                        manifest_seq: manifest.record_count,
+                        ledger_seq: hashes.len(),
+                    })
+                }
+                ManifestRelation::Behind | ManifestRelation::Mismatch => {
+                    Some(ArchiveIssue::ManifestMismatch {
+                        expected_head: manifest.head_entry_sha256.clone(),
+                        found_head: hashes.last().cloned(),
+                        expected_count: manifest.record_count,
+                        found_count: hashes.len(),
+                    })
+                }
+            },
         }
     }
 }
@@ -447,7 +478,6 @@ pub fn read_chain(root: &Path) -> Result<Chain, CoreError> {
     Ok(Chain {
         lines,
         manifest: read_manifest_state(root),
-        length: text.length,
         fragment,
     })
 }
