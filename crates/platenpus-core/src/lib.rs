@@ -4,6 +4,7 @@
 mod error;
 mod fsx;
 mod ledger;
+mod scan;
 mod store;
 mod verify;
 

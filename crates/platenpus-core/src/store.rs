@@ -336,20 +336,15 @@ pub fn repair_manifest(
     let audit = chain.audit();
     let surviving = chain.records();
     let references = crate::verify::referenced_paths(surviving.iter().copied());
-    let scan = crate::verify::stray_assets(root, &references)
+    let scan = crate::scan::scan(root, &references)
         .map_err(|source| CoreError::io(fsx::archive_root(root), source))?;
-    let (_, quarantine_strays) = crate::verify::quarantine_audit(root);
     repairable(&audit)?;
-    verify_anchor(
-        &chain,
-        anchor.as_ref(),
-        !scan.is_empty() || !quarantine_strays.is_empty(),
-    )?;
-    preflight_repair(root, &surviving, &scan, &quarantine_strays)?;
+    verify_anchor(&chain, anchor.as_ref(), scan.found_bytes())?;
+    preflight_repair(root, &surviving, &scan)?;
     let ledger_action = repair_ledger(root, &audit)?;
     assert_repaired(&read_chain(root)?.audit())?;
-    let mut quarantined_assets = recover_quarantine_temps(&quarantine_strays)?;
-    quarantined_assets.extend(quarantine_orphans(root, &scan)?);
+    let mut quarantined_assets = recover_quarantine_temps(&scan.recoverable_temps)?;
+    quarantined_assets.extend(quarantine_orphans(root, &scan.orphans)?);
     let manifest = ArchiveManifest::from_hashes(&audit.hashes);
     fsx::write_json_atomic(&fsx::manifest_path(root), &manifest)?;
     Ok(RepairReceipt {
@@ -360,37 +355,24 @@ pub fn repair_manifest(
 }
 
 fn recover_quarantine_temps(
-    strays: &[crate::verify::QuarantineStray],
+    temps: &[crate::scan::QuarantineTemp],
 ) -> Result<Vec<AssetDigestRef>, CoreError> {
-    strays
+    temps
         .iter()
-        .filter_map(|stray| match stray {
-            crate::verify::QuarantineStray::Temp {
-                source, original, ..
-            } => Some(fsx::publish_recovered(source, original)),
-            crate::verify::QuarantineStray::Issue(_) => None,
-        })
+        .map(|temp| fsx::publish_recovered(&temp.source, &temp.original))
         .collect()
 }
 
 fn preflight_repair(
     root: &Path,
     surviving: &[&LedgerRecord],
-    scan: &[ArchiveIssue],
-    quarantine_strays: &[crate::verify::QuarantineStray],
+    scan: &crate::scan::ArchiveScan,
 ) -> Result<(), CoreError> {
     audited(surviving.iter().copied())?;
     for record in surviving {
         check_assets(root, record, &[])?;
     }
-    match scan
-        .iter()
-        .chain(quarantine_strays.iter().filter_map(|stray| match stray {
-            crate::verify::QuarantineStray::Temp { .. } => None,
-            crate::verify::QuarantineStray::Issue(issue) => Some(issue),
-        }))
-        .find(|issue| !matches!(issue, ArchiveIssue::OrphanAsset { .. }))
-    {
+    match scan.blocking.first() {
         None => Ok(()),
         Some(issue) => Err(CoreError::Archive(issue.clone())),
     }
@@ -474,24 +456,15 @@ fn assert_repaired(audit: &ChainAudit) -> Result<(), CoreError> {
 
 fn quarantine_orphans(
     root: &Path,
-    found: &[ArchiveIssue],
+    orphans: &[RelativeAssetPath],
 ) -> Result<Vec<AssetDigestRef>, CoreError> {
-    let orphans: Vec<&RelativeAssetPath> = found
+    orphans
         .iter()
-        .filter_map(|issue| match issue {
-            ArchiveIssue::OrphanAsset { path } => Some(path),
-            _ => None,
+        .map(|relative| {
+            let source = fsx::archive_root(root).join(relative.as_str());
+            fsx::move_new(root, &source)
         })
-        .collect();
-    if orphans.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut quarantined = Vec::with_capacity(orphans.len());
-    for relative in orphans {
-        let source = fsx::archive_root(root).join(relative.as_str());
-        quarantined.push(fsx::move_new(root, &source)?);
-    }
-    Ok(quarantined)
+        .collect()
 }
 
 pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt, CoreError> {

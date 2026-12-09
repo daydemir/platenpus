@@ -113,12 +113,10 @@ fn asset_error(relative: &RelativeAssetPath, fault: AssetFault) -> CoreError {
 fn seal(
     path: &Path,
     expected: &Sha256Digest,
-    read_only: bool,
     relative: &RelativeAssetPath,
 ) -> Result<(), CoreError> {
     match asset_fault(path, expected) {
         Some(fault) => Err(asset_error(relative, fault)),
-        None if read_only => set_read_only(path),
         None => Ok(()),
     }
 }
@@ -259,7 +257,6 @@ pub fn sanitized_name(name: &str) -> &str {
     candidate
 }
 
-#[cfg(unix)]
 fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
     ensure_dir(dir)?;
     let mut index = 0;
@@ -274,51 +271,39 @@ fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
     }
 }
 
-#[cfg(windows)]
-fn publish(dir: &Path, temp: &Path, name: &str) -> Result<PathBuf, CoreError> {
-    ensure_dir(dir)?;
-    let mut index = 0;
-    loop {
-        let candidate = dir.join(suffixed(name, index)?);
-        index += 1;
-        match fs::rename(temp, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => return Err(CoreError::io(&candidate, source)),
-        }
-    }
-}
-
 fn stage_into_quarantine(
     dir: &Path,
     temp: &Path,
     name: &str,
     digest: &Sha256Digest,
-    read_only: bool,
+    discard_on_error: bool,
 ) -> Result<PathBuf, CoreError> {
-    let sealed = seal_temp(temp, digest, read_only).and_then(|()| publish(dir, temp, name));
+    let sealed = seal_temp(temp, digest).and_then(|()| publish(dir, temp, name));
     match sealed {
         Ok(candidate) => {
             discard(temp);
+            set_read_only(&candidate, true)?;
             sync_dir(dir)?;
             Ok(candidate)
         }
         Err(error) => {
-            discard(temp);
+            if discard_on_error {
+                discard(temp);
+            }
             Err(error)
         }
     }
 }
 
-fn seal_temp(temp: &Path, digest: &Sha256Digest, read_only: bool) -> Result<(), CoreError> {
+fn seal_temp(temp: &Path, digest: &Sha256Digest) -> Result<(), CoreError> {
     let relative = quarantine_relative(file_name_str(temp)?)?;
-    seal(temp, digest, read_only, &relative)
+    seal(temp, digest, &relative)
 }
 
 pub fn publish_recovered(temp: &Path, original: &str) -> Result<AssetDigestRef, CoreError> {
     let dir = parent_of(temp)?;
     let digest = hash_file(temp).map_err(|error| CoreError::io(temp, error))?;
-    let candidate = stage_into_quarantine(dir, temp, original, &digest, true)?;
+    let candidate = stage_into_quarantine(dir, temp, original, &digest, false)?;
     Ok(AssetDigestRef {
         path: quarantine_relative(file_name_str(&candidate)?)?,
         sha256: digest,
@@ -347,10 +332,6 @@ pub fn move_new(root: &Path, source: &Path) -> Result<AssetDigestRef, CoreError>
     let dir = quarantine_dir(root);
     ensure_dir(&dir)?;
     let name = sanitized_name(file_name_str(source)?).to_owned();
-    let read_only = fs::metadata(source)
-        .map_err(|error| CoreError::io(source, error))?
-        .permissions()
-        .readonly();
     let (temp, mut output) = create_temp(&dir.join(&name))?;
     let written = stream_hash(source, &temp, &mut output);
     drop(output);
@@ -361,7 +342,7 @@ pub fn move_new(root: &Path, source: &Path) -> Result<AssetDigestRef, CoreError>
             return Err(error);
         }
     };
-    let candidate = stage_into_quarantine(&dir, &temp, &name, &digest, read_only)?;
+    let candidate = stage_into_quarantine(&dir, &temp, &name, &digest, true)?;
     remove_file_clearing_readonly(source)?;
     sync_dir(parent_of(source)?)?;
     Ok(AssetDigestRef {
@@ -372,21 +353,15 @@ pub fn move_new(root: &Path, source: &Path) -> Result<AssetDigestRef, CoreError>
 
 pub fn remove_file_clearing_readonly(path: &Path) -> Result<(), CoreError> {
     #[cfg(windows)]
-    clear_read_only(path)?;
+    if is_read_only(path) {
+        set_read_only(path, false)?;
+    }
     fs::remove_file(path).map_err(|error| CoreError::io(path, error))
 }
 
 #[cfg(windows)]
-fn clear_read_only(path: &Path) -> Result<(), CoreError> {
-    let mut permissions = fs::metadata(path)
-        .map_err(|error| CoreError::io(path, error))?
-        .permissions();
-    if !permissions.readonly() {
-        return Ok(());
-    }
-    let writable = !permissions.readonly();
-    permissions.set_readonly(writable);
-    fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
+fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
 }
 
 fn temp_candidate(path: &Path) -> Result<PathBuf, CoreError> {
@@ -475,9 +450,10 @@ impl StagedBytes {
     }
 
     fn seal_into_place(mut self) -> Result<(), CoreError> {
-        seal(&self.temp, &self.digest, true, &self.relative)?;
+        seal(&self.temp, &self.digest, &self.relative)?;
         fs::rename(&self.temp, &self.destination)
             .map_err(|source| CoreError::io(&self.destination, source))?;
+        set_read_only(&self.destination, true)?;
         self.installed = true;
         sync_dir(parent_of(&self.destination)?)?;
         Ok(())
@@ -516,11 +492,11 @@ pub fn stage(root: &Path, directory: AssetDir, source: &Path) -> Result<StagedBy
     }
 }
 
-fn set_read_only(path: &Path) -> Result<(), CoreError> {
+fn set_read_only(path: &Path, readonly: bool) -> Result<(), CoreError> {
     let mut permissions = fs::metadata(path)
         .map_err(|error| CoreError::io(path, error))?
         .permissions();
-    permissions.set_readonly(true);
+    permissions.set_readonly(readonly);
     fs::set_permissions(path, permissions).map_err(|error| CoreError::io(path, error))
 }
 
@@ -797,6 +773,35 @@ mod tests {
         );
         assert!(!source.exists());
         assert_eq!(hidden_temps(&quarantine), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_recovery_never_discards_the_crashed_temp() {
+        let _guard = TEMP_TEST_LOCK.lock().expect("lock");
+        let dir = scratch("recover-refused");
+        let quarantine = quarantine_dir(&dir);
+        fs::create_dir_all(&quarantine).expect("quarantine");
+        let temp = quarantine.join(temp_name("orphan.tif", 4242, 0));
+        fs::write(&temp, b"crashed bytes").expect("crashed temp");
+        let unbindable = "n".repeat(300);
+        assert!(publish_recovered(&temp, &unbindable).is_err());
+        assert_eq!(
+            fs::read(&temp).expect("crashed temp"),
+            b"crashed bytes",
+            "a failed recovery must leave the crashed temp byte-intact"
+        );
+        let recovered = publish_recovered(&temp, "orphan.tif").expect("retry recovers");
+        assert_eq!(recovered.sha256, hash_bytes(b"crashed bytes"));
+        let published = quarantine.join("orphan.tif");
+        assert_eq!(fs::read(&published).expect("published"), b"crashed bytes");
+        assert!(
+            fs::metadata(&published)
+                .expect("meta")
+                .permissions()
+                .readonly()
+        );
+        assert!(!temp.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1363,6 +1363,49 @@ fn a_crashed_quarantine_temp_is_reported_then_recovered_by_repair() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_refused_crashed_quarantine_recovery_never_discards_the_temp() {
+    let boxed = WorkedBox::seeded("quarantine-temp-refused");
+    let quarantine = boxed.root.join("archive/quarantine");
+    std::fs::create_dir_all(&quarantine).expect("quarantine");
+    let temp = quarantine.join(".orphan.tif.4242.0.tmp");
+    let crashed = b"crashed recovery bytes";
+    std::fs::write(&temp, crashed).expect("crashed temp");
+    set_mode(&quarantine, 0o555);
+    let refused = boxed.repair();
+    set_mode(&quarantine, 0o755);
+    match refused {
+        Err(CoreError::Io { path, .. }) => assert!(
+            path.starts_with(&quarantine),
+            "a read-only quarantine must refuse recovery inside quarantine/: {path:?}"
+        ),
+        other => panic!("a read-only quarantine must refuse recovery: {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&temp).expect("crashed temp must survive a refused recovery"),
+        crashed
+    );
+    assert_eq!(
+        boxed.report().archive_issues,
+        [ArchiveIssue::UnexpectedEntry {
+            path: path("quarantine/.orphan.tif.4242.0.tmp"),
+        }]
+    );
+
+    let repaired = boxed.repair().expect("second repair recovers the temp");
+    assert_eq!(
+        repaired
+            .quarantined_assets
+            .iter()
+            .map(|asset| (asset.path.clone(), asset.sha256.clone()))
+            .collect::<Vec<_>>(),
+        [(path("quarantine/orphan.tif"), digest_of(crashed))]
+    );
+    assert!(!temp.exists());
+    assert!(boxed.report().ok);
+}
+
 #[test]
 fn a_stray_archive_directory_blocks_repair() {
     for (label, directory, relative) in [
@@ -1584,30 +1627,47 @@ fn a_sealed_plane_pointing_at_another_entries_bytes_is_reported() {
     );
     capture["channel_planes"][0]["path"] = serde_json::json!(asset_path(&boxed.back_sha));
     boxed.seal(LedgerRecord::from_json(&capture.to_string()).expect("capture"));
-    assert!(boxed.report().issues.iter().any(|issue| matches!(
-        issue.kind,
-        IssueKind::NonContentAddressedAsset { ref path }
-            if path.as_str() == asset_path(&boxed.back_sha)
-    )));
+    assert_eq!(
+        boxed.report().issues,
+        [VerificationIssue::new(
+            id("cap_plane_sealed"),
+            IssueKind::NonContentAddressedAsset {
+                path: path(&asset_path(&boxed.back_sha)),
+            },
+        )]
+    );
 }
 
 #[test]
 fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
-    for (label, record_id, mutate) in [
+    let addressed = [
         (
             "preview-addressing",
             "ren_p1_rev1",
+            "preview/ren_p1_rev1",
             (|value: &mut serde_json::Value| {
                 value["preview_path"] = serde_json::json!("preview/ren_p1_rev1");
             }) as fn(&mut serde_json::Value),
         ),
-        ("profile-addressing", "cap_front_01", |value| {
-            value["icc_profile_ref"]["path"] = serde_json::json!("profiles/v850_reflective");
-        }),
-        ("payload-addressing", "exp_gp_p2_attempt1", |value| {
-            value["retained_payload_path"] = serde_json::json!("export_spool/exp_gp_p2_attempt1");
-        }),
-    ] {
+        (
+            "profile-addressing",
+            "cap_front_01",
+            "profiles/v850_reflective",
+            |value| {
+                value["icc_profile_ref"]["path"] = serde_json::json!("profiles/v850_reflective");
+            },
+        ),
+        (
+            "payload-addressing",
+            "exp_gp_p2_attempt1",
+            "export_spool/exp_gp_p2_attempt1",
+            |value| {
+                value["retained_payload_path"] =
+                    serde_json::json!("export_spool/exp_gp_p2_attempt1");
+            },
+        ),
+    ];
+    for (label, record_id, relative, mutate) in addressed {
         let boxed = WorkedBox::seeded(label);
         let mut value = record_value(
             &boxed
@@ -1620,13 +1680,15 @@ fn every_non_content_addressed_sidecar_is_reported_under_its_own_record() {
         value["id"] = serde_json::json!(format!("{record_id}_non_addressed"));
         value["revision"] = serde_json::json!(9);
         boxed.seal(LedgerRecord::from_json(&value.to_string()).expect("record"));
-        let found = boxed.report();
-        assert!(
-            found.issues.iter().any(|issue| matches!(
-                &issue.kind,
-                IssueKind::NonContentAddressedAsset { .. }
-            ) && issue.record_id.as_str().starts_with(record_id)),
-            "{label}: {found:?}"
+        assert_eq!(
+            boxed.report().issues,
+            [VerificationIssue::new(
+                id(&format!("{record_id}_non_addressed")),
+                IssueKind::NonContentAddressedAsset {
+                    path: path(relative),
+                },
+            )],
+            "{label}"
         );
         let repaired = boxed.repair();
         assert!(
@@ -2115,10 +2177,15 @@ fn a_dangling_candidate_alternative_capture_is_reported() {
         "\"candidate_alternatives\":[{\"capture_id\":\"cap_absent\",\"reason\":\"centroid shift\"}]",
     );
     boxed.seal(LedgerRecord::from_json(&text).expect("geometry"));
-    assert!(boxed.report().issues.iter().any(|issue| matches!(
-        issue.kind,
-        IssueKind::DanglingCapture { ref capture_id } if capture_id.as_str() == "cap_absent"
-    )));
+    assert_eq!(
+        boxed.report().issues,
+        [VerificationIssue::new(
+            id("geom_p2_rev3"),
+            IssueKind::DanglingCapture {
+                capture_id: id("cap_absent"),
+            },
+        )]
+    );
 }
 
 #[test]
@@ -2189,10 +2256,15 @@ fn a_render_referencing_a_missing_geometry_revision_is_reported() {
     render["revision"] = serde_json::json!(2);
     render["immutable_original_ref"]["item_geometry_revision"] = serde_json::json!(7);
     boxed.seal(LedgerRecord::from_json(&render.to_string()).expect("render"));
-    assert!(boxed.report().issues.iter().any(|issue| matches!(
-        issue.kind,
-        IssueKind::DanglingGeometryRevision { revision } if revision.get() == 7
-    )));
+    assert_eq!(
+        boxed.report().issues,
+        [VerificationIssue::new(
+            id("ren_p1_rev2"),
+            IssueKind::DanglingGeometryRevision {
+                revision: revision(7),
+            },
+        )]
+    );
 }
 
 #[test]

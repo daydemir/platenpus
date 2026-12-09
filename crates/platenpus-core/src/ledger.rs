@@ -37,17 +37,23 @@ fn schema_version_name(raw: &RawValue) -> String {
     }
 }
 
+macro_rules! each_record {
+    ($record:expr, $bound:ident => $body:expr) => {
+        match $record {
+            Self::Capture($bound) => $body,
+            Self::Geometry($bound) => $body,
+            Self::Render($bound) => $body,
+            Self::Assertion($bound) => $body,
+            Self::Export($bound) => $body,
+            Self::Evaluation($bound) => $body,
+        }
+    };
+}
+
 impl LedgerRecord {
     pub fn to_raw(&self) -> Result<Box<RawValue>, CoreError> {
-        let raw = match self {
-            Self::Capture(record) => serde_json::value::to_raw_value(record.as_ref()),
-            Self::Geometry(record) => serde_json::value::to_raw_value(record.as_ref()),
-            Self::Render(record) => serde_json::value::to_raw_value(record.as_ref()),
-            Self::Assertion(record) => serde_json::value::to_raw_value(record.as_ref()),
-            Self::Export(record) => serde_json::value::to_raw_value(record.as_ref()),
-            Self::Evaluation(record) => serde_json::value::to_raw_value(record.as_ref()),
-        };
-        raw.map_err(CoreError::Json)
+        each_record!(self, record => serde_json::value::to_raw_value(record.as_ref()))
+            .map_err(CoreError::Json)
     }
 
     pub fn from_json(text: &str) -> Result<Self, CoreError> {
@@ -66,25 +72,11 @@ impl LedgerRecord {
     }
 
     pub fn id(&self) -> &RecordId {
-        match self {
-            Self::Capture(record) => &record.id,
-            Self::Geometry(record) => &record.id,
-            Self::Render(record) => &record.id,
-            Self::Assertion(record) => &record.id,
-            Self::Export(record) => &record.id,
-            Self::Evaluation(record) => &record.id,
-        }
+        each_record!(self, record => &record.id)
     }
 
     pub fn validate(&self) -> Result<(), ContractError> {
-        match self {
-            Self::Capture(record) => record.validate(),
-            Self::Geometry(record) => record.validate(),
-            Self::Render(record) => record.validate(),
-            Self::Assertion(record) => record.validate(),
-            Self::Export(record) => record.validate(),
-            Self::Evaluation(record) => record.validate(),
-        }
+        each_record!(self, record => record.validate())
     }
 
     pub(crate) fn asset_refs(&self) -> Vec<(fsx::AssetDir, AssetDigestRef)> {

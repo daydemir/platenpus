@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -285,21 +286,20 @@ impl<'de> Deserialize<'de> for UtcTimestamp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
-pub struct Revision(u32);
+#[serde(transparent)]
+pub struct Revision(NonZeroU32);
 
 impl Revision {
-    pub const FIRST: Self = Self(1);
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
 
     pub fn new(value: u32) -> Result<Self, ContractError> {
-        if value == 0 {
-            return Err(ContractError::InvalidRevision);
-        }
-        Ok(Self(value))
+        NonZeroU32::new(value)
+            .map(Self)
+            .ok_or(ContractError::InvalidRevision)
     }
 
     pub const fn get(self) -> u32 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -313,7 +313,7 @@ impl TryFrom<u32> for Revision {
 
 impl From<Revision> for u32 {
     fn from(value: Revision) -> Self {
-        value.0
+        value.get()
     }
 }
 
@@ -417,6 +417,17 @@ mod tests {
                 "{unknown}"
             );
         }
+    }
+
+    #[test]
+    fn revision_wraps_a_nonzero_u32_and_round_trips_plain_json_numbers() {
+        assert_eq!(Revision::new(0), Err(ContractError::InvalidRevision));
+        assert_eq!(Revision::FIRST.get(), 1);
+        let revision = Revision::new(7).expect("revision");
+        assert_eq!(serde_json::to_string(&revision).ok(), Some("7".to_owned()));
+        assert_eq!(serde_json::from_str::<Revision>("7").ok(), Some(revision));
+        assert!(serde_json::from_str::<Revision>("0").is_err());
+        assert_eq!(u32::from(revision), 7);
     }
 
     #[test]

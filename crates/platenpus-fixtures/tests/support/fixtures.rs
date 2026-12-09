@@ -580,8 +580,7 @@ pub fn clear_readonly(path: &Path) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return;
     };
-    let permissions = metadata.permissions();
-    if !permissions.readonly() {
+    if !metadata.permissions().readonly() {
         return;
     }
     #[cfg(unix)]
@@ -591,12 +590,15 @@ pub fn clear_readonly(path: &Path) {
             .expect("clear readonly");
     }
     #[cfg(not(unix))]
-    {
-        let mut cleared = permissions;
-        let writable = !cleared.readonly();
-        cleared.set_readonly(writable);
-        std::fs::set_permissions(path, cleared).expect("clear readonly");
-    }
+    set_read_only(path, false);
+}
+
+pub fn set_read_only(path: &Path, readonly: bool) {
+    let mut permissions = std::fs::metadata(path)
+        .expect("read permissions")
+        .permissions();
+    permissions.set_readonly(readonly);
+    std::fs::set_permissions(path, permissions).expect("set readonly");
 }
 
 pub fn set_mode(path: &Path, mode: u32) {
