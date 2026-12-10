@@ -1,5 +1,59 @@
-use platenpus_contracts::{BitDepth, ContainerBitDepth, RecordId, Transport};
+use platenpus_contracts::{
+    BitDepth, ContainerBitDepth, MediaSource, NonBlankText, RecordId, Transport,
+};
 use std::path::PathBuf;
+
+use crate::escl::EsclColorMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EndpointFault {
+    #[error("endpoint must start with http://")]
+    MissingScheme,
+    #[error("endpoint omits a host")]
+    MissingHost,
+    #[error("endpoint port is not a number")]
+    InvalidPort,
+    #[error("endpoint authority is malformed")]
+    MalformedAuthority,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolFault {
+    #[error("capabilities request failed with status {0}")]
+    CapabilitiesStatus(u16),
+    #[error("capabilities omitted MakeAndModel")]
+    MissingMakeAndModel,
+    #[error("capabilities omitted MaxWidth")]
+    MissingMaxWidth,
+    #[error("capabilities omitted MaxHeight")]
+    MissingMaxHeight,
+    #[error("ScanJobs request failed with status {0}")]
+    ScanJobsStatus(u16),
+    #[error("ScanJobs response omitted Location")]
+    MissingLocation,
+    #[error("NextDocument failed with status {0}")]
+    NextDocumentStatus(u16),
+    #[error("endpoint did not resolve")]
+    UnresolvedEndpoint,
+    #[error("response headers are incomplete")]
+    IncompleteHeaders,
+    #[error("response has no status line")]
+    MissingStatusLine,
+    #[error("response status line is malformed")]
+    InvalidStatusLine,
+    #[error("truncated response body: {received} of {expected} bytes")]
+    TruncatedBody { received: usize, expected: usize },
+    #[error("chunk header is unterminated")]
+    UnterminatedChunk,
+    #[error("chunk header is not utf-8")]
+    NonUtf8Chunk,
+    #[error("chunk size is invalid")]
+    InvalidChunkSize,
+    #[error("chunk body is truncated")]
+    TruncatedChunk,
+    #[error("scanimage returned no image bytes")]
+    EmptyScan,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcquireError {
@@ -12,32 +66,51 @@ pub enum AcquireError {
     Decode(#[from] image::ImageError),
     #[error("image has empty dimensions")]
     EmptyImage,
+    #[error("image stores samples in a layout Platenpus cannot measure")]
+    UnsupportedPixelLayout,
     #[error("padded {effective:?} samples inside a {container:?} container")]
     PaddedBitDepth {
         container: ContainerBitDepth,
         effective: BitDepth,
     },
+    #[error("scanner cannot carry {requested:?} samples")]
+    UnsupportedBitDepth { requested: BitDepth },
+    #[error("scanner does not advertise the {media_source:?} media source")]
+    UnsupportedMediaSource { media_source: MediaSource },
+    #[error("infrared capture is not verified non-synthetic by this backend")]
+    UnsupportedIr,
+    #[error("scanner does not advertise {dpi} dpi; supported: {supported:?}")]
+    UnsupportedResolution { dpi: u32, supported: Vec<u32> },
+    #[error("resolution {dpi} is outside the scanner range")]
+    ResolutionOutOfRange { dpi: f64 },
+    #[error("scanner does not advertise the {} color mode", .mode.token())]
+    UnsupportedColorMode { mode: EsclColorMode },
+    #[error("malformed eSCL endpoint {text}: {fault}")]
+    MalformedEndpoint { text: String, fault: EndpointFault },
+    #[error("device name {value} does not split into manufacturer and model")]
+    MissingModel { value: NonBlankText },
     #[error("{transport:?} backend unavailable: {detail}")]
     BackendUnavailable {
         transport: Transport,
         detail: String,
     },
-    #[error("scanner protocol error: {0}")]
-    Protocol(String),
+    #[error("scanner protocol error: {fault}")]
+    Protocol { fault: ProtocolFault },
+    #[error("scanner helper failed: {detail}")]
+    HelperFailed { detail: String },
+    #[error("scanner helper timed out after {millis} ms")]
+    Timeout { millis: u64 },
+    #[error("front capture {capture_id} has no geometry; run split first")]
+    MissingGeometry { capture_id: RecordId },
+    #[error("flat-field reference is {reference:?}; the capture is {capture:?}")]
+    FlatFieldMismatch {
+        capture: [u32; 2],
+        reference: [u32; 2],
+    },
     #[error("archive error: {0}")]
     Archive(#[from] platenpus_core::CoreError),
     #[error("contract error: {0}")]
     Contract(#[from] platenpus_contracts::ContractError),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("capture not found: {0}")]
-    CaptureNotFound(RecordId),
-    #[error("invalid request: {0}")]
-    InvalidRequest(String),
-    #[error("scanner helper timed out after {millis} ms")]
-    Timeout { millis: u64 },
-    #[error("scanner helper failed: {detail}")]
-    HelperFailed { detail: String },
 }
 
 impl AcquireError {
@@ -45,6 +118,16 @@ impl AcquireError {
         Self::Io {
             path: path.into(),
             source,
+        }
+    }
+
+    pub fn protocol(fault: ProtocolFault) -> Self {
+        Self::Protocol { fault }
+    }
+
+    pub fn helper_failed(detail: impl Into<String>) -> Self {
+        Self::HelperFailed {
+            detail: detail.into(),
         }
     }
 }

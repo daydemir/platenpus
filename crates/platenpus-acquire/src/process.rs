@@ -2,6 +2,7 @@ use platenpus_contracts::Transport;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::AcquireError;
@@ -47,24 +48,20 @@ pub(crate) fn run_helper(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|source| match source.kind() {
-        std::io::ErrorKind::NotFound => AcquireError::BackendUnavailable {
-            transport,
-            detail: format!("{} not found", binary.display()),
-        },
-        _ => AcquireError::BackendUnavailable {
+    let mut child = command
+        .spawn()
+        .map_err(|source| AcquireError::BackendUnavailable {
             transport,
             detail: format!("{} could not start: {source}", binary.display()),
-        },
-    })?;
+        })?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdout_reader = std::thread::spawn(move || read_stream(stdout));
     let stderr_reader = std::thread::spawn(move || read_stream(stderr));
     let mut guard = ChildGuard::new(child);
     let status = wait_with_deadline(&mut guard, timeout)?;
-    let out = stdout_reader.join().unwrap_or_default();
-    let err = stderr_reader.join().unwrap_or_default();
+    let out = joined(stdout_reader)?;
+    let err = joined(stderr_reader)?;
     Ok(HelperOutput {
         success: status,
         stdout: out,
@@ -72,12 +69,20 @@ pub(crate) fn run_helper(
     })
 }
 
-fn read_stream(stream: Option<impl Read + Send + 'static>) -> Vec<u8> {
+fn read_stream(stream: Option<impl Read + Send + 'static>) -> Result<Vec<u8>, AcquireError> {
     let mut bytes = Vec::new();
     if let Some(mut stream) = stream {
-        let _ = stream.read_to_end(&mut bytes);
+        stream
+            .read_to_end(&mut bytes)
+            .map_err(|source| AcquireError::helper_failed(format!("reading output: {source}")))?;
     }
-    bytes
+    Ok(bytes)
+}
+
+fn joined(handle: JoinHandle<Result<Vec<u8>, AcquireError>>) -> Result<Vec<u8>, AcquireError> {
+    handle.join().map_err(|_| {
+        AcquireError::helper_failed("a scanner helper stream reader panicked while reading")
+    })?
 }
 
 fn wait_with_deadline(guard: &mut ChildGuard, timeout: Duration) -> Result<bool, AcquireError> {

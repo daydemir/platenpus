@@ -1,9 +1,11 @@
-use platenpus_acquire::{PairOptions, SplitOptions, pair_captures, split_capture};
+use platenpus_acquire::{PairOptions, PairReport, SplitOptions, pair_captures, split_capture};
 use platenpus_contracts::{
     BackStatus, BatchId, FlipModel, PhysicalSide, ProducerVersion, RecordId,
 };
 use platenpus_core::{IngestRequest, LedgerRecord, entries, ingest_file, init, status, verify};
 use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
+use serde_json::Value;
+use std::path::PathBuf;
 
 fn front_prints() -> Vec<Print> {
     vec![
@@ -87,26 +89,30 @@ fn ingest(root: &std::path::Path, name: &str, capture_id: &RecordId, image: &ima
     .expect("ingest");
 }
 
-#[test]
-fn pairing_preserves_every_back_and_pairs_blanks() {
-    let root = sandbox("acquire-pair");
+fn run_pair(
+    label: &str,
+    flip_model: FlipModel,
+    front: &[Print],
+    back: &[Print],
+) -> (PathBuf, PairReport) {
+    let root = sandbox(label);
     init(&root).expect("init");
     let producer = ProducerVersion::new("test/1").expect("producer");
-    let front_capture = RecordId::new("cap_pair_front").expect("front");
-    let back_capture = RecordId::new("cap_pair_back").expect("back");
+    let front_capture = RecordId::new("cap_front").expect("front");
+    let back_capture = RecordId::new("cap_back").expect("back");
     ingest(
         &root,
         "front.png",
         &front_capture,
-        &render_sheet(1400, 1000, &front_prints()),
+        &render_sheet(1400, 1000, front),
     );
     ingest(
         &root,
         "back.png",
         &back_capture,
-        &render_sheet(1400, 1000, &back_prints()),
+        &render_sheet(1400, 1000, back),
     );
-    let split = split_capture(
+    split_capture(
         &root,
         &front_capture,
         None,
@@ -114,19 +120,32 @@ fn pairing_preserves_every_back_and_pairs_blanks() {
         &producer,
     )
     .expect("split");
-    assert_eq!(split.receipts.len(), 4);
-
     let report = pair_captures(
         &root,
         &front_capture,
         &back_capture,
         &PairOptions {
-            flip_model: FlipModel::Duplex,
+            flip_model,
             ..PairOptions::default()
         },
         &producer,
     )
     .expect("pair");
+    (root, report)
+}
+
+fn receipt_record(report: &PairReport, index: usize) -> Value {
+    serde_json::from_str(report.receipts[index].record_raw().get()).expect("record json")
+}
+
+#[test]
+fn pairing_preserves_every_back_and_pairs_blanks() {
+    let (root, report) = run_pair(
+        "acquire-pair",
+        FlipModel::Duplex,
+        &front_prints(),
+        &back_prints(),
+    );
 
     assert_eq!(report.assignments.len(), 4);
     let blanks = report
@@ -153,6 +172,7 @@ fn pairing_preserves_every_back_and_pairs_blanks() {
     assert_eq!(summary.preserved_blank_backs, 2);
     assert_eq!(summary.geometry_revisions_by_item.len(), 5);
 
+    let back_capture = RecordId::new("cap_back").expect("back");
     let preserved = entries(&root)
         .expect("entries")
         .into_iter()
@@ -176,12 +196,171 @@ fn pairing_preserves_every_back_and_pairs_blanks() {
 }
 
 #[test]
+fn a_near_white_blank_back_is_paired_and_preserved() {
+    let front = [Print {
+        center: [400.0, 400.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [400.0, 400.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Tone { level: 226.0 },
+    }];
+    let (root, report) = run_pair("acquire-pair-near-white", FlipModel::Duplex, &front, &back);
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedBlank);
+    assert_eq!(report.assignments[0].blank_measured, Some(true));
+    assert_eq!(status(&root).expect("status").preserved_blank_backs, 1);
+    let record = receipt_record(&report, 0);
+    assert_eq!(record["back_association"]["status"], "paired_blank");
+    assert_eq!(
+        record["back_association"]["capture"]["capture_id"],
+        "cap_back"
+    );
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn sheet_horizontal_flips_are_mirrored_before_pairing() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [1100.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let (_root, report) = run_pair(
+        "acquire-pair-horizontal",
+        FlipModel::SheetHorizontal,
+        &front,
+        &back,
+    );
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedAuto);
+    assert_eq!(report.assignments[0].back_region_index, Some(0));
+}
+
+#[test]
+fn sheet_vertical_flips_are_mirrored_before_pairing() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [300.0, 750.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let (_root, report) = run_pair(
+        "acquire-pair-vertical",
+        FlipModel::SheetVertical,
+        &front,
+        &back,
+    );
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedAuto);
+    assert_eq!(report.assignments[0].back_region_index, Some(0));
+}
+
+#[test]
+fn equidistant_backs_are_ambiguous_and_list_detected_regions() {
+    let front = [Print {
+        center: [600.0, 700.0],
+        size: [200.0, 140.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [
+        Print {
+            center: [250.0, 180.0],
+            size: [300.0, 220.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 11.0 },
+        },
+        Print {
+            center: [500.0, 330.0],
+            size: [300.0, 220.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 7.0 },
+        },
+        Print {
+            center: [450.0, 700.0],
+            size: [200.0, 140.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 9.0 },
+        },
+        Print {
+            center: [750.0, 700.0],
+            size: [200.0, 140.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 9.0 },
+        },
+    ];
+    let (_root, report) = run_pair("acquire-pair-ambiguous", FlipModel::Duplex, &front, &back);
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
+    assert_eq!(report.assignments[0].back_region_index, None);
+    let record = receipt_record(&report, 0);
+    let reasons = record["back_association"]["candidate_alternatives"]
+        .as_array()
+        .expect("alternatives")
+        .iter()
+        .map(|alternative| {
+            alternative["reason"]
+                .as_str()
+                .expect("reason")
+                .trim_start_matches("back region ")
+                .split(' ')
+                .next()
+                .expect("index")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasons, ["1", "2"]);
+}
+
+#[test]
+fn far_apart_captures_leave_a_front_unmatched_and_preserve_the_orphan_back() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [1200.0, 900.0],
+        size: [160.0, 120.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let (root, report) = run_pair("acquire-pair-far", FlipModel::Duplex, &front, &back);
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::NoneCaptured);
+    assert_eq!(report.orphan_backs, [0]);
+    let orphan = receipt_record(&report, report.receipts.len() - 1);
+    assert_eq!(orphan["item_kind"], "orphan_back");
+    assert_eq!(orphan["back_association"]["status"], "unmatched");
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
 fn pairing_without_front_geometry_fails_fast() {
     let root = sandbox("acquire-pair-empty");
     init(&root).expect("init");
     let producer = ProducerVersion::new("test/1").expect("producer");
-    let front_capture = RecordId::new("cap_pair_front").expect("front");
-    let back_capture = RecordId::new("cap_pair_back").expect("back");
+    let front_capture = RecordId::new("cap_front").expect("front");
+    let back_capture = RecordId::new("cap_back").expect("back");
     ingest(
         &root,
         "front.png",
@@ -202,6 +381,6 @@ fn pairing_without_front_geometry_fails_fast() {
             &PairOptions::default(),
             &producer,
         ),
-        Err(platenpus_acquire::AcquireError::InvalidRequest(_))
+        Err(platenpus_acquire::AcquireError::MissingGeometry { .. })
     ));
 }

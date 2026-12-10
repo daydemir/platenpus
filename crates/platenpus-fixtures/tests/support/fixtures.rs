@@ -607,6 +607,7 @@ const TEMPLATE: &str = include_str!("../../worked_box.jsonl");
 #[derive(Clone, Copy)]
 pub enum Content {
     Blank,
+    Tone { level: f64 },
     Stripes { period: f64 },
 }
 
@@ -627,6 +628,7 @@ pub fn render_sheet(width: u32, height: u32, prints: &[Print]) -> image::RgbImag
             if local[0].abs() <= print.size[0] / 2.0 && local[1].abs() <= print.size[1] / 2.0 {
                 value = match print.content {
                     Content::Blank => 198.0,
+                    Content::Tone { level } => level,
                     Content::Stripes { period } => {
                         match ((local[0] + local[1]) / period).floor() as i64 % 2 {
                             0 => 24.0,
@@ -659,4 +661,43 @@ pub fn encode_png(image: &image::RgbImage) -> Vec<u8> {
 
 pub fn write_png(path: &Path, image: &image::RgbImage) {
     std::fs::write(path, encode_png(image)).expect("write sheet");
+}
+
+pub fn built_binary(name: &str) -> PathBuf {
+    build_binary(name)
+}
+
+fn build_binary(name: &str) -> PathBuf {
+    static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = BUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = std::process::Command::new(cargo)
+        .args([
+            "build",
+            "-p",
+            "platenpus-fixtures",
+            "--bin",
+            name,
+            "--message-format=json",
+        ])
+        .output()
+        .expect("run cargo build for a fixture helper");
+    assert!(
+        output.status.success(),
+        "cargo build {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|message| {
+            let target = message.get("target")?;
+            let matches = message.get("reason")?.as_str()? == "compiler-artifact"
+                && target.get("name")?.as_str()? == name;
+            let executable = message.get("executable")?.as_str()?;
+            matches.then(|| PathBuf::from(executable))
+        })
+        .expect("cargo build reported no executable for the fixture helper")
 }

@@ -567,6 +567,7 @@ pub struct HardwareIngestRequest {
     pub effective_bit_depth: BitDepth,
     pub container_bit_depth: ContainerBitDepth,
     pub transfer_function: TransferFunction,
+    pub channel_order: ChannelOrder,
 }
 
 pub fn ingest_hardware_capture(
@@ -615,7 +616,7 @@ fn hardware_record(
         icc_profile_ref: None,
         black_level_ref: None,
         white_level_ref: None,
-        channel_planes: vec![rgb.plane(PlaneRole::RawOriginal)],
+        channel_planes: vec![rgb.plane(PlaneRole::RawOriginal, request.channel_order)],
         completion_state: CompletionState::Completed,
         captured_at_utc,
     };
@@ -711,10 +712,10 @@ impl StagedAsset {
         self.staged.digest_ref()
     }
 
-    fn plane(&self, role: PlaneRole) -> ChannelPlane {
+    fn plane(&self, role: PlaneRole, channel_order: ChannelOrder) -> ChannelPlane {
         ChannelPlane {
             role,
-            channel_order: ChannelOrder::Unknown,
+            channel_order,
             path: self.staged.relative().clone(),
             original_filename: self.original_filename.clone(),
             sha256: self.staged.digest().clone(),
@@ -771,9 +772,9 @@ fn capture_record(
 }
 
 fn planes(rgb: &StagedAsset, ir: Option<&StagedAsset>) -> Vec<ChannelPlane> {
-    let mut planes = vec![rgb.plane(PlaneRole::RawOriginal)];
+    let mut planes = vec![rgb.plane(PlaneRole::RawOriginal, ChannelOrder::Unknown)];
     if let Some(ir) = ir {
-        planes.push(ir.plane(PlaneRole::Ir));
+        planes.push(ir.plane(PlaneRole::Ir, ChannelOrder::Unknown));
     }
     planes
 }

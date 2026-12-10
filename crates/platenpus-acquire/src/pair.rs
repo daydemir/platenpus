@@ -65,9 +65,9 @@ pub fn pair_captures(
     let back_asset = capture_asset(root, back_capture_id)?;
     let fronts = geometry_heads(root, front_capture_id)?;
     if fronts.is_empty() {
-        return Err(AcquireError::InvalidRequest(format!(
-            "front capture {front_capture_id} has no geometry; run split first"
-        )));
+        return Err(AcquireError::MissingGeometry {
+            capture_id: front_capture_id.clone(),
+        });
     }
     let front_image = decode_rgb(&front_asset.bytes)?;
     let back_image = decode_rgb(&back_asset.bytes)?;
@@ -115,7 +115,7 @@ pub fn pair_captures(
             Decision::Matched { column, cost } => {
                 let region_index = detected[column].0;
                 let candidate = &back_regions[region_index];
-                let blank = is_blank(&back_image, candidate, options)?;
+                let blank = is_blank(&back_image, candidate, options);
                 used[region_index] = true;
                 let status = match blank {
                     true => BackStatus::PairedBlank,
@@ -152,7 +152,7 @@ pub fn pair_captures(
                     rotation_deg: None,
                     pair_confidence: None,
                     flip_model_used: options.flip_model,
-                    candidate_alternatives: alternatives(&back_capture, &back_regions, &columns)?,
+                    candidate_alternatives: alternatives(&back_capture, &detected, &columns)?,
                 },
                 PairAssignment {
                     logical_item_id: record.logical_item_id.clone(),
@@ -228,41 +228,40 @@ fn decide(
     let Some(row_costs) = costs.get(row) else {
         return Decision::NoCandidate;
     };
-    if detected.is_empty() || row_costs.is_empty() {
+    if detected.is_empty() || row_costs.len() != detected.len() {
         return Decision::NoCandidate;
     }
-    let mut ranked = row_costs
+    let within_threshold = |cost: f64| cost <= options.max_match_cost;
+    let threshold_columns = row_costs
         .iter()
-        .copied()
         .enumerate()
-        .collect::<Vec<(usize, f64)>>();
-    ranked.sort_by(|left, right| left.1.total_cmp(&right.1));
-    let (best_column, best_cost) = ranked[0];
-    let runner_up = ranked.get(1).copied();
-    let chosen = matched.get(row).copied().flatten();
-    if let Some(column) = chosen
-        && row_costs[column] <= options.max_match_cost
-    {
-        let cost = row_costs[column];
-        if let Some((second_column, second_cost)) = runner_up
-            && second_column != column
-            && second_cost <= options.max_match_cost
-            && second_cost - cost < options.ambiguity_margin
-        {
-            return Decision::Ambiguous {
-                columns: vec![column, second_column],
-            };
+        .filter(|(_, cost)| within_threshold(**cost))
+        .map(|(column, _)| column)
+        .collect::<Vec<_>>();
+    let chosen = matched
+        .get(row)
+        .copied()
+        .flatten()
+        .filter(|column| within_threshold(row_costs[*column]));
+    match chosen {
+        Some(column) => {
+            let cost = row_costs[column];
+            let contested = row_costs.iter().enumerate().any(|(other, other_cost)| {
+                other != column
+                    && within_threshold(*other_cost)
+                    && (*other_cost < cost || *other_cost - cost < options.ambiguity_margin)
+            });
+            match contested {
+                true => Decision::Ambiguous {
+                    columns: threshold_columns,
+                },
+                false => Decision::Matched { column, cost },
+            }
         }
-        return Decision::Matched { column, cost };
-    }
-    match best_cost <= options.max_match_cost {
-        true => Decision::NoCandidate,
-        false => Decision::Ambiguous {
-            columns: match runner_up {
-                Some((second_column, _)) if second_column != best_column => {
-                    vec![best_column, second_column]
-                }
-                _ => vec![best_column],
+        None => match threshold_columns.is_empty() {
+            true => Decision::NoCandidate,
+            false => Decision::Ambiguous {
+                columns: threshold_columns,
             },
         },
     }
@@ -270,12 +269,12 @@ fn decide(
 
 fn alternatives(
     back_capture: &CaptureDigestRef,
-    regions: &[RegionCandidate],
+    detected: &[(usize, &RegionCandidate)],
     columns: &[usize],
 ) -> Result<Vec<CandidateAlternative>, AcquireError> {
     columns
         .iter()
-        .filter_map(|column| regions.get(*column).map(|region| (*column, region)))
+        .filter_map(|column| detected.get(*column).copied())
         .map(|(index, region)| {
             Ok(CandidateAlternative {
                 capture_id: back_capture.capture_id.clone(),
@@ -373,7 +372,7 @@ fn front_extent(region: &FrontRegion) -> f64 {
         Some(dimensions) => {
             (f64::from(dimensions.width.get()) * f64::from(dimensions.height.get())).sqrt()
         }
-        None => polygon_area(&region.polygon_px),
+        None => polygon_area(&region.polygon_px).sqrt(),
     }
 }
 
@@ -417,14 +416,9 @@ fn mirror(model: FlipModel, width: f64, height: f64, point: [f64; 2]) -> [f64; 2
     }
 }
 
-fn is_blank(
-    image: &RgbImage,
-    candidate: &RegionCandidate,
-    options: &PairOptions,
-) -> Result<bool, AcquireError> {
+fn is_blank(image: &RgbImage, candidate: &RegionCandidate, options: &PairOptions) -> bool {
     let stats = content_stats(image, &candidate.polygon_px);
-    Ok(stats.std <= options.blank_std_threshold
-        && stats.edge_energy <= options.blank_edge_threshold)
+    stats.std <= options.blank_std_threshold && stats.edge_energy <= options.blank_edge_threshold
 }
 
 struct ContentStats {

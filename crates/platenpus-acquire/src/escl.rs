@@ -1,19 +1,18 @@
 use platenpus_contracts::{
-    ActualSettings, Backend, BitDepth, Device, MediaSource, NonBlankText, RequestedSettings,
-    Sha256Digest, TransferFunction, Transport,
+    BitDepth, Device, MediaSource, NonBlankText, RequestedSettings, Sha256Digest, TransferFunction,
+    Transport,
 };
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::HardwareScan;
-use crate::bitdepth::{self, ImageInspection};
-use crate::error::AcquireError;
+use crate::bitdepth::{self, BitDepthRequirement};
+use crate::error::{AcquireError, EndpointFault, ProtocolFault};
+use crate::{HardwareScan, backend, requested_dpi};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_NAME: &str = "platenpus-escl";
-const BACKEND_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EsclEndpoint {
@@ -24,31 +23,31 @@ pub struct EsclEndpoint {
 
 impl EsclEndpoint {
     pub fn parse(text: &str) -> Result<Self, AcquireError> {
-        let rest = text.strip_prefix("http://").ok_or_else(|| {
-            AcquireError::InvalidRequest(format!(
-                "eSCL endpoint must start with http://, found {text}"
-            ))
-        })?;
+        let malformed = |fault| AcquireError::MalformedEndpoint {
+            text: text.to_owned(),
+            fault,
+        };
+        let rest = text
+            .strip_prefix("http://")
+            .ok_or_else(|| malformed(EndpointFault::MissingScheme))?;
         let (authority, tail) = match rest.split_once('/') {
             Some((authority, path)) => (authority, format!("/{path}")),
             None => (rest, String::new()),
         };
-        let authority = authority.rsplit('@').next().ok_or_else(|| {
-            AcquireError::InvalidRequest(format!("malformed eSCL authority in {text}"))
-        })?;
+        let authority = authority
+            .rsplit('@')
+            .next()
+            .ok_or_else(|| malformed(EndpointFault::MalformedAuthority))?;
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) => (
                 host.to_owned(),
-                port.parse::<u16>().map_err(|_| {
-                    AcquireError::InvalidRequest(format!("invalid eSCL port in {text}"))
-                })?,
+                port.parse::<u16>()
+                    .map_err(|_| malformed(EndpointFault::InvalidPort))?,
             ),
             None => (authority.to_owned(), 80),
         };
         if host.is_empty() {
-            return Err(AcquireError::InvalidRequest(format!(
-                "missing eSCL host in {text}"
-            )));
+            return Err(malformed(EndpointFault::MissingHost));
         }
         Ok(Self {
             host,
@@ -100,6 +99,13 @@ impl EsclColorMode {
             _ => None,
         }
     }
+
+    const fn for_bit_depth(bit_depth: BitDepth) -> Self {
+        match bit_depth {
+            BitDepth::Bit16 => Self::Rgb48,
+            _ => Self::Rgb24,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,26 +120,30 @@ pub struct ScannerCapabilities {
 }
 
 impl ScannerCapabilities {
-    pub fn device(&self) -> Device {
-        let (manufacturer, model) = match self.make_and_model.as_str().split_once(' ') {
-            Some((manufacturer, model)) => (
-                NonBlankText::new(manufacturer).unwrap_or_else(|_| self.make_and_model.clone()),
-                NonBlankText::new(model).unwrap_or_else(|_| self.make_and_model.clone()),
-            ),
-            None => (self.make_and_model.clone(), self.make_and_model.clone()),
-        };
-        Device {
-            manufacturer,
-            model,
+    pub fn device(&self) -> Result<Device, AcquireError> {
+        let (manufacturer, model) =
+            self.make_and_model
+                .as_str()
+                .split_once(' ')
+                .ok_or_else(|| AcquireError::MissingModel {
+                    value: self.make_and_model.clone(),
+                })?;
+        Ok(Device {
+            manufacturer: NonBlankText::new(manufacturer)?,
+            model: NonBlankText::new(model)?,
             transport: Transport::Escl,
             serial_hash: self.serial_number.as_ref().map(|serial| {
                 Sha256Digest::from_bytes(Sha256::digest(serial.as_str().as_bytes()).into())
             }),
-        }
+        })
     }
 
     pub fn supports(&self, mode: EsclColorMode) -> bool {
-        self.color_modes.is_empty() || self.color_modes.contains(&mode)
+        !self.color_modes.is_empty() && self.color_modes.contains(&mode)
+    }
+
+    fn supports_source(&self, source: MediaSource) -> bool {
+        self.input_sources.contains(&source)
     }
 }
 
@@ -145,9 +155,8 @@ pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities
         None,
     )?;
     if response.status != 200 {
-        return Err(AcquireError::Protocol(format!(
-            "capabilities request failed with status {}",
-            response.status
+        return Err(AcquireError::protocol(ProtocolFault::CapabilitiesStatus(
+            response.status,
         )));
     }
     parse_capabilities(&String::from_utf8_lossy(&response.body))
@@ -156,25 +165,34 @@ pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities
 pub fn scan_job(
     endpoint: &EsclEndpoint,
     settings: &RequestedSettings,
-    require_true_16bit: bool,
+    requirement: BitDepthRequirement,
 ) -> Result<HardwareScan, AcquireError> {
-    let capabilities = probe_capabilities(endpoint)?;
-    let mode = match settings.bit_depth_per_channel {
-        BitDepth::Bit1 => {
-            return Err(AcquireError::InvalidRequest(
-                "eSCL cannot carry one-bit line art; request 8-bit or deeper".to_owned(),
-            ));
-        }
-        BitDepth::Bit16 => EsclColorMode::Rgb48,
-        _ => EsclColorMode::Rgb24,
-    };
-    if !capabilities.supports(mode) {
-        return Err(AcquireError::Protocol(format!(
-            "scanner does not advertise color mode {}",
-            mode.token()
-        )));
+    if settings.request_ir {
+        return Err(AcquireError::UnsupportedIr);
     }
-    let body = scan_settings(settings, mode, &capabilities);
+    if settings.bit_depth_per_channel == BitDepth::Bit1 {
+        return Err(AcquireError::UnsupportedBitDepth {
+            requested: settings.bit_depth_per_channel,
+        });
+    }
+    let capabilities = probe_capabilities(endpoint)?;
+    if !capabilities.supports_source(settings.media_source) {
+        return Err(AcquireError::UnsupportedMediaSource {
+            media_source: settings.media_source,
+        });
+    }
+    let dpi = requested_dpi(settings)?;
+    if !capabilities.resolutions_dpi.is_empty() && !capabilities.resolutions_dpi.contains(&dpi) {
+        return Err(AcquireError::UnsupportedResolution {
+            dpi,
+            supported: capabilities.resolutions_dpi.clone(),
+        });
+    }
+    let mode = EsclColorMode::for_bit_depth(settings.bit_depth_per_channel);
+    if !capabilities.supports(mode) {
+        return Err(AcquireError::UnsupportedColorMode { mode });
+    }
+    let body = scan_settings(settings, dpi, mode, &capabilities);
     let created = request(
         endpoint,
         "POST",
@@ -182,53 +200,31 @@ pub fn scan_job(
         Some(("text/xml", body.as_bytes())),
     )?;
     if !matches!(created.status, 200 | 201) {
-        return Err(AcquireError::Protocol(format!(
-            "ScanJobs request failed with status {}",
-            created.status
+        return Err(AcquireError::protocol(ProtocolFault::ScanJobsStatus(
+            created.status,
         )));
     }
     let location = created
         .header("location")
-        .ok_or_else(|| AcquireError::Protocol("ScanJobs response omitted Location".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingLocation))?;
     let job_path = job_path(endpoint, &location);
     let guard = EsclJobGuard::new(endpoint, job_path.clone());
     let document = request(endpoint, "GET", &format!("{job_path}/NextDocument"), None)?;
     if document.status != 200 {
-        return Err(AcquireError::Protocol(format!(
-            "NextDocument failed with status {}",
-            document.status
+        return Err(AcquireError::protocol(ProtocolFault::NextDocumentStatus(
+            document.status,
         )));
     }
-    let inspection = bitdepth::inspect_bytes_with(&document.body, require_true_16bit)?;
+    let inspection = bitdepth::inspect_bytes_with(&document.body, requirement)?;
     drop(guard);
-    build_scan(capabilities, settings, inspection, document.body)
-}
-
-fn build_scan(
-    capabilities: ScannerCapabilities,
-    settings: &RequestedSettings,
-    inspection: ImageInspection,
-    bytes: Vec<u8>,
-) -> Result<HardwareScan, AcquireError> {
-    Ok(HardwareScan {
-        transport: Transport::Escl,
-        device: capabilities.device(),
-        backend: Backend {
-            name: NonBlankText::new(BACKEND_NAME)?,
-            version: NonBlankText::new(BACKEND_VERSION)?,
-        },
-        requested: settings.clone(),
-        actual: ActualSettings {
-            dpi_x: settings.dpi,
-            dpi_y: settings.dpi,
-            bit_depth_per_channel: inspection.effective_bit_depth,
-            effective_bit_depth_verified: !inspection.padded_bit_depth,
-            ir_verified_non_synthetic: false,
-        },
-        transfer_function: TransferFunction::Srgb,
+    Ok(HardwareScan::measured(
+        capabilities.device()?,
+        backend(BACKEND_NAME)?,
+        settings,
+        TransferFunction::Unknown,
         inspection,
-        bytes,
-    })
+        document.body,
+    ))
 }
 
 fn job_path(endpoint: &EsclEndpoint, location: &str) -> String {
@@ -266,10 +262,14 @@ impl Drop for EsclJobGuard<'_> {
 
 fn scan_settings(
     settings: &RequestedSettings,
+    dpi: u32,
     mode: EsclColorMode,
     capabilities: &ScannerCapabilities,
 ) -> String {
-    let dpi = settings.dpi.get().round() as u32;
+    let duplex = match settings.media_source {
+        MediaSource::AdfDuplex => "<scan:Duplex>true</scan:Duplex>",
+        _ => "",
+    };
     format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
@@ -286,32 +286,32 @@ fn scan_settings(
             "<scan:XResolution>{dpi}</scan:XResolution>",
             "<scan:YResolution>{dpi}</scan:YResolution>",
             "<scan:ColorMode>{mode}</scan:ColorMode>",
+            "{duplex}",
             "<scan:CompressionFactor>0</scan:CompressionFactor>",
             "</scan:ScanSettings>"
         ),
         dpi = dpi,
         width = capabilities.max_width_300ths.max(1),
         height = capabilities.max_height_300ths.max(1),
-        source = input_source(settings.media_source),
+        source = escl_input_source(settings.media_source),
         mode = mode.token(),
+        duplex = duplex,
     )
 }
 
-const fn input_source(source: MediaSource) -> &'static str {
+const fn escl_input_source(source: MediaSource) -> &'static str {
     match source {
         MediaSource::Platen => "Platen",
-        MediaSource::AdfSimplex => "Feeder",
-        MediaSource::AdfDuplex => "Feeder",
-        MediaSource::TpuNegative => "Platen",
-        MediaSource::TpuPositive => "Platen",
+        MediaSource::AdfSimplex | MediaSource::AdfDuplex => "Feeder",
+        MediaSource::TpuNegative | MediaSource::TpuPositive => "Film",
     }
 }
 
 pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError> {
-    let make_and_model =
-        NonBlankText::new(first_text(xml, &["MakeAndModel"]).ok_or_else(|| {
-            AcquireError::Protocol("capabilities omitted MakeAndModel".to_owned())
-        })?)?;
+    let make_and_model = NonBlankText::new(
+        first_text(xml, &["MakeAndModel"])
+            .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingMakeAndModel))?,
+    )?;
     let serial_number =
         first_text(xml, &["SerialNumber"]).and_then(|value| NonBlankText::new(value).ok());
     let mut resolutions_dpi = texts(xml, "XResolution")
@@ -326,18 +326,21 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError
         .filter_map(|value| EsclColorMode::from_token(value.trim()))
         .collect::<Vec<_>>();
     color_modes.dedup();
-    let input_sources = texts(xml, "InputSource")
+    let mut input_sources = texts(xml, "InputSource")
         .iter()
-        .filter_map(|value| media_source(value.trim()))
+        .flat_map(|value| media_sources(value.trim()))
+        .copied()
         .collect::<Vec<_>>();
+    input_sources.sort_unstable();
+    input_sources.dedup();
     let max_width_300ths = first_text(xml, &["MaxWidth", "MaxImageWidth"])
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
-        .ok_or_else(|| AcquireError::Protocol("capabilities omitted MaxWidth".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingMaxWidth))?;
     let max_height_300ths = first_text(xml, &["MaxHeight", "MaxImageHeight"])
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
-        .ok_or_else(|| AcquireError::Protocol("capabilities omitted MaxHeight".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingMaxHeight))?;
     Ok(ScannerCapabilities {
         make_and_model,
         serial_number,
@@ -349,12 +352,13 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError
     })
 }
 
-fn media_source(token: &str) -> Option<MediaSource> {
+fn media_sources(token: &str) -> &'static [MediaSource] {
     match token {
-        "Platen" => Some(MediaSource::Platen),
-        "Feeder" | "ADFSimplex" => Some(MediaSource::AdfSimplex),
-        "ADFDuplex" => Some(MediaSource::AdfDuplex),
-        _ => None,
+        "Platen" => &[MediaSource::Platen],
+        "Feeder" | "ADFSimplex" => &[MediaSource::AdfSimplex],
+        "ADFDuplex" => &[MediaSource::AdfDuplex],
+        "Film" => &[MediaSource::TpuNegative, MediaSource::TpuPositive],
+        _ => &[],
     }
 }
 
@@ -462,7 +466,7 @@ fn request(
         .to_socket_addrs()
         .map_err(|source| AcquireError::io("<escl>", source))?
         .next()
-        .ok_or_else(|| AcquireError::Protocol("eSCL endpoint did not resolve".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::UnresolvedEndpoint))?;
     let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)
         .map_err(|source| AcquireError::io("<escl>", source))?;
     stream
@@ -501,18 +505,18 @@ fn parse_response(raw: Vec<u8>) -> Result<HttpResponse, AcquireError> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| AcquireError::Protocol("response headers are incomplete".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::IncompleteHeaders))?;
     let header_text = String::from_utf8_lossy(&raw[..split]);
     let body = raw[split + 4..].to_vec();
     let mut lines = header_text.split("\r\n");
     let status_line = lines
         .next()
-        .ok_or_else(|| AcquireError::Protocol("response has no status line".to_owned()))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingStatusLine))?;
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| AcquireError::Protocol(format!("invalid status line: {status_line}")))?;
+        .ok_or_else(|| AcquireError::protocol(ProtocolFault::InvalidStatusLine))?;
     let headers = lines
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
@@ -533,10 +537,10 @@ fn parse_response(raw: Vec<u8>) -> Result<HttpResponse, AcquireError> {
         .and_then(|(_, value)| value.parse::<usize>().ok())
     {
         Some(expected) if !chunked && body.len() < expected => {
-            return Err(AcquireError::Protocol(format!(
-                "truncated response body: {} of {expected} bytes",
-                body.len()
-            )));
+            return Err(AcquireError::protocol(ProtocolFault::TruncatedBody {
+                received: body.len(),
+                expected,
+            }));
         }
         _ => body,
     };
@@ -554,18 +558,18 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AcquireError> {
         let line_end = body[cursor..]
             .windows(2)
             .position(|window| window == b"\r\n")
-            .ok_or_else(|| AcquireError::Protocol("chunk header is unterminated".to_owned()))?;
+            .ok_or_else(|| AcquireError::protocol(ProtocolFault::UnterminatedChunk))?;
         let header = std::str::from_utf8(&body[cursor..cursor + line_end])
-            .map_err(|_| AcquireError::Protocol("chunk header is not utf-8".to_owned()))?;
+            .map_err(|_| AcquireError::protocol(ProtocolFault::NonUtf8Chunk))?;
         let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| AcquireError::Protocol(format!("invalid chunk size: {header}")))?;
+            .map_err(|_| AcquireError::protocol(ProtocolFault::InvalidChunkSize))?;
         cursor += line_end + 2;
         if size == 0 {
             return Ok(decoded);
         }
         let end = cursor + size;
         if end + 2 > body.len() {
-            return Err(AcquireError::Protocol("chunk body is truncated".to_owned()));
+            return Err(AcquireError::protocol(ProtocolFault::TruncatedChunk));
         }
         decoded.extend_from_slice(&body[cursor..end]);
         cursor = end + 2;

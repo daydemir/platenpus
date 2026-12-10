@@ -1,7 +1,7 @@
 use platenpus_contracts::{
     PhysicalSide, ProducerVersion, RecordId, Revision, Sha256Digest, UtcTimestamp,
 };
-use platenpus_core::{LedgerEntry, LedgerRecord};
+use platenpus_core::{LedgerEntry, LedgerRecord, status};
 use platenpus_fixtures::{
     Content, Fact, Print, assertion_record, digest_of, evaluation_record, export_record,
     geometry_record, record_value, remove_asset, render_record, render_sheet, sandbox,
@@ -1386,7 +1386,7 @@ fn inspect_image_failure_is_structured_json() {
     std::fs::write(&source, b"not an image").expect("broken");
     let value = workspace.fails_with(
         &["inspect-image", "--source", source.to_str().expect("path")],
-        "acquire",
+        "image_decode",
     );
     assert!(
         value["message"]
@@ -1426,12 +1426,115 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
     assert_eq!(report["ingested"].as_array().expect("ingested").len(), 1);
     let capture_id = report["ingested"][0]["record"]["id"]
         .as_str()
-        .or_else(|| report["ingested"][0]["id"].as_str())
         .expect("capture id")
         .to_owned();
     let split = workspace.value(&["split", "--capture-id", &capture_id]);
     assert_eq!(split["regions"].as_array().expect("regions").len(), 1);
     assert_eq!(split["receipts"].as_array().expect("receipts").len(), 1);
+    let paired = workspace.value(&[
+        "pair",
+        "--front",
+        &capture_id,
+        "--back",
+        &capture_id,
+        "--flip-model",
+        "duplex",
+    ]);
+    assert_eq!(
+        paired["assignments"].as_array().expect("assignments").len(),
+        1
+    );
+    assert_eq!(paired["assignments"][0]["status"], "paired_auto");
     workspace.assert_ok();
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn acquire_scans_through_sane_and_rejects_padded_and_malformed_requests() {
+    let workspace = Workspace::new("acquire-sane");
+    workspace.init();
+    let helper = platenpus_fixtures::built_binary("virtual-sane");
+    let helper = helper.to_str().expect("helper");
+    let scanned = workspace.value(&[
+        "acquire",
+        "--sane-device",
+        "virtual",
+        "--sane-binary",
+        helper,
+        "--batch-id",
+        "batch_scan",
+        "--side",
+        "front",
+        "--dpi",
+        "300",
+        "--bit-depth",
+        "16",
+    ]);
+    assert_eq!(scanned["record"]["acquisition_kind"], "direct_os");
+    assert_eq!(scanned["record"]["effective_bit_depth"], 16);
+    assert_eq!(scanned["record"]["container_bit_depth"], 16);
+    assert_eq!(status(&workspace.root).expect("status").capture_count, 1);
+
+    let padded = workspace.fails_with(
+        &[
+            "acquire",
+            "--sane-device",
+            "padded",
+            "--sane-binary",
+            helper,
+            "--batch-id",
+            "batch_scan",
+            "--side",
+            "front",
+            "--dpi",
+            "300",
+            "--bit-depth",
+            "16",
+        ],
+        "padded_bit_depth",
+    );
+    assert!(
+        padded["message"]
+            .as_str()
+            .expect("message")
+            .contains("padded")
+    );
+
+    workspace.fails_with(
+        &[
+            "acquire",
+            "--sane-device",
+            "virtual",
+            "--sane-binary",
+            helper,
+            "--batch-id",
+            "batch_scan",
+            "--side",
+            "front",
+            "--dpi",
+            "300",
+            "--bit-depth",
+            "7",
+        ],
+        "invalid_arguments",
+    );
+
+    workspace.fails_with(
+        &[
+            "acquire",
+            "--sane-device",
+            "absent",
+            "--sane-binary",
+            helper,
+            "--batch-id",
+            "batch_scan",
+            "--side",
+            "front",
+            "--dpi",
+            "300",
+            "--bit-depth",
+            "16",
+        ],
+        "invalid_arguments",
+    );
 }

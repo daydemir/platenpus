@@ -12,6 +12,20 @@ publish = false
 name = "platenpus_fixtures"
 path = "tests/support/fixtures.rs"
 
+[[bin]]
+name = "virtual-sane"
+path = "tests/support/virtual_sane.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "stalled-helper"
+path = "tests/support/stalled_helper.rs"
+test = false
+bench = false
+doc = false
+
 [dependencies]
 platenpus-contracts.workspace = true
 platenpus-core.workspace = true

@@ -1,7 +1,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-const DEVICE_LINE: &str = "virtual|Platenpus|Virtual Flatbed|flatbed";
+const DEVICE_LINES: &str =
+    "padded|Platenpus|Padded Flatbed|flatbed\nvirtual|Platenpus|Virtual Flatbed|flatbed";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -18,7 +19,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         .iter()
         .any(|arg| arg.starts_with("--formatted-device-list"))
     {
-        return writeln!(std::io::stdout(), "{DEVICE_LINE}")
+        return writeln!(std::io::stdout(), "{DEVICE_LINES}")
             .map_err(|source| format!("stdout failed: {source}"));
     }
     let scan = parse_scan(&args)?;
@@ -31,20 +32,37 @@ fn run(args: Vec<String>) -> Result<(), String> {
 }
 
 struct ScanRequest {
+    device: String,
     width: u32,
     height: u32,
     depth: u16,
 }
 
 fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
+    let mut device = String::new();
     let mut depth = 8u16;
     let mut width = 300u32;
     let mut height = 200u32;
     for arg in args {
-        let Some((name, value)) = arg.split_once('=') else {
-            continue;
-        };
+        let (name, value) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("unknown argument {arg}"))?;
         match name {
+            "--device-name" => device = value.to_owned(),
+            "--format" => match value {
+                "tiff" => {}
+                _ => return Err(format!("unsupported --format value {value}")),
+            },
+            "--resolution" => {
+                value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --resolution value {value}"))?;
+            }
+            "--mode" | "--source" => {
+                if value.is_empty() {
+                    return Err(format!("missing value for {name}"));
+                }
+            }
             "--depth" => {
                 depth = value
                     .parse::<u16>()
@@ -60,8 +78,11 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --height value {value}"))?;
             }
-            _ => {}
+            other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if device.is_empty() {
+        return Err("missing --device-name".to_owned());
     }
     if !matches!(depth, 8 | 16) {
         return Err(format!("unsupported --depth value {depth}"));
@@ -70,6 +91,7 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
         return Err("scan dimensions must be positive".to_owned());
     }
     Ok(ScanRequest {
+        device,
         width,
         height,
         depth,
@@ -77,8 +99,9 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
 }
 
 fn render(request: &ScanRequest) -> Result<Vec<u8>, String> {
-    let dynamic = match request.depth {
-        16 => image::DynamicImage::ImageRgb16(render_16(request)),
+    let dynamic = match (request.depth, request.device.as_str()) {
+        (16, "padded") => image::DynamicImage::ImageRgb16(render_padded(request)),
+        (16, _) => image::DynamicImage::ImageRgb16(render_16(request)),
         _ => image::DynamicImage::ImageRgb8(render_8(request)),
     };
     let mut buffer = std::io::Cursor::new(Vec::new());
@@ -108,6 +131,18 @@ fn render_16(request: &ScanRequest) -> image::ImageBuffer<image::Rgb<u16>, Vec<u
         };
         let low = ((x * 257 + y * 131) % 256) as u16;
         image::Rgb([value | low, value | (low >> 1), value | (low >> 2)])
+    })
+}
+
+fn render_padded(request: &ScanRequest) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
+    image::ImageBuffer::from_fn(request.width, request.height, |x, y| {
+        let inside = inside_rect(request, x, y);
+        let level = match inside {
+            true => (x * 7 + y * 3) % 200 + 16,
+            false => 236 - ((x + y) % 12),
+        };
+        let value = (level as u16) * 257;
+        image::Rgb([value, value, value])
     })
 }
 

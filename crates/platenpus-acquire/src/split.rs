@@ -102,9 +102,10 @@ pub fn detect_regions(
     if let Some(flat) = flat_field
         && flat.dimensions() != image.dimensions()
     {
-        return Err(AcquireError::InvalidRequest(
-            "flat-field reference dimensions differ from the capture".to_owned(),
-        ));
+        return Err(AcquireError::FlatFieldMismatch {
+            capture: [image.width(), image.height()],
+            reference: [flat.width(), flat.height()],
+        });
     }
     let width = image.width() as usize;
     let height = image.height() as usize;
@@ -126,7 +127,48 @@ pub fn detect_regions(
             mask.push(value > options.foreground_threshold);
         }
     }
+    fill_interior_holes(&mut mask, width, height);
     Ok(components(&mask, &distance, width, height, options))
+}
+
+fn fill_interior_holes(mask: &mut [bool], width: usize, height: usize) {
+    let mut exterior = vec![false; mask.len()];
+    let mut stack = Vec::new();
+    let seed = |index: usize, stack: &mut Vec<usize>, exterior: &mut [bool]| {
+        if !mask[index] && !exterior[index] {
+            exterior[index] = true;
+            stack.push(index);
+        }
+    };
+    for x in 0..width {
+        seed(x, &mut stack, &mut exterior);
+        if height > 1 {
+            seed((height - 1) * width + x, &mut stack, &mut exterior);
+        }
+    }
+    for y in 0..height {
+        seed(y * width, &mut stack, &mut exterior);
+        if width > 1 {
+            seed(y * width + width - 1, &mut stack, &mut exterior);
+        }
+    }
+    while let Some(index) = stack.pop() {
+        let x = index % width;
+        let y = index / width;
+        for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as i64 + dx;
+            let ny = y as i64 + dy;
+            let within = nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height;
+            if within {
+                seed(ny as usize * width + nx as usize, &mut stack, &mut exterior);
+            }
+        }
+    }
+    for (hole, filled) in mask.iter_mut().zip(exterior) {
+        if !*hole && !filled {
+            *hole = true;
+        }
+    }
 }
 
 fn colour_distance(pixel: [u8; 3], reference: [u8; 3]) -> f64 {
@@ -261,6 +303,11 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         .iter()
         .filter_map(|corner| PointPx::try_from([corner.0, corner.1]).ok())
         .collect::<Vec<_>>();
+    let (rotation_deg, swapped) = normalize_rotation(obb.angle_deg);
+    let (obb_width, obb_height) = match swapped {
+        true => (obb.height, obb.width),
+        false => (obb.width, obb.height),
+    };
     Some(RegionCandidate {
         status: match reason {
             Some(_) => SplitStatus::Ambiguous,
@@ -268,7 +315,7 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         },
         reason: reason.and_then(|text| NonBlankText::new(text).ok()),
         polygon_px: polygon,
-        rotation_deg: normalize_rotation(obb.angle_deg),
+        rotation_deg,
         centroid: [
             component.sum_x / area.max(1.0),
             component.sum_y / area.max(1.0),
@@ -276,8 +323,8 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         area_px: area,
         fill_ratio,
         obb_dimensions_px: [
-            obb.width.round().max(1.0) as u32,
-            obb.height.round().max(1.0) as u32,
+            obb_width.round().max(1.0) as u32,
+            obb_height.round().max(1.0) as u32,
         ],
     })
 }
@@ -384,14 +431,17 @@ fn min_area_rect(hull: &[(f64, f64)]) -> Option<Obb> {
     best.map(|(_, obb)| obb)
 }
 
-fn normalize_rotation(mut angle: f64) -> f64 {
+fn normalize_rotation(mut angle: f64) -> (f64, bool) {
+    let mut quarter_turns = 0i64;
     while angle <= -45.0 {
         angle += 90.0;
+        quarter_turns += 1;
     }
     while angle > 45.0 {
         angle -= 90.0;
+        quarter_turns -= 1;
     }
-    angle
+    (angle, quarter_turns % 2 != 0)
 }
 
 pub(crate) fn geometry_record(

@@ -2,6 +2,7 @@ use platenpus_acquire::{SplitOptions, SplitStatus, detect_regions, split_capture
 use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
 use platenpus_core::{IngestRequest, entries, ingest_file, init, status, verify};
 use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
+use serde_json::Value;
 
 fn four_rotated_prints() -> Vec<Print> {
     vec![
@@ -43,6 +44,34 @@ fn nearest_expected(region_centroid: [f64; 2], prints: &[Print]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+fn distance(print: &Print, centroid: [f64; 2]) -> f64 {
+    let dx = print.center[0] - centroid[0];
+    let dy = print.center[1] - centroid[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn ingest_sheet(label: &str, image: &image::RgbImage) -> (std::path::PathBuf, RecordId) {
+    let root = sandbox(label);
+    init(&root).expect("init");
+    let source = root.join("sheet.png");
+    write_png(&source, image);
+    let capture_id = RecordId::new("cap_sheet").expect("capture");
+    ingest_file(
+        &root,
+        IngestRequest {
+            source_path: source,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: capture_id.clone(),
+            batch_id: BatchId::new("batch_split").expect("batch"),
+            side: PhysicalSide::Front,
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+        },
+    )
+    .expect("ingest");
+    (root, capture_id)
+}
+
 #[test]
 fn four_rotated_prints_are_split_by_edges_only() {
     let prints = four_rotated_prints();
@@ -71,12 +100,6 @@ fn four_rotated_prints_are_split_by_edges_only() {
     }
 }
 
-fn distance(print: &Print, centroid: [f64; 2]) -> f64 {
-    let dx = print.center[0] - centroid[0];
-    let dy = print.center[1] - centroid[1];
-    (dx * dx + dy * dy).sqrt()
-}
-
 #[test]
 fn interior_stripes_do_not_steer_the_deskew_angle() {
     let a = Print {
@@ -100,6 +123,158 @@ fn interior_stripes_do_not_steer_the_deskew_angle() {
 }
 
 #[test]
+fn rotated_rectangular_prints_keep_their_orientation_in_the_canonical_frame() {
+    let sheet = render_sheet(
+        700,
+        500,
+        &[Print {
+            center: [350.0, 250.0],
+            size: [320.0, 240.0],
+            angle_deg: 80.0,
+            content: Content::Stripes { period: 12.0 },
+        }],
+    );
+    let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert!(region.rotation_deg > -45.0 && region.rotation_deg <= 45.0);
+    let [width, height] = region.obb_dimensions_px;
+    let mut extent = [width, height];
+    extent.sort_unstable();
+    assert!(
+        (220..=340).contains(&extent[0]) && (300..=340).contains(&extent[1]),
+        "canonical extent must keep both sides: {width}x{height}"
+    );
+    assert_ne!(width, height, "rectangular prints keep distinct extents");
+
+    let (root, capture_id) = ingest_sheet("acquire-split-orientation", &sheet);
+    let report = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &ProducerVersion::new("test/1").expect("producer"),
+    )
+    .expect("split");
+    assert_eq!(report.receipts.len(), 1);
+    let record: Value =
+        serde_json::from_str(report.receipts[0].record_raw().get()).expect("record");
+    let front = &record["front_region"];
+    assert_eq!(front["output_dimensions_px"]["width"], width);
+    assert_eq!(front["output_dimensions_px"]["height"], height);
+    let matrix = front["source_to_canonical_3x3"]
+        .as_array()
+        .expect("matrix")
+        .iter()
+        .map(|value| value.as_f64().expect("matrix value"))
+        .collect::<Vec<_>>();
+    let centroid = [region.centroid[0], region.centroid[1]];
+    let mapped_x = matrix[0] * centroid[0] + matrix[1] * centroid[1] + matrix[2];
+    let mapped_y = matrix[3] * centroid[0] + matrix[4] * centroid[1] + matrix[5];
+    assert!((mapped_x - f64::from(width) / 2.0).abs() < 1.0);
+    assert!((mapped_y - f64::from(height) / 2.0).abs() < 1.0);
+
+    let corners = region
+        .polygon_px
+        .iter()
+        .map(|point| {
+            let [x, y] = <[f64; 2]>::from(*point);
+            [
+                matrix[0] * x + matrix[1] * y + matrix[2],
+                matrix[3] * x + matrix[4] * y + matrix[5],
+            ]
+        })
+        .collect::<Vec<_>>();
+    let span = |axis: usize| {
+        let values = corners.iter().map(|corner| corner[axis]);
+        let (minimum, maximum) = values.fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(minimum, maximum), value| (minimum.min(value), maximum.max(value)),
+        );
+        maximum - minimum
+    };
+    assert!(
+        (span(0) - f64::from(width)).abs() < 2.0,
+        "canonical width {width} does not match the mapped print"
+    );
+    assert!(
+        (span(1) - f64::from(height)).abs() < 2.0,
+        "canonical height {height} does not match the mapped print"
+    );
+}
+
+#[test]
+fn bright_interior_holes_do_not_break_a_print_apart() {
+    let mut sheet = render_sheet(
+        700,
+        500,
+        &[Print {
+            center: [350.0, 250.0],
+            size: [400.0, 300.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 14.0 },
+        }],
+    );
+    for y in 200..300 {
+        for x in 250..450 {
+            sheet.put_pixel(x, y, image::Rgb([255, 255, 255]));
+        }
+    }
+    let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].status, SplitStatus::Detected);
+    assert!(
+        regions[0].fill_ratio > 0.9,
+        "interior hole must be filled: {}",
+        regions[0].fill_ratio
+    );
+}
+
+#[test]
+fn low_contrast_prints_are_reported_as_ambiguous() {
+    let sheet = render_sheet(
+        700,
+        500,
+        &[Print {
+            center: [350.0, 250.0],
+            size: [400.0, 300.0],
+            angle_deg: 0.0,
+            content: Content::Tone { level: 234.0 },
+        }],
+    );
+    let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].status, SplitStatus::Ambiguous);
+    assert!(
+        regions[0]
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.as_str().contains("contrast"))
+    );
+}
+
+#[test]
+fn flat_field_subtraction_recovers_prints_under_uneven_lighting() {
+    let flat = image::RgbImage::from_fn(800, 600, |x, _| {
+        let level = (180 + x * 70 / 800) as u8;
+        image::Rgb([level, level, level])
+    });
+    let mut sheet = flat.clone();
+    for y in 250..350 {
+        for x in 300..500 {
+            sheet.put_pixel(x, y, image::Rgb([30, 30, 30]));
+        }
+    }
+    let regions = detect_regions(&sheet, Some(&flat), &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].status, SplitStatus::Detected);
+    assert!((regions[0].centroid[0] - 400.0).abs() < 5.0);
+    assert!((regions[0].centroid[1] - 300.0).abs() < 5.0);
+    assert!(regions[0].obb_dimensions_px[0] < 260);
+    assert!(regions[0].obb_dimensions_px[1] < 160);
+}
+
+#[test]
 fn touching_prints_are_reported_as_ambiguous_and_never_appended() {
     let a = Print {
         center: [450.0, 500.0],
@@ -114,26 +289,10 @@ fn touching_prints_are_reported_as_ambiguous_and_never_appended() {
         content: Content::Stripes { period: 12.0 },
     };
     let sheet = render_sheet(1200, 1000, &[a, b]);
-    let root = sandbox("acquire-split-ambiguous");
-    init(&root).expect("init");
-    let source = root.join("sheet.png");
-    write_png(&source, &sheet);
-    ingest_file(
-        &root,
-        IngestRequest {
-            source_path: source,
-            icc_profile: None,
-            ir_plane: None,
-            capture_id: RecordId::new("cap_ambiguous").expect("capture"),
-            batch_id: BatchId::new("batch_split").expect("batch"),
-            side: PhysicalSide::Front,
-            producer_version: ProducerVersion::new("test/1").expect("producer"),
-        },
-    )
-    .expect("ingest");
+    let (root, capture_id) = ingest_sheet("acquire-split-ambiguous", &sheet);
     let report = split_capture(
         &root,
-        &RecordId::new("cap_ambiguous").expect("capture"),
+        &capture_id,
         None,
         &SplitOptions::default(),
         &ProducerVersion::new("test/1").expect("producer"),
@@ -161,24 +320,7 @@ fn touching_prints_are_reported_as_ambiguous_and_never_appended() {
 fn split_appends_one_geometry_revision_per_detected_print() {
     let prints = four_rotated_prints();
     let sheet = render_sheet(1400, 1000, &prints);
-    let root = sandbox("acquire-split");
-    init(&root).expect("init");
-    let source = root.join("sheet.png");
-    write_png(&source, &sheet);
-    let capture_id = RecordId::new("cap_sheet").expect("capture");
-    ingest_file(
-        &root,
-        IngestRequest {
-            source_path: source,
-            icc_profile: None,
-            ir_plane: None,
-            capture_id: capture_id.clone(),
-            batch_id: BatchId::new("batch_split").expect("batch"),
-            side: PhysicalSide::Front,
-            producer_version: ProducerVersion::new("test/1").expect("producer"),
-        },
-    )
-    .expect("ingest");
+    let (root, capture_id) = ingest_sheet("acquire-split", &sheet);
     let report = split_capture(
         &root,
         &capture_id,

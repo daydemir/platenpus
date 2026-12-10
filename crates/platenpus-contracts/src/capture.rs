@@ -55,6 +55,8 @@ impl Transport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "cli", value(rename_all = "snake_case"))]
 pub enum MediaSource {
     Platen,
     AdfSimplex,
@@ -74,11 +76,16 @@ pub enum ChannelOrder {
 }
 
 macro_rules! integer_enum {
-    ($name:ident, $int:ty, $name_str:literal, $error:ident, $accessor:ident, [$($variant:ident => $value:literal),+ $(,)?]) => {
+    (
+        $(#[$enum_meta:meta])*
+        $name:ident, $int:ty, $name_str:literal, $error:ident, $accessor:ident,
+        [$( $(#[$variant_meta:meta])* $variant:ident => $value:literal ),+ $(,)?]
+    ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = $name_str, into = $name_str)]
+        $(#[$enum_meta])*
         pub enum $name {
-            $($variant),+
+            $( $(#[$variant_meta])* $variant ),+
         }
 
         impl $name {
@@ -108,14 +115,23 @@ macro_rules! integer_enum {
     };
 }
 
-integer_enum!(BitDepth, u16, "u16", InvalidBitDepth, bits, [
-    Bit1 => 1,
-    Bit8 => 8,
-    Bit10 => 10,
-    Bit12 => 12,
-    Bit14 => 14,
-    Bit16 => 16,
-]);
+integer_enum!(
+    #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+    BitDepth, u16, "u16", InvalidBitDepth, bits, [
+        #[cfg_attr(feature = "cli", value(name = "1"))]
+        Bit1 => 1,
+        #[cfg_attr(feature = "cli", value(name = "8"))]
+        Bit8 => 8,
+        #[cfg_attr(feature = "cli", value(name = "10"))]
+        Bit10 => 10,
+        #[cfg_attr(feature = "cli", value(name = "12"))]
+        Bit12 => 12,
+        #[cfg_attr(feature = "cli", value(name = "14"))]
+        Bit14 => 14,
+        #[cfg_attr(feature = "cli", value(name = "16"))]
+        Bit16 => 16,
+    ]
+);
 
 integer_enum!(ContainerBitDepth, u16, "u16", InvalidContainerBitDepth, bits, [
     Bit1 => 1,
