@@ -1,10 +1,10 @@
 use platenpus_contracts::{
     BitDepth, Device, MediaSource, NonBlankText, RequestedSettings, TransferFunction, Transport,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::bitdepth::{self, BitDepthRequirement};
+use crate::bitdepth;
 use crate::error::{AcquireError, ProtocolFault};
 use crate::process::{failure_detail, run_helper};
 use crate::{HardwareScan, backend, requested_dpi};
@@ -14,16 +14,16 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaneDevice {
-    pub id: String,
-    pub vendor: String,
-    pub model: String,
+    pub id: NonBlankText,
+    pub vendor: NonBlankText,
+    pub model: NonBlankText,
 }
 
 impl SaneDevice {
     fn device(&self) -> Result<Device, AcquireError> {
         Ok(Device {
-            manufacturer: NonBlankText::new(self.vendor.trim())?,
-            model: NonBlankText::new(self.model.trim())?,
+            manufacturer: self.vendor.clone(),
+            model: self.model.clone(),
             transport: Transport::Sane,
             serial_hash: None,
         })
@@ -34,6 +34,7 @@ impl SaneDevice {
 pub struct SaneAdapter {
     binary: PathBuf,
     timeout: Duration,
+    arguments: Vec<String>,
 }
 
 impl SaneAdapter {
@@ -41,6 +42,7 @@ impl SaneAdapter {
         Self {
             binary: binary.into(),
             timeout: DEFAULT_TIMEOUT,
+            arguments: Vec::new(),
         }
     }
 
@@ -49,17 +51,15 @@ impl SaneAdapter {
         self
     }
 
-    pub fn binary(&self) -> &Path {
-        self.binary.as_path()
+    pub fn with_arguments(mut self, arguments: impl IntoIterator<Item = String>) -> Self {
+        self.arguments = arguments.into_iter().collect();
+        self
     }
 
     pub fn list_devices(&self) -> Result<Vec<SaneDevice>, AcquireError> {
-        let output = run_helper(
-            &self.binary,
-            &["--formatted-device-list=%d|%v|%m|%t%n".to_owned()],
-            self.timeout,
-            Transport::Sane,
-        )?;
+        let mut arguments = vec!["--formatted-device-list=%d|%v|%m|%t%n".to_owned()];
+        arguments.extend(self.arguments.iter().cloned());
+        let output = run_helper(&self.binary, &arguments, self.timeout, Transport::Sane)?;
         if !output.success {
             return Err(AcquireError::helper_failed(failure_detail(&output)));
         }
@@ -68,7 +68,7 @@ impl SaneAdapter {
             .lines()
             .filter_map(parse_device_line)
             .collect::<Vec<_>>();
-        devices.sort_by(|left, right| left.id.cmp(&right.id));
+        devices.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
         Ok(devices)
     }
 
@@ -76,41 +76,37 @@ impl SaneAdapter {
         &self,
         device: &SaneDevice,
         settings: &RequestedSettings,
-        requirement: BitDepthRequirement,
     ) -> Result<HardwareScan, AcquireError> {
         if settings.request_ir {
             return Err(AcquireError::UnsupportedIr);
         }
         let depth = settings.bit_depth_per_channel.bits();
         let dpi = requested_dpi(settings)?;
-        let output = run_helper(
-            &self.binary,
-            &[
-                format!("--device-name={}", device.id),
-                "--format=tiff".to_owned(),
-                format!("--resolution={dpi}"),
-                format!("--mode={}", sane_mode(settings.bit_depth_per_channel)),
-                format!("--source={}", sane_source(settings.media_source)),
-                format!("--depth={depth}"),
-            ],
-            self.timeout,
-            Transport::Sane,
-        )?;
+        let mut arguments = vec![
+            format!("--device-name={}", device.id.as_str()),
+            "--format=tiff".to_owned(),
+            format!("--resolution={dpi}"),
+            format!("--mode={}", sane_mode(settings.bit_depth_per_channel)),
+            format!("--source={}", sane_source(settings.media_source)),
+            format!("--depth={depth}"),
+        ];
+        arguments.extend(self.arguments.iter().cloned());
+        let output = run_helper(&self.binary, &arguments, self.timeout, Transport::Sane)?;
         if !output.success {
             return Err(AcquireError::helper_failed(failure_detail(&output)));
         }
         if output.stdout.is_empty() {
             return Err(AcquireError::protocol(ProtocolFault::EmptyScan));
         }
-        let inspection = bitdepth::inspect_bytes_with(&output.stdout, requirement)?;
-        Ok(HardwareScan::measured(
+        let inspection = bitdepth::inspect_bytes(&output.stdout)?;
+        HardwareScan::measured(
             device.device()?,
             backend(BACKEND_NAME)?,
             settings,
             TransferFunction::Unknown,
             inspection,
             output.stdout,
-        ))
+        )
     }
 }
 
@@ -123,7 +119,7 @@ const fn sane_mode(bit_depth: BitDepth) -> &'static str {
 
 const fn sane_source(source: MediaSource) -> &'static str {
     match source {
-        MediaSource::Platen => "Platen",
+        MediaSource::Platen => "Flatbed",
         MediaSource::AdfSimplex => "ADF",
         MediaSource::AdfDuplex => "ADF Duplex",
         MediaSource::TpuNegative | MediaSource::TpuPositive => "Transparency Adapter",
@@ -132,13 +128,8 @@ const fn sane_source(source: MediaSource) -> &'static str {
 
 fn parse_device_line(line: &str) -> Option<SaneDevice> {
     let mut parts = line.split('|');
-    let id = parts.next()?.trim();
-    let vendor = parts.next()?.trim();
-    let model = parts.next()?.trim();
-    let id = NonBlankText::new(id.to_owned()).ok()?;
-    Some(SaneDevice {
-        id: id.into(),
-        vendor: vendor.to_owned(),
-        model: model.to_owned(),
-    })
+    let id = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
+    let vendor = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
+    let model = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
+    Some(SaneDevice { id, vendor, model })
 }

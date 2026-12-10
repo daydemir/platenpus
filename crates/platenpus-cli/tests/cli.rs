@@ -1402,7 +1402,7 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
     workspace.init();
     let folder = sandbox("acquire-cli-folder");
     write_png(
-        &folder.join("sheet.png"),
+        &folder.join("a_front.png"),
         &render_sheet(
             600,
             450,
@@ -1411,6 +1411,19 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
                 size: [240.0, 180.0],
                 angle_deg: 5.0,
                 content: Content::Stripes { period: 11.0 },
+            }],
+        ),
+    );
+    write_png(
+        &folder.join("b_back.png"),
+        &render_sheet(
+            600,
+            450,
+            &[Print {
+                center: [300.0, 225.0],
+                size: [240.0, 180.0],
+                angle_deg: 5.0,
+                content: Content::Blank,
             }],
         ),
     );
@@ -1423,20 +1436,25 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
         "--side",
         "front",
     ]);
-    assert_eq!(report["ingested"].as_array().expect("ingested").len(), 1);
-    let capture_id = report["ingested"][0]["record"]["id"]
+    assert_eq!(report["ingested"].as_array().expect("ingested").len(), 2);
+    let front_id = report["ingested"][0]["record"]["id"]
         .as_str()
-        .expect("capture id")
+        .expect("front id")
         .to_owned();
-    let split = workspace.value(&["split", "--capture-id", &capture_id]);
+    let back_id = report["ingested"][1]["record"]["id"]
+        .as_str()
+        .expect("back id")
+        .to_owned();
+    assert_ne!(front_id, back_id);
+    let split = workspace.value(&["split", "--capture-id", &front_id]);
     assert_eq!(split["regions"].as_array().expect("regions").len(), 1);
     assert_eq!(split["receipts"].as_array().expect("receipts").len(), 1);
     let paired = workspace.value(&[
         "pair",
         "--front",
-        &capture_id,
+        &front_id,
         "--back",
-        &capture_id,
+        &back_id,
         "--flip-model",
         "duplex",
     ]);
@@ -1444,9 +1462,92 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
         paired["assignments"].as_array().expect("assignments").len(),
         1
     );
-    assert_eq!(paired["assignments"][0]["status"], "paired_auto");
+    assert_eq!(paired["assignments"][0]["status"], "paired_blank");
     workspace.assert_ok();
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+struct EsclFixture {
+    child: std::process::Child,
+    address_file: PathBuf,
+}
+
+impl EsclFixture {
+    fn start(label: &str) -> Self {
+        let directory = sandbox(label);
+        let address_file = directory.join("address");
+        let child = Command::new(platenpus_fixtures::built_binary("virtual-escl"))
+            .arg(format!("--address-file={}", address_file.display()))
+            .spawn()
+            .expect("start virtual escl");
+        let fixture = Self {
+            child,
+            address_file,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fixture.url().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "virtual escl never published its address"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fixture
+    }
+
+    fn url(&self) -> String {
+        std::fs::read_to_string(&self.address_file).unwrap_or_default()
+    }
+}
+
+impl Drop for EsclFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn acquire_scans_through_escl_and_archives_both_duplex_pages() {
+    let workspace = Workspace::new("acquire-escl");
+    workspace.init();
+    let server = EsclFixture::start("acquire-escl-server");
+    let url = server.url();
+
+    let single = workspace.value(&[
+        "acquire",
+        "--escl",
+        &url,
+        "--batch-id",
+        "batch_escl",
+        "--side",
+        "front",
+        "--dpi",
+        "300",
+        "--bit-depth",
+        "16",
+    ]);
+    assert_eq!(single["receipts"].as_array().expect("receipts").len(), 1);
+    assert_eq!(status(&workspace.root).expect("status").capture_count, 1);
+
+    let duplex = workspace.value(&[
+        "acquire",
+        "--escl",
+        &url,
+        "--batch-id",
+        "batch_duplex",
+        "--side",
+        "front",
+        "--dpi",
+        "300",
+        "--bit-depth",
+        "16",
+        "--media-source",
+        "adf_duplex",
+    ]);
+    assert_eq!(duplex["receipts"].as_array().expect("receipts").len(), 2);
+    assert_eq!(status(&workspace.root).expect("status").capture_count, 3);
+    workspace.assert_ok();
 }
 
 #[test]
@@ -1470,9 +1571,10 @@ fn acquire_scans_through_sane_and_rejects_padded_and_malformed_requests() {
         "--bit-depth",
         "16",
     ]);
-    assert_eq!(scanned["record"]["acquisition_kind"], "direct_os");
-    assert_eq!(scanned["record"]["effective_bit_depth"], 16);
-    assert_eq!(scanned["record"]["container_bit_depth"], 16);
+    let first = &scanned["receipts"][0]["record"];
+    assert_eq!(first["acquisition_kind"], "direct_os");
+    assert_eq!(first["effective_bit_depth"], 16);
+    assert_eq!(first["container_bit_depth"], 16);
     assert_eq!(status(&workspace.root).expect("status").capture_count, 1);
 
     let padded = workspace.fails_with(

@@ -11,6 +11,7 @@ mod verify;
 pub use error::{
     AssetFault, AssetIssue, CoreError, ErrorDetail, ErrorKind, IoErrorKind, UnreadableCause,
 };
+pub use fsx::hash_file;
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
     ArchiveSummary, Attachment, CaptureAsset, HardwareIngestRequest, IngestRequest, LedgerRepair,

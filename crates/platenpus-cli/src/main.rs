@@ -1,14 +1,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::{Parser, Subcommand, value_parser};
+use clap::{ArgGroup, Parser, Subcommand, value_parser};
 use platenpus_acquire::{
-    AcquireError, ArchiveIntent, BitDepthRequirement, EsclEndpoint, FolderIngestRequest,
-    PairOptions, SaneAdapter, ScannerBackend, SplitOptions, ingest_folder, inspect_file,
+    AcquireError, AcquireErrorKind, ArchiveIntent, EsclEndpoint, FolderIngestRequest, PairOptions,
+    SaneAdapter, ScannerBackend, SplitOptions, WatchOptions, ingest_folder, inspect_file,
     pair_captures, split_capture,
 };
 use platenpus_contracts::{
-    BatchId, BitDepth, FlipModel, MediaSource, OpenUnitInterval, PhysicalSide, PositiveFinite,
-    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, UnitInterval,
+    BatchId, BitDepth, FlipModel, MediaSource, NonNegativeFinite, OpenUnitInterval, PhysicalSide,
+    PositiveFinite, ProducerVersion, RecordId, RequestedSettings, Sha256Digest, UnitInterval,
     relative_optical_density,
 };
 use platenpus_core::{
@@ -41,11 +41,16 @@ enum ErrorKind {
     Io,
     CaptureNotFound,
     PaddedBitDepth,
+    InsufficientBitDepth,
+    MissingMeasuredDpi,
+    MissingGeometry,
+    FlatFieldMismatch,
     BackendUnavailable,
     ScannerTimeout,
     UnsupportedRequest,
     AcquireProtocol,
     ImageDecode,
+    TransportIo,
     HelperFailed,
 }
 
@@ -70,31 +75,24 @@ impl From<platenpus_core::ErrorKind> for ErrorKind {
     }
 }
 
-impl ErrorKind {
-    fn from_acquire(error: &AcquireError) -> Self {
-        match error {
-            AcquireError::Io { .. } => Self::Io,
-            AcquireError::Decode(_) => Self::ImageDecode,
-            AcquireError::EmptyImage | AcquireError::UnsupportedPixelLayout => {
-                Self::UnsupportedRequest
-            }
-            AcquireError::PaddedBitDepth { .. } => Self::PaddedBitDepth,
-            AcquireError::UnsupportedBitDepth { .. }
-            | AcquireError::UnsupportedMediaSource { .. }
-            | AcquireError::UnsupportedIr
-            | AcquireError::UnsupportedResolution { .. }
-            | AcquireError::ResolutionOutOfRange { .. }
-            | AcquireError::UnsupportedColorMode { .. }
-            | AcquireError::MalformedEndpoint { .. }
-            | AcquireError::MissingModel { .. }
-            | AcquireError::MissingGeometry { .. }
-            | AcquireError::FlatFieldMismatch { .. } => Self::UnsupportedRequest,
-            AcquireError::BackendUnavailable { .. } => Self::BackendUnavailable,
-            AcquireError::Protocol { .. } => Self::AcquireProtocol,
-            AcquireError::HelperFailed { .. } => Self::HelperFailed,
-            AcquireError::Timeout { .. } => Self::ScannerTimeout,
-            AcquireError::Archive(error) => Self::from(error.kind()),
-            AcquireError::Contract(_) => Self::Contract,
+impl From<AcquireErrorKind> for ErrorKind {
+    fn from(kind: AcquireErrorKind) -> Self {
+        match kind {
+            AcquireErrorKind::PaddedBitDepth => Self::PaddedBitDepth,
+            AcquireErrorKind::InsufficientBitDepth => Self::InsufficientBitDepth,
+            AcquireErrorKind::MissingMeasuredDpi => Self::MissingMeasuredDpi,
+            AcquireErrorKind::BackendUnavailable => Self::BackendUnavailable,
+            AcquireErrorKind::ScannerTimeout => Self::ScannerTimeout,
+            AcquireErrorKind::UnsupportedRequest => Self::UnsupportedRequest,
+            AcquireErrorKind::MissingGeometry => Self::MissingGeometry,
+            AcquireErrorKind::FlatFieldMismatch => Self::FlatFieldMismatch,
+            AcquireErrorKind::AcquireProtocol => Self::AcquireProtocol,
+            AcquireErrorKind::ImageDecode => Self::ImageDecode,
+            AcquireErrorKind::TransportIo => Self::TransportIo,
+            AcquireErrorKind::HelperFailed => Self::HelperFailed,
+            AcquireErrorKind::Io => Self::Io,
+            AcquireErrorKind::Core => Self::Archive,
+            AcquireErrorKind::Contract => Self::Contract,
         }
     }
 }
@@ -182,10 +180,16 @@ enum Command {
         #[arg(long, value_name = "SIDE", value_enum)]
         side: PhysicalSide,
     },
-    #[command(about = "Scan through eSCL or SANE and seal the capture")]
+    #[command(
+        about = "Scan through eSCL or SANE and seal the capture",
+        group = ArgGroup::new("backend")
+            .required(true)
+            .multiple(false)
+            .args(["escl", "sane_device"])
+    )]
     Acquire {
-        #[arg(long, value_name = "URL", conflicts_with = "sane_device")]
-        escl: Option<String>,
+        #[arg(long, value_name = "URL")]
+        escl: Option<EsclEndpoint>,
         #[arg(long, value_name = "DEVICE")]
         sane_device: Option<String>,
         #[arg(long, value_name = "FILE", default_value = "scanimage")]
@@ -207,14 +211,22 @@ enum Command {
         capture_id: RecordId,
         #[arg(long, value_name = "FILE")]
         flat_field: Option<PathBuf>,
-        #[arg(long, default_value_t = SplitOptions::default().foreground_threshold)]
-        foreground_threshold: f64,
+        #[arg(
+            long,
+            value_parser = value_parser!(NonNegativeFinite),
+            default_value = "8.0"
+        )]
+        foreground_threshold: NonNegativeFinite,
         #[arg(long, default_value_t = SplitOptions::default().min_component_area_px)]
         min_component_area_px: u32,
-        #[arg(long, default_value_t = SplitOptions::default().min_fill_ratio)]
-        min_fill_ratio: f64,
-        #[arg(long, default_value_t = SplitOptions::default().min_border_contrast)]
-        min_border_contrast: f64,
+        #[arg(long, value_parser = value_parser!(UnitInterval), default_value = "0.78")]
+        min_fill_ratio: UnitInterval,
+        #[arg(
+            long,
+            value_parser = value_parser!(NonNegativeFinite),
+            default_value = "12.0"
+        )]
+        min_border_contrast: NonNegativeFinite,
     },
     #[command(about = "Pair front geometry with a captured flip batch")]
     Pair {
@@ -224,10 +236,18 @@ enum Command {
         back: RecordId,
         #[arg(long, value_name = "MODEL", value_enum, default_value = "duplex")]
         flip_model: FlipModel,
-        #[arg(long, default_value_t = PairOptions::default().max_match_cost)]
-        max_match_cost: f64,
-        #[arg(long, default_value_t = PairOptions::default().ambiguity_margin)]
-        ambiguity_margin: f64,
+        #[arg(
+            long,
+            value_parser = value_parser!(NonNegativeFinite),
+            default_value = "0.3"
+        )]
+        max_match_cost: NonNegativeFinite,
+        #[arg(
+            long,
+            value_parser = value_parser!(NonNegativeFinite),
+            default_value = "0.03"
+        )]
+        ambiguity_margin: NonNegativeFinite,
     },
 }
 
@@ -301,8 +321,13 @@ impl CliError {
                 message: error.to_string(),
                 detail: error.detail(),
             },
+            Self::Acquire(AcquireError::Core(error)) => ErrorOutput {
+                error_kind: ErrorKind::from(error.kind()),
+                message: error.to_string(),
+                detail: error.detail(),
+            },
             Self::Acquire(error) => {
-                ErrorOutput::new(ErrorKind::from_acquire(error), error.to_string())
+                ErrorOutput::new(ErrorKind::from(error.kind()), error.to_string())
             }
             Self::VerificationFailed(_) => {
                 ErrorOutput::new(ErrorKind::VerificationFailed, self.to_string())
@@ -329,7 +354,7 @@ fn sane_backend(binary: PathBuf, device_id: &str) -> Result<ScannerBackend, CliE
     let device = adapter
         .list_devices()?
         .into_iter()
-        .find(|device| device.id == device_id)
+        .find(|device| device.id.as_str() == device_id)
         .ok_or_else(|| {
             CliError::InvalidArguments(format!("SANE device {device_id} is not available"))
         })?;
@@ -337,16 +362,18 @@ fn sane_backend(binary: PathBuf, device_id: &str) -> Result<ScannerBackend, CliE
 }
 
 fn selected_backend(
-    escl: Option<String>,
+    escl: Option<EsclEndpoint>,
     sane_device: Option<String>,
     sane_binary: PathBuf,
 ) -> Result<ScannerBackend, CliError> {
-    match (escl, sane_device) {
-        (Some(url), None) => Ok(ScannerBackend::Escl(EsclEndpoint::parse(&url)?)),
-        (None, Some(device)) => sane_backend(sane_binary, &device),
-        _ => Err(CliError::InvalidArguments(
-            "select exactly one of --escl or --sane-device".to_owned(),
-        )),
+    match escl {
+        Some(endpoint) => Ok(ScannerBackend::Escl(endpoint)),
+        None => {
+            let device = sane_device.ok_or_else(|| {
+                CliError::InvalidArguments("select --escl or --sane-device".to_owned())
+            })?;
+            sane_backend(sane_binary, &device)
+        }
     }
 }
 
@@ -425,6 +452,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 side,
                 producer_version: producer_version()?,
             },
+            &WatchOptions::default(),
         )?),
         Command::Acquire {
             escl,
@@ -444,10 +472,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 exposure_ev: None,
             };
             let backend = selected_backend(escl, sane_device, sane_binary)?;
-            let scan = backend.scan(&settings, BitDepthRequirement::from_requested(bit_depth))?;
+            let scans = backend.scan(&settings)?;
             emit(&platenpus_acquire::acquire_and_archive(
                 root,
-                scan,
+                scans,
                 ArchiveIntent {
                     batch_id,
                     side,

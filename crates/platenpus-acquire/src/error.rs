@@ -55,11 +55,35 @@ pub enum ProtocolFault {
     EmptyScan,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireErrorKind {
+    PaddedBitDepth,
+    InsufficientBitDepth,
+    MissingMeasuredDpi,
+    BackendUnavailable,
+    ScannerTimeout,
+    UnsupportedRequest,
+    MissingGeometry,
+    FlatFieldMismatch,
+    AcquireProtocol,
+    ImageDecode,
+    TransportIo,
+    HelperFailed,
+    Io,
+    Core,
+    Contract,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AcquireError {
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("transport io at {endpoint}: {source}")]
+    TransportIo {
+        endpoint: String,
         source: std::io::Error,
     },
     #[error("image decode failed: {0}")]
@@ -73,6 +97,13 @@ pub enum AcquireError {
         container: ContainerBitDepth,
         effective: BitDepth,
     },
+    #[error("delivered {effective:?} samples cannot satisfy the requested {requested:?}")]
+    InsufficientBitDepth {
+        requested: BitDepth,
+        effective: BitDepth,
+    },
+    #[error("image omitted measured DPI metadata")]
+    MissingMeasuredDpi,
     #[error("scanner cannot carry {requested:?} samples")]
     UnsupportedBitDepth { requested: BitDepth },
     #[error("scanner does not advertise the {media_source:?} media source")]
@@ -108,7 +139,7 @@ pub enum AcquireError {
         reference: [u32; 2],
     },
     #[error("archive error: {0}")]
-    Archive(#[from] platenpus_core::CoreError),
+    Core(#[from] platenpus_core::CoreError),
     #[error("contract error: {0}")]
     Contract(#[from] platenpus_contracts::ContractError),
 }
@@ -125,9 +156,44 @@ impl AcquireError {
         Self::Protocol { fault }
     }
 
+    pub fn transport(endpoint: impl Into<String>, source: std::io::Error) -> Self {
+        Self::TransportIo {
+            endpoint: endpoint.into(),
+            source,
+        }
+    }
+
     pub fn helper_failed(detail: impl Into<String>) -> Self {
         Self::HelperFailed {
             detail: detail.into(),
+        }
+    }
+
+    pub const fn kind(&self) -> AcquireErrorKind {
+        match self {
+            Self::Io { .. } => AcquireErrorKind::Io,
+            Self::TransportIo { .. } => AcquireErrorKind::TransportIo,
+            Self::Decode(_) => AcquireErrorKind::ImageDecode,
+            Self::EmptyImage | Self::UnsupportedPixelLayout => AcquireErrorKind::UnsupportedRequest,
+            Self::PaddedBitDepth { .. } => AcquireErrorKind::PaddedBitDepth,
+            Self::InsufficientBitDepth { .. } => AcquireErrorKind::InsufficientBitDepth,
+            Self::MissingMeasuredDpi => AcquireErrorKind::MissingMeasuredDpi,
+            Self::UnsupportedBitDepth { .. }
+            | Self::UnsupportedMediaSource { .. }
+            | Self::UnsupportedIr
+            | Self::UnsupportedResolution { .. }
+            | Self::ResolutionOutOfRange { .. }
+            | Self::UnsupportedColorMode { .. }
+            | Self::MalformedEndpoint { .. }
+            | Self::MissingModel { .. } => AcquireErrorKind::UnsupportedRequest,
+            Self::BackendUnavailable { .. } => AcquireErrorKind::BackendUnavailable,
+            Self::Protocol { .. } => AcquireErrorKind::AcquireProtocol,
+            Self::HelperFailed { .. } => AcquireErrorKind::HelperFailed,
+            Self::Timeout { .. } => AcquireErrorKind::ScannerTimeout,
+            Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
+            Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
+            Self::Core(_) => AcquireErrorKind::Core,
+            Self::Contract(_) => AcquireErrorKind::Contract,
         }
     }
 }

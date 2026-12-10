@@ -93,6 +93,18 @@ bounded_f64_newtype!(
     InvalidCorrelation
 );
 
+impl Default for UnitInterval {
+    fn default() -> Self {
+        Self(0.0)
+    }
+}
+
+impl Default for NonNegativeFinite {
+    fn default() -> Self {
+        Self(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

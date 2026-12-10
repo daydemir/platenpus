@@ -1,11 +1,14 @@
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use platenpus_acquire::{
-    AcquireError, BitDepthRequirement, EsclColorMode, EsclEndpoint, escl::scan_job,
-    parse_capabilities, probe_capabilities,
+    AcquireError, ArchiveIntent, EsclColorMode, EsclEndpoint, escl::scan_job, parse_capabilities,
+    probe_capabilities,
 };
 use platenpus_contracts::{
-    BitDepth, MediaSource, PositiveFinite, RequestedSettings, TransferFunction, Transport,
+    BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
+    RequestedSettings, TransferFunction, Transport,
 };
+use platenpus_core::{LedgerRecord, entries, init};
+use platenpus_fixtures::sandbox;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,11 +41,6 @@ const CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
       <scan:InputSource>Platen</scan:InputSource>
     </scan:PlatenInputCaps>
   </scan:Platen>
-</scan:ScannerCapabilities>"#;
-
-const FEEDER_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
-  <pwg:MakeAndModel>Platenpus Virtual 9000</pwg:MakeAndModel>
   <scan:Adf>
     <scan:AdfSimplexInputCaps>
       <scan:MaxWidth>1200</scan:MaxWidth>
@@ -83,6 +81,31 @@ const FEEDER_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </scan:Adf>
 </scan:ScannerCapabilities>"#;
 
+const PLATEN_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+  <pwg:MakeAndModel>Platenpus Virtual 9000</pwg:MakeAndModel>
+  <scan:Platen>
+    <scan:PlatenInputCaps>
+      <scan:MaxWidth>1200</scan:MaxWidth>
+      <scan:MaxHeight>1600</scan:MaxHeight>
+      <scan:SettingProfiles>
+        <scan:SettingProfile>
+          <scan:ColorModes>
+            <scan:ColorMode>RGB24</scan:ColorMode>
+            <scan:ColorMode>RGB48</scan:ColorMode>
+          </scan:ColorModes>
+          <scan:SupportedResolutions>
+            <scan:DiscreteResolutions>
+              <scan:DiscreteResolution><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution></scan:DiscreteResolution>
+            </scan:DiscreteResolutions>
+          </scan:SupportedResolutions>
+        </scan:SettingProfile>
+      </scan:SettingProfiles>
+      <scan:InputSource>Platen</scan:InputSource>
+    </scan:PlatenInputCaps>
+  </scan:Platen>
+</scan:ScannerCapabilities>"#;
+
 const NO_MODES_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
   <pwg:MakeAndModel>Platenpus Virtual 9000</pwg:MakeAndModel>
@@ -110,7 +133,9 @@ const UNNAMED_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DocumentMode {
     True16Chunked,
-    Padded16Length,
+    Padded16,
+    TwelfthBit,
+    MissingDpi,
     Truncated,
 }
 
@@ -124,20 +149,22 @@ struct VirtualEsclServer {
 
 impl VirtualEsclServer {
     fn start(mode: DocumentMode) -> Self {
-        Self::start_with(mode, CAPABILITIES)
+        Self::start_with(mode, CAPABILITIES, 1)
     }
 
-    fn start_with(mode: DocumentMode, capabilities: &'static str) -> Self {
+    fn start_with(mode: DocumentMode, capabilities: &'static str, pages: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         listener.set_nonblocking(false).expect("blocking listener");
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let bodies = Arc::new(Mutex::new(Vec::new()));
-        let document = document_bytes(mode);
+        let documents = documents(mode, pages);
+        let served = Arc::new(Mutex::new(0usize));
         let stop_thread = Arc::clone(&stop);
         let requests_thread = Arc::clone(&requests);
         let bodies_thread = Arc::clone(&bodies);
+        let served_thread = Arc::clone(&served);
         let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop_thread.load(Ordering::SeqCst) {
@@ -153,7 +180,8 @@ impl VirtualEsclServer {
                     &mut stream,
                     mode,
                     capabilities,
-                    &document,
+                    &documents,
+                    &served_thread,
                     &requests_thread,
                     &bodies_thread,
                 );
@@ -185,6 +213,10 @@ impl VirtualEsclServer {
             .iter()
             .any(|line| line.starts_with("DELETE /eSCL/ScanJobs/1"))
     }
+
+    fn posted(&self) -> bool {
+        self.requests().iter().any(|line| line.starts_with("POST"))
+    }
 }
 
 impl Drop for VirtualEsclServer {
@@ -197,19 +229,46 @@ impl Drop for VirtualEsclServer {
     }
 }
 
-fn document_bytes(mode: DocumentMode) -> Vec<u8> {
-    let dynamic = match mode {
-        DocumentMode::True16Chunked => {
-            DynamicImage::ImageRgb16(ImageBuffer::from_fn(128, 96, |x, y| {
-                let value = 2000 + ((x * 811 + y * 1237) % 60_000) as u16;
-                Rgb([value, value.wrapping_mul(3), value.wrapping_mul(5)])
-            }))
+fn documents(mode: DocumentMode, pages: usize) -> Vec<Vec<u8>> {
+    (0..pages)
+        .map(|page| match mode {
+            DocumentMode::True16Chunked => page_tiff(2000 + page as u16 * 500, true),
+            DocumentMode::Padded16 => page_tiff(0, false),
+            DocumentMode::TwelfthBit => platenpus_fixtures::encode_tiff_rgb16(
+                &ImageBuffer::from_fn(128, 96, |x, y| {
+                    let value = ((x * 97 + y * 31 + page as u32 * 13) % 4096) as u16;
+                    Rgb([value, value, value])
+                }),
+                300,
+            ),
+            DocumentMode::MissingDpi => encode_without_resolution(page as u32),
+            DocumentMode::Truncated => page_tiff(2000, true),
+        })
+        .collect()
+}
+
+fn page_tiff(seed: u16, true_sixteen: bool) -> Vec<u8> {
+    let image = ImageBuffer::from_fn(128, 96, |x, y| {
+        let value = match true_sixteen {
+            true => seed + ((x * 811 + y * 1237) % 60_000) as u16,
+            false => 0,
+        };
+        match true_sixteen {
+            true => Rgb([value, value.wrapping_mul(3), value.wrapping_mul(5)]),
+            false => {
+                let padded = ((x * 13 + y * 7) % 256) as u16 * 257;
+                Rgb([padded, padded, padded])
+            }
         }
-        _ => DynamicImage::ImageRgb16(ImageBuffer::from_fn(128, 96, |x, y| {
-            let value = ((x * 13 + y * 7) % 256) as u16 * 257;
-            Rgb([value, value, value])
-        })),
-    };
+    });
+    platenpus_fixtures::encode_tiff_rgb16(&image, 300)
+}
+
+fn encode_without_resolution(page: u32) -> Vec<u8> {
+    let dynamic = DynamicImage::ImageRgb16(ImageBuffer::from_fn(128, 96, |x, y| {
+        let value = 2000 + ((x * 811 + y * 1237 + page * 17) % 60_000) as u16;
+        Rgb([value, value.wrapping_mul(3), value.wrapping_mul(5)])
+    }));
     let mut buffer = std::io::Cursor::new(Vec::new());
     dynamic
         .write_to(&mut buffer, ImageFormat::Tiff)
@@ -221,7 +280,8 @@ fn serve(
     stream: &mut TcpStream,
     mode: DocumentMode,
     capabilities: &'static str,
-    document: &[u8],
+    documents: &[Vec<u8>],
+    served: &Mutex<usize>,
     requests: &Mutex<Vec<String>>,
     bodies: &Mutex<Vec<String>>,
 ) {
@@ -244,12 +304,26 @@ fn serve(
     }
     let response = match (method, target) {
         ("GET", "/eSCL/ScannerCapabilities") => text_response(200, capabilities.as_bytes()),
-        ("POST", "/eSCL/ScanJobs") => response(201, &["Location: /eSCL/ScanJobs/1"], b""),
-        ("GET", "/eSCL/ScanJobs/1/NextDocument") => match mode {
-            DocumentMode::True16Chunked => chunked_response(document),
-            DocumentMode::Padded16Length => binary_response(document),
-            DocumentMode::Truncated => truncated_response(document),
-        },
+        ("POST", "/eSCL/ScanJobs") => {
+            *served.lock().expect("served") = 0;
+            response(201, &["Location: /eSCL/ScanJobs/1"], b"")
+        }
+        ("GET", "/eSCL/ScanJobs/1/NextDocument") => {
+            let index = {
+                let mut served = served.lock().expect("served");
+                let index = *served;
+                *served += 1;
+                index
+            };
+            match documents.get(index) {
+                Some(document) => match mode {
+                    DocumentMode::True16Chunked => chunked_response(document),
+                    DocumentMode::Truncated => truncated_response(document),
+                    _ => binary_response(document),
+                },
+                None => response(404, &[], b""),
+            }
+        }
         ("DELETE", _) => text_response(200, b""),
         _ => text_response(404, b""),
     };
@@ -355,34 +429,52 @@ fn platen(bit_depth: BitDepth) -> RequestedSettings {
 fn true_sixteen_bit_transfer_is_chunked_measured_and_cleaned_up() {
     let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    let scan = scan_job(
-        &endpoint,
-        &platen(BitDepth::Bit16),
-        BitDepthRequirement::True16Bit,
-    )
-    .expect("scan");
-    assert_eq!(scan.device.transport, Transport::Escl);
-    assert_eq!(scan.transfer_function, TransferFunction::Unknown);
-    assert_eq!(scan.inspection.effective_bit_depth, BitDepth::Bit16);
-    assert!(!scan.inspection.padded_bit_depth);
-    assert!(scan.actual.effective_bit_depth_verified);
-    assert!(scan.bytes.len() > 1000);
+    let mut scans = scan_job(&endpoint, &platen(BitDepth::Bit16)).expect("scan");
+    assert_eq!(scans.len(), 1);
+    let scan = scans.remove(0);
+    assert_eq!(scan.device().transport, Transport::Escl);
+    assert_eq!(scan.transfer_function(), TransferFunction::Unknown);
+    assert_eq!(scan.inspection().effective_bit_depth(), BitDepth::Bit16);
+    assert!(!scan.inspection().padded_bit_depth());
+    assert_eq!(scan.actual().dpi_x.get(), 300.0);
+    assert!(scan.actual().effective_bit_depth_verified);
+    assert!(scan.bytes().len() > 1000);
     assert!(server.deleted_job());
 }
 
 #[test]
 fn padded_sixteen_bit_transfer_is_rejected_after_cleanup() {
-    let server = VirtualEsclServer::start(DocumentMode::Padded16Length);
+    let server = VirtualEsclServer::start(DocumentMode::Padded16);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(
-            &endpoint,
-            &platen(BitDepth::Bit16),
-            BitDepthRequirement::True16Bit,
-        ),
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
         Err(AcquireError::PaddedBitDepth { .. })
     ));
     assert!(server.deleted_job());
+}
+
+#[test]
+fn right_aligned_twelve_bit_delivery_cannot_satisfy_sixteen_bits() {
+    let server = VirtualEsclServer::start(DocumentMode::TwelfthBit);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        Err(AcquireError::InsufficientBitDepth {
+            requested: BitDepth::Bit16,
+            effective: BitDepth::Bit12,
+        })
+    ));
+    assert!(server.deleted_job());
+}
+
+#[test]
+fn images_without_resolution_metadata_fail_instead_of_inventing_dpi() {
+    let server = VirtualEsclServer::start(DocumentMode::MissingDpi);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        Err(AcquireError::MissingMeasuredDpi)
+    ));
 }
 
 #[test]
@@ -390,26 +482,23 @@ fn aborted_transfer_fails_and_still_deletes_the_job() {
     let server = VirtualEsclServer::start(DocumentMode::Truncated);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(
-            &endpoint,
-            &platen(BitDepth::Bit16),
-            BitDepthRequirement::True16Bit,
-        ),
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
         Err(AcquireError::Protocol { .. })
     ));
     assert!(server.deleted_job());
 }
 
 #[test]
-fn duplex_captures_ask_the_scanner_for_duplex_scanning() {
-    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, FEEDER_CAPABILITIES);
+fn duplex_captures_ask_for_duplex_and_take_every_document() {
+    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, CAPABILITIES, 2);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    scan_job(
+    let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit8, MediaSource::AdfDuplex, 300.0),
-        BitDepthRequirement::Any,
     )
     .expect("scan");
+    assert_eq!(scans.len(), 2);
+    assert_ne!(scans[0].bytes(), scans[1].bytes());
     assert!(
         server
             .bodies()
@@ -419,13 +508,46 @@ fn duplex_captures_ask_the_scanner_for_duplex_scanning() {
 }
 
 #[test]
+fn duplex_pages_archive_alternating_front_and_back_sides() {
+    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, CAPABILITIES, 2);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    let scans = scan_job(
+        &endpoint,
+        &settings(BitDepth::Bit16, MediaSource::AdfDuplex, 300.0),
+    )
+    .expect("scan");
+    let root = sandbox("acquire-escl-duplex");
+    init(&root).expect("init");
+    let report = platenpus_acquire::acquire_and_archive(
+        &root,
+        scans,
+        ArchiveIntent {
+            batch_id: BatchId::new("batch_duplex").expect("batch"),
+            side: PhysicalSide::Front,
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+        },
+    )
+    .expect("archive");
+    assert_eq!(report.receipts.len(), 2);
+    let sides = entries(&root)
+        .expect("entries")
+        .into_iter()
+        .filter_map(|entry| LedgerRecord::from_json(entry.record_raw().get()).ok())
+        .filter_map(|record| match record {
+            LedgerRecord::Capture(capture) => Some(capture.physical_side),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sides, [PhysicalSide::DuplexFront, PhysicalSide::DuplexBack]);
+}
+
+#[test]
 fn simplex_captures_never_ask_for_duplex_scanning() {
-    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, FEEDER_CAPABILITIES);
+    let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     scan_job(
         &endpoint,
         &settings(BitDepth::Bit8, MediaSource::AdfSimplex, 300.0),
-        BitDepthRequirement::Any,
     )
     .expect("scan");
     assert!(server.bodies().iter().all(|body| !body.contains("Duplex")));
@@ -433,22 +555,16 @@ fn simplex_captures_never_ask_for_duplex_scanning() {
 
 #[test]
 fn unadvertised_media_sources_fail_before_a_job_is_created() {
-    let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
+    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, PLATEN_CAPABILITIES, 1);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
         scan_job(
             &endpoint,
             &settings(BitDepth::Bit8, MediaSource::AdfSimplex, 300.0),
-            BitDepthRequirement::Any,
         ),
         Err(AcquireError::UnsupportedMediaSource { .. })
     ));
-    assert!(
-        server
-            .requests()
-            .iter()
-            .all(|line| !line.starts_with("POST"))
-    );
+    assert!(!server.posted());
 }
 
 #[test]
@@ -458,9 +574,22 @@ fn infrared_requests_fail_before_the_scanner_is_contacted() {
     let mut request = platen(BitDepth::Bit16);
     request.request_ir = true;
     assert!(matches!(
-        scan_job(&endpoint, &request, BitDepthRequirement::Any),
+        scan_job(&endpoint, &request),
         Err(AcquireError::UnsupportedIr)
     ));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn unsupported_bit_depths_fail_before_the_scanner_is_contacted() {
+    let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    for depth in [BitDepth::Bit10, BitDepth::Bit12, BitDepth::Bit14] {
+        assert!(matches!(
+            scan_job(&endpoint, &platen(depth)),
+            Err(AcquireError::UnsupportedBitDepth { requested }) if requested == depth
+        ));
+    }
     assert!(server.requests().is_empty());
 }
 
@@ -472,7 +601,6 @@ fn resolutions_outside_the_advertised_set_are_rejected() {
         scan_job(
             &endpoint,
             &settings(BitDepth::Bit16, MediaSource::Platen, 600.0),
-            BitDepthRequirement::True16Bit,
         ),
         Err(AcquireError::UnsupportedResolution { dpi: 600, .. })
     ));
@@ -481,20 +609,33 @@ fn resolutions_outside_the_advertised_set_are_rejected() {
 #[test]
 fn scanners_that_advertise_no_modes_support_nothing() {
     let capabilities = parse_capabilities(NO_MODES_CAPABILITIES).expect("capabilities");
-    assert!(capabilities.color_modes.is_empty());
-    assert!(!capabilities.supports(EsclColorMode::Rgb24));
-    assert!(!capabilities.supports(EsclColorMode::Rgb48));
+    let source = capabilities
+        .source(MediaSource::Platen)
+        .expect("platen caps");
+    assert!(source.color_modes.is_empty());
+    assert!(source.resolutions_dpi.is_empty());
+    assert!(!source.color_modes.contains(&EsclColorMode::Rgb24));
 }
 
 #[test]
-fn capabilities_are_parsed_into_typed_settings() {
+fn capabilities_are_parsed_per_source_into_typed_settings() {
     let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     let capabilities = probe_capabilities(&endpoint).expect("capabilities");
-    assert_eq!(capabilities.max_width_300ths, 1200);
-    assert_eq!(capabilities.max_height_300ths, 1600);
-    assert!(capabilities.resolutions_dpi.contains(&300));
-    assert!(capabilities.supports(EsclColorMode::Rgb48));
+    let platen = capabilities
+        .source(MediaSource::Platen)
+        .expect("platen caps");
+    assert_eq!(platen.max_width_300ths, 1200);
+    assert_eq!(platen.max_height_300ths, 1600);
+    assert_eq!(platen.resolutions_dpi, [300]);
+    assert!(platen.color_modes.contains(&EsclColorMode::Rgb48));
+    assert!(
+        capabilities
+            .source(MediaSource::AdfDuplex)
+            .expect("duplex caps")
+            .color_modes
+            .contains(&EsclColorMode::Rgb24)
+    );
     assert_eq!(
         capabilities.device().expect("device").transport,
         Transport::Escl
@@ -508,6 +649,13 @@ fn a_device_name_without_a_space_cannot_be_split() {
         capabilities.device(),
         Err(AcquireError::MissingModel { .. })
     ));
+}
+
+#[test]
+fn bracketed_ipv6_endpoints_keep_the_host_and_port_apart() {
+    let endpoint = EsclEndpoint::parse("http://[::1]:8080/eSCL").expect("endpoint");
+    assert_eq!(endpoint.host(), "::1");
+    assert_eq!(endpoint.port(), 8080);
 }
 
 #[test]

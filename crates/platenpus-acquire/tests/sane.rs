@@ -1,6 +1,5 @@
 use platenpus_acquire::{
-    AcquireError, ArchiveIntent, BitDepthRequirement, SaneAdapter, ScannerBackend,
-    acquire_and_archive,
+    AcquireError, ArchiveIntent, SaneAdapter, ScannerBackend, acquire_and_archive,
 };
 use platenpus_contracts::{
     BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
@@ -30,7 +29,7 @@ fn find_device(adapter: &SaneAdapter, id: &str) -> platenpus_acquire::SaneDevice
         .list_devices()
         .expect("devices")
         .into_iter()
-        .find(|device| device.id == id)
+        .find(|device| device.id.as_str() == id)
         .expect("virtual device")
 }
 
@@ -46,19 +45,16 @@ fn virtual_sane_lists_devices_and_scans_true_sixteen_bit() {
         ["padded", "virtual"]
     );
     let device = find_device(&adapter, "virtual");
-    assert_eq!(device.model, "Virtual Flatbed");
+    assert_eq!(device.model.as_str(), "Virtual Flatbed");
     let scan = adapter
-        .scan(
-            &device,
-            &settings(BitDepth::Bit16),
-            BitDepthRequirement::True16Bit,
-        )
+        .scan(&device, &settings(BitDepth::Bit16))
         .expect("scan");
-    assert_eq!(scan.device.transport, Transport::Sane);
-    assert_eq!(scan.inspection.effective_bit_depth, BitDepth::Bit16);
-    assert!(!scan.inspection.padded_bit_depth);
-    assert!(scan.actual.effective_bit_depth_verified);
-    assert!(!scan.bytes.is_empty());
+    assert_eq!(scan.device().transport, Transport::Sane);
+    assert_eq!(scan.inspection().effective_bit_depth(), BitDepth::Bit16);
+    assert!(!scan.inspection().padded_bit_depth());
+    assert_eq!(scan.actual().dpi_x.get(), 300.0);
+    assert!(scan.actual().effective_bit_depth_verified);
+    assert!(!scan.bytes().is_empty());
 }
 
 #[test]
@@ -66,11 +62,7 @@ fn virtual_sane_rejects_padded_sixteen_bit_samples() {
     let adapter = build_adapter();
     let device = find_device(&adapter, "padded");
     assert!(matches!(
-        adapter.scan(
-            &device,
-            &settings(BitDepth::Bit16),
-            BitDepthRequirement::True16Bit,
-        ),
+        adapter.scan(&device, &settings(BitDepth::Bit16)),
         Err(AcquireError::PaddedBitDepth { .. })
     ));
 }
@@ -82,12 +74,10 @@ fn virtual_sane_scan_archives_once_and_verifies() {
     let adapter = build_adapter();
     let device = find_device(&adapter, "virtual");
     let backend = ScannerBackend::Sane { adapter, device };
-    let scan = backend
-        .scan(&settings(BitDepth::Bit16), BitDepthRequirement::True16Bit)
-        .expect("scan");
-    let receipt = acquire_and_archive(
+    let scans = backend.scan(&settings(BitDepth::Bit16)).expect("scan");
+    let report = acquire_and_archive(
         &root,
-        scan,
+        scans,
         ArchiveIntent {
             batch_id: BatchId::new("batch_sane").expect("batch"),
             side: PhysicalSide::Front,
@@ -101,15 +91,15 @@ fn virtual_sane_scan_archives_once_and_verifies() {
 
     let rescan_adapter = build_adapter();
     let rescan_device = find_device(&rescan_adapter, "virtual");
-    let scan = ScannerBackend::Sane {
+    let scans = ScannerBackend::Sane {
         adapter: rescan_adapter,
         device: rescan_device,
     }
-    .scan(&settings(BitDepth::Bit16), BitDepthRequirement::True16Bit)
+    .scan(&settings(BitDepth::Bit16))
     .expect("rescan");
     let replay = acquire_and_archive(
         &root,
-        scan,
+        scans,
         ArchiveIntent {
             batch_id: BatchId::new("batch_sane").expect("batch"),
             side: PhysicalSide::Front,
@@ -117,7 +107,7 @@ fn virtual_sane_scan_archives_once_and_verifies() {
         },
     )
     .expect("replay");
-    assert_eq!(replay.sequence, receipt.sequence);
+    assert_eq!(replay.receipts[0].sequence, report.receipts[0].sequence);
     assert_eq!(status(&root).expect("status").capture_count, 1);
 }
 
@@ -128,7 +118,7 @@ fn infrared_capture_is_refused_before_the_helper_runs() {
     let mut request = settings(BitDepth::Bit8);
     request.request_ir = true;
     assert!(matches!(
-        adapter.scan(&device, &request, BitDepthRequirement::Any),
+        adapter.scan(&device, &request),
         Err(AcquireError::UnsupportedIr)
     ));
 }
@@ -144,22 +134,14 @@ fn missing_scanner_helper_reports_the_backend_as_unavailable() {
 
 #[test]
 fn a_stalled_helper_times_out_and_stops_beating() {
-    let heartbeat = std::env::temp_dir().join("platenpus-stalled-helper.beats");
-    let _ = std::fs::remove_file(&heartbeat);
-    let adapter =
-        SaneAdapter::new(built_binary("stalled-helper")).with_timeout(Duration::from_secs(2));
+    let heartbeat = sandbox("acquire-stalled-heartbeat").join("beats");
+    let adapter = SaneAdapter::new(built_binary("stalled-helper"))
+        .with_timeout(Duration::from_secs(2))
+        .with_arguments([format!("--heartbeat={}", heartbeat.display())]);
     assert!(matches!(
         adapter.list_devices(),
         Err(AcquireError::Timeout { .. })
     ));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !heartbeat.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "stalled helper never started"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let stopped = std::fs::metadata(&heartbeat).expect("heartbeat").len();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(

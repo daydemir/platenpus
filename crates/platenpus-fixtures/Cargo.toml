@@ -26,6 +26,13 @@ test = false
 bench = false
 doc = false
 
+[[bin]]
+name = "virtual-escl"
+path = "tests/support/virtual_escl.rs"
+test = false
+bench = false
+doc = false
+
 [dependencies]
 platenpus-contracts.workspace = true
 platenpus-core.workspace = true

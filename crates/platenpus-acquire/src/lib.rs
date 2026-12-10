@@ -9,38 +9,40 @@ pub mod sane;
 pub mod split;
 pub mod watch;
 
-pub use bitdepth::{
-    BitDepthRequirement, ImageInspection, inspect_bytes, inspect_bytes_with, inspect_file,
-    inspect_file_with,
-};
-pub use error::{AcquireError, EndpointFault, ProtocolFault};
+pub use bitdepth::{ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
+pub use error::{AcquireError, AcquireErrorKind, EndpointFault, ProtocolFault};
 pub use escl::{
-    EsclColorMode, EsclEndpoint, ScannerCapabilities, parse_capabilities, probe_capabilities,
+    EsclColorMode, EsclEndpoint, ScannerCapabilities, SourceCapabilities, parse_capabilities,
+    probe_capabilities,
 };
 pub use pair::{PairAssignment, PairOptions, PairReport, pair_captures};
 pub use sane::{SaneAdapter, SaneDevice};
 pub use split::{
-    RegionCandidate, SplitOptions, SplitReport, SplitStatus, detect_regions, split_capture,
+    AmbiguityReason, RegionCandidate, SplitOptions, SplitReport, SplitStatus, detect_regions,
+    split_capture,
 };
-pub use watch::{FolderIngestReport, FolderIngestRequest, FolderReject, ingest_folder};
+pub use watch::{
+    FolderIngestReport, FolderIngestRequest, FolderReject, WatchOptions, ingest_folder,
+};
 
 use platenpus_contracts::{
-    ActualSettings, Backend, BatchId, Device, NonBlankText, PhysicalSide, ProducerVersion,
-    RecordId, RequestedSettings, Sha256Digest, TransferFunction,
+    ActualSettings, Backend, BatchId, Device, MediaSource, NonBlankText, PhysicalSide,
+    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, TransferFunction,
 };
 use platenpus_core::{HardwareIngestRequest, SealedReceipt, ingest_hardware_capture};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareScan {
-    pub device: Device,
-    pub backend: Backend,
-    pub requested: RequestedSettings,
-    pub actual: ActualSettings,
-    pub transfer_function: TransferFunction,
-    pub inspection: ImageInspection,
-    pub bytes: Vec<u8>,
+    device: Device,
+    backend: Backend,
+    requested: RequestedSettings,
+    actual: ActualSettings,
+    transfer_function: TransferFunction,
+    inspection: ImageInspection,
+    bytes: Vec<u8>,
 }
 
 impl HardwareScan {
@@ -51,15 +53,29 @@ impl HardwareScan {
         transfer_function: TransferFunction,
         inspection: ImageInspection,
         bytes: Vec<u8>,
-    ) -> Self {
+    ) -> Result<Self, AcquireError> {
+        if inspection.padded_bit_depth() {
+            return Err(AcquireError::PaddedBitDepth {
+                container: inspection.container_bit_depth(),
+                effective: inspection.effective_bit_depth(),
+            });
+        }
+        let requested_depth = requested.bit_depth_per_channel;
+        if inspection.effective_bit_depth() < requested_depth {
+            return Err(AcquireError::InsufficientBitDepth {
+                requested: requested_depth,
+                effective: inspection.effective_bit_depth(),
+            });
+        }
+        let dpi = inspection.dpi().ok_or(AcquireError::MissingMeasuredDpi)?;
         let actual = ActualSettings {
-            dpi_x: requested.dpi,
-            dpi_y: requested.dpi,
-            bit_depth_per_channel: inspection.effective_bit_depth,
-            effective_bit_depth_verified: !inspection.padded_bit_depth,
+            dpi_x: dpi.x,
+            dpi_y: dpi.y,
+            bit_depth_per_channel: inspection.effective_bit_depth(),
+            effective_bit_depth_verified: true,
             ir_verified_non_synthetic: false,
         };
-        Self {
+        Ok(Self {
             device,
             backend,
             requested: requested.clone(),
@@ -67,7 +83,35 @@ impl HardwareScan {
             transfer_function,
             inspection,
             bytes,
-        }
+        })
+    }
+
+    pub const fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub const fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    pub const fn requested(&self) -> &RequestedSettings {
+        &self.requested
+    }
+
+    pub const fn actual(&self) -> &ActualSettings {
+        &self.actual
+    }
+
+    pub const fn transfer_function(&self) -> TransferFunction {
+        self.transfer_function
+    }
+
+    pub const fn inspection(&self) -> &ImageInspection {
+        &self.inspection
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -97,14 +141,10 @@ pub enum ScannerBackend {
 }
 
 impl ScannerBackend {
-    pub fn scan(
-        &self,
-        settings: &RequestedSettings,
-        requirement: BitDepthRequirement,
-    ) -> Result<HardwareScan, AcquireError> {
+    pub fn scan(&self, settings: &RequestedSettings) -> Result<Vec<HardwareScan>, AcquireError> {
         match self {
-            Self::Escl(endpoint) => escl::scan_job(endpoint, settings, requirement),
-            Self::Sane { adapter, device } => adapter.scan(device, settings, requirement),
+            Self::Escl(endpoint) => escl::scan_job(endpoint, settings),
+            Self::Sane { adapter, device } => Ok(vec![adapter.scan(device, settings)?]),
         }
     }
 }
@@ -116,29 +156,45 @@ pub struct ArchiveIntent {
     pub producer_version: ProducerVersion,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AcquireReport {
+    pub receipts: Vec<SealedReceipt>,
+}
+
 pub fn acquire_and_archive(
     root: &Path,
-    scan: HardwareScan,
+    scans: Vec<HardwareScan>,
     intent: ArchiveIntent,
-) -> Result<SealedReceipt, AcquireError> {
-    let digest = Sha256Digest::from_bytes(Sha256::digest(&scan.bytes).into());
-    let capture_id = RecordId::new(format!("cap_{}", digest.hex()))?;
-    let request = HardwareIngestRequest {
-        bytes: scan.bytes,
-        original_filename: NonBlankText::new(format!("{}.tif", digest.hex()))?,
-        capture_id,
-        batch_id: intent.batch_id,
-        side: intent.side,
-        producer_version: intent.producer_version,
-        device: scan.device,
-        backend: scan.backend,
-        requested_settings: scan.requested,
-        actual_settings: scan.actual,
-        dimensions_px: scan.inspection.dimensions,
-        effective_bit_depth: scan.inspection.effective_bit_depth,
-        container_bit_depth: scan.inspection.container_bit_depth,
-        transfer_function: scan.transfer_function,
-        channel_order: scan.inspection.channel_order,
-    };
-    Ok(ingest_hardware_capture(root, request)?)
+) -> Result<AcquireReport, AcquireError> {
+    let mut receipts = Vec::with_capacity(scans.len());
+    for (index, scan) in scans.into_iter().enumerate() {
+        let side = match scan.requested.media_source {
+            MediaSource::AdfDuplex => match index % 2 {
+                0 => PhysicalSide::DuplexFront,
+                _ => PhysicalSide::DuplexBack,
+            },
+            _ => intent.side,
+        };
+        let digest = Sha256Digest::from_bytes(Sha256::digest(&scan.bytes).into());
+        let capture_id = RecordId::new(format!("cap_{}", digest.hex()))?;
+        let request = HardwareIngestRequest {
+            bytes: scan.bytes,
+            original_filename: NonBlankText::new(format!("{}.tif", digest.hex()))?,
+            capture_id,
+            batch_id: intent.batch_id.clone(),
+            side,
+            producer_version: intent.producer_version.clone(),
+            device: scan.device,
+            backend: scan.backend,
+            requested_settings: scan.requested,
+            actual_settings: scan.actual,
+            dimensions_px: scan.inspection.dimensions(),
+            effective_bit_depth: scan.inspection.effective_bit_depth(),
+            container_bit_depth: scan.inspection.container_bit_depth(),
+            transfer_function: scan.transfer_function,
+            channel_order: scan.inspection.channel_order(),
+        };
+        receipts.push(ingest_hardware_capture(root, request)?);
+    }
+    Ok(AcquireReport { receipts })
 }

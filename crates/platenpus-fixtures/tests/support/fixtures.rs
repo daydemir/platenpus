@@ -663,6 +663,101 @@ pub fn write_png(path: &Path, image: &image::RgbImage) {
     std::fs::write(path, encode_png(image)).expect("write sheet");
 }
 
+pub fn encode_tiff_rgb8(image: &image::RgbImage, dpi: u32) -> Vec<u8> {
+    tiff(image.dimensions(), 8, image.as_raw().to_vec(), dpi, 3)
+}
+
+pub fn encode_tiff_rgb16(
+    image: &image::ImageBuffer<image::Rgb<u16>, Vec<u16>>,
+    dpi: u32,
+) -> Vec<u8> {
+    let pixels = image
+        .as_raw()
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    tiff(image.dimensions(), 16, pixels, dpi, 3)
+}
+
+fn tiff(
+    (width, height): (u32, u32),
+    bits: u16,
+    pixels: Vec<u8>,
+    dpi: u32,
+    samples: u16,
+) -> Vec<u8> {
+    const ENTRIES: u16 = 13;
+    let ifd_offset = 8u32;
+    let bits_offset = ifd_offset + 2 + u32::from(ENTRIES) * 12 + 4;
+    let x_resolution_offset = bits_offset + u32::from(samples) * 2;
+    let y_resolution_offset = x_resolution_offset + 8;
+    let pixel_offset = y_resolution_offset + 8;
+    let mut bytes = Vec::with_capacity(pixel_offset as usize + pixels.len());
+    bytes.extend_from_slice(b"II");
+    bytes.extend_from_slice(&42u16.to_le_bytes());
+    bytes.extend_from_slice(&ifd_offset.to_le_bytes());
+    bytes.extend_from_slice(&ENTRIES.to_le_bytes());
+    let entry = |tag: u16, kind: u16, count: u32, value: u32| {
+        let mut entry = tag.to_le_bytes().to_vec();
+        entry.extend_from_slice(&kind.to_le_bytes());
+        entry.extend_from_slice(&count.to_le_bytes());
+        entry.extend_from_slice(&value.to_le_bytes());
+        entry
+    };
+    bytes.extend(entry(256, 4, 1, width));
+    bytes.extend(entry(257, 4, 1, height));
+    bytes.extend(entry(258, 3, u32::from(samples), bits_offset));
+    bytes.extend(entry(259, 3, 1, 1));
+    bytes.extend(entry(262, 3, 1, 2));
+    bytes.extend(entry(273, 4, 1, pixel_offset));
+    bytes.extend(entry(277, 3, 1, u32::from(samples)));
+    bytes.extend(entry(278, 4, 1, height));
+    bytes.extend(entry(279, 4, 1, pixels.len() as u32));
+    bytes.extend(entry(282, 5, 1, x_resolution_offset));
+    bytes.extend(entry(283, 5, 1, y_resolution_offset));
+    bytes.extend(entry(284, 3, 1, 1));
+    bytes.extend(entry(296, 3, 1, 2));
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..samples {
+        bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    bytes.extend_from_slice(&dpi.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&dpi.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend(pixels);
+    bytes
+}
+
+pub fn png_with_dpi(png: &[u8], dpi: u32) -> Vec<u8> {
+    let pixels_per_metre = (f64::from(dpi) / 0.0254).round() as u32;
+    let mut chunk = 9u32.to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"pHYs");
+    chunk.extend_from_slice(&pixels_per_metre.to_be_bytes());
+    chunk.extend_from_slice(&pixels_per_metre.to_be_bytes());
+    chunk.push(1);
+    let crc = crc32(&chunk[4..]);
+    chunk.extend_from_slice(&crc.to_be_bytes());
+    let mut bytes = png[..33].to_vec();
+    bytes.extend(chunk);
+    bytes.extend_from_slice(&png[33..]);
+    bytes
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = match crc & 1 {
+                1 => (crc >> 1) ^ 0xEDB8_8320,
+                _ => crc >> 1,
+            };
+        }
+    }
+    !crc
+}
+
 pub fn built_binary(name: &str) -> PathBuf {
     build_binary(name)
 }

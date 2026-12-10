@@ -1,8 +1,8 @@
 use image::RgbImage;
 use platenpus_contracts::{
     BackAssociation, BackStatus, CaptureDigestRef, CoordinateSpace, Finite, FlipModel, FrontRegion,
-    ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonBlankText, OutputDimensions,
-    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision,
+    ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions,
+    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
 };
 use platenpus_core::{LedgerRecord, SealedReceipt, append, capture_asset};
 use serde::Serialize;
@@ -12,19 +12,35 @@ use crate::error::AcquireError;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitOptions {
-    pub foreground_threshold: f64,
+    pub foreground_threshold: NonNegativeFinite,
     pub min_component_area_px: u32,
-    pub min_fill_ratio: f64,
-    pub min_border_contrast: f64,
+    pub min_fill_ratio: UnitInterval,
+    pub min_border_contrast: NonNegativeFinite,
 }
 
 impl Default for SplitOptions {
     fn default() -> Self {
         Self {
-            foreground_threshold: 8.0,
+            foreground_threshold: NonNegativeFinite::new(8.0).unwrap_or_default(),
             min_component_area_px: 400,
-            min_fill_ratio: 0.78,
-            min_border_contrast: 12.0,
+            min_fill_ratio: UnitInterval::new(0.78).unwrap_or_default(),
+            min_border_contrast: NonNegativeFinite::new(12.0).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbiguityReason {
+    TouchingOrOverlapping,
+    LowBorderContrast,
+}
+
+impl AmbiguityReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TouchingOrOverlapping => "touching_or_overlapping",
+            Self::LowBorderContrast => "low_border_contrast",
         }
     }
 }
@@ -39,7 +55,7 @@ pub enum SplitStatus {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RegionCandidate {
     pub status: SplitStatus,
-    pub reason: Option<NonBlankText>,
+    pub reason: Option<AmbiguityReason>,
     pub polygon_px: Vec<PointPx>,
     pub rotation_deg: f64,
     pub centroid: [f64; 2],
@@ -124,7 +140,7 @@ pub fn detect_regions(
             };
             let value = colour_distance(pixel, reference);
             distance.push(value);
-            mask.push(value > options.foreground_threshold);
+            mask.push(value > options.foreground_threshold.get());
         }
     }
     fill_interior_holes(&mut mask, width, height);
@@ -291,11 +307,11 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         false => 0.0,
     };
     let reason = match (
-        fill_ratio < options.min_fill_ratio,
-        contrast < options.min_border_contrast,
+        fill_ratio < options.min_fill_ratio.get(),
+        contrast < options.min_border_contrast.get(),
     ) {
-        (true, _) => Some("touching or overlapping prints".to_owned()),
-        (false, true) => Some("border contrast too low".to_owned()),
+        (true, _) => Some(AmbiguityReason::TouchingOrOverlapping),
+        (false, true) => Some(AmbiguityReason::LowBorderContrast),
         (false, false) => None,
     };
     let polygon = obb
@@ -313,7 +329,7 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
             Some(_) => SplitStatus::Ambiguous,
             None => SplitStatus::Detected,
         },
-        reason: reason.and_then(|text| NonBlankText::new(text).ok()),
+        reason,
         polygon_px: polygon,
         rotation_deg,
         centroid: [

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::AcquireError;
 
+const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
+
 pub(crate) struct ChildGuard {
     child: Option<Child>,
 }
@@ -21,6 +23,33 @@ impl ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn interrupt(&mut self) {
+        #[cfg(unix)]
+        if let Some(child) = self.child.as_ref() {
+            let _ = Command::new("kill")
+                .arg("-INT")
+                .arg(child.id().to_string())
+                .status();
+        }
+        let deadline = Instant::now() + INTERRUPT_GRACE;
+        loop {
+            match self.child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.child.take();
+                        return;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => break,
+                },
+                None => return,
+            }
+        }
+        self.reap();
     }
 }
 
@@ -102,7 +131,7 @@ fn wait_with_deadline(guard: &mut ChildGuard, timeout: Duration) -> Result<bool,
                 return Ok(success);
             }
             Poll::Running if Instant::now() >= deadline => {
-                guard.reap();
+                guard.interrupt();
                 return Err(AcquireError::Timeout {
                     millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 });

@@ -23,7 +23,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             .map_err(|source| format!("stdout failed: {source}"));
     }
     let scan = parse_scan(&args)?;
-    let bytes = render(&scan)?;
+    let bytes = render(&scan);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     lock.write_all(&bytes)
@@ -33,6 +33,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
 
 struct ScanRequest {
     device: String,
+    resolution: u32,
     width: u32,
     height: u32,
     depth: u16,
@@ -41,6 +42,7 @@ struct ScanRequest {
 fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
     let mut device = String::new();
     let mut depth = 8u16;
+    let mut resolution = 300u32;
     let mut width = 300u32;
     let mut height = 200u32;
     for arg in args {
@@ -54,7 +56,7 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                 _ => return Err(format!("unsupported --format value {value}")),
             },
             "--resolution" => {
-                value
+                resolution = value
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --resolution value {value}"))?;
             }
@@ -92,23 +94,21 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
     }
     Ok(ScanRequest {
         device,
+        resolution,
         width,
         height,
         depth,
     })
 }
 
-fn render(request: &ScanRequest) -> Result<Vec<u8>, String> {
-    let dynamic = match (request.depth, request.device.as_str()) {
-        (16, "padded") => image::DynamicImage::ImageRgb16(render_padded(request)),
-        (16, _) => image::DynamicImage::ImageRgb16(render_16(request)),
-        _ => image::DynamicImage::ImageRgb8(render_8(request)),
-    };
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    dynamic
-        .write_to(&mut buffer, image::ImageFormat::Tiff)
-        .map_err(|source| format!("tiff encode failed: {source}"))?;
-    Ok(buffer.into_inner())
+fn render(request: &ScanRequest) -> Vec<u8> {
+    match (request.depth, request.device.as_str()) {
+        (16, "padded") => {
+            platenpus_fixtures::encode_tiff_rgb16(&render_padded(request), request.resolution)
+        }
+        (16, _) => platenpus_fixtures::encode_tiff_rgb16(&render_16(request), request.resolution),
+        _ => platenpus_fixtures::encode_tiff_rgb8(&render_8(request), request.resolution),
+    }
 }
 
 fn render_8(request: &ScanRequest) -> image::RgbImage {

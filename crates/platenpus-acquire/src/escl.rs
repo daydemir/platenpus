@@ -7,11 +7,12 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::bitdepth::{self, BitDepthRequirement};
+use crate::bitdepth;
 use crate::error::{AcquireError, EndpointFault, ProtocolFault};
 use crate::{HardwareScan, backend, requested_dpi};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKEND_NAME: &str = "platenpus-escl";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,20 +39,30 @@ impl EsclEndpoint {
             .rsplit('@')
             .next()
             .ok_or_else(|| malformed(EndpointFault::MalformedAuthority))?;
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) => (
-                host.to_owned(),
-                port.parse::<u16>()
-                    .map_err(|_| malformed(EndpointFault::InvalidPort))?,
-            ),
-            None => (authority.to_owned(), 80),
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed
+                    .split_once(']')
+                    .ok_or_else(|| malformed(EndpointFault::MalformedAuthority))?;
+                (host, optional_port(after, &malformed)?)
+            }
+            None => match authority.rsplit_once(':') {
+                Some((host, port)) => (
+                    host,
+                    Some(
+                        port.parse::<u16>()
+                            .map_err(|_| malformed(EndpointFault::InvalidPort))?,
+                    ),
+                ),
+                None => (authority, None),
+            },
         };
         if host.is_empty() {
             return Err(malformed(EndpointFault::MissingHost));
         }
         Ok(Self {
-            host,
-            port,
+            host: host.to_owned(),
+            port: port.unwrap_or(80),
             base_path: tail.trim_end_matches('/').to_owned(),
         })
     }
@@ -64,8 +75,37 @@ impl EsclEndpoint {
         self.port
     }
 
+    fn authority(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("[{}]:{}", self.host, self.port),
+            false => format!("{}:{}", self.host, self.port),
+        }
+    }
+
     fn path(&self, suffix: &str) -> String {
         format!("{}{suffix}", self.base_path)
+    }
+}
+
+fn optional_port(
+    text: &str,
+    malformed: &impl Fn(EndpointFault) -> AcquireError,
+) -> Result<Option<u16>, AcquireError> {
+    match text.strip_prefix(':') {
+        Some(port) => Ok(Some(
+            port.parse::<u16>()
+                .map_err(|_| malformed(EndpointFault::InvalidPort))?,
+        )),
+        None if text.is_empty() => Ok(None),
+        None => Err(malformed(EndpointFault::MalformedAuthority)),
+    }
+}
+
+impl std::str::FromStr for EsclEndpoint {
+    type Err = AcquireError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
     }
 }
 
@@ -109,14 +149,19 @@ impl EsclColorMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCapabilities {
+    pub source: MediaSource,
+    pub resolutions_dpi: Vec<u32>,
+    pub color_modes: Vec<EsclColorMode>,
+    pub max_width_300ths: u32,
+    pub max_height_300ths: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannerCapabilities {
     pub make_and_model: NonBlankText,
     pub serial_number: Option<NonBlankText>,
-    pub resolutions_dpi: Vec<u32>,
-    pub color_modes: Vec<EsclColorMode>,
-    pub input_sources: Vec<MediaSource>,
-    pub max_width_300ths: u32,
-    pub max_height_300ths: u32,
+    pub sources: Vec<SourceCapabilities>,
 }
 
 impl ScannerCapabilities {
@@ -138,12 +183,8 @@ impl ScannerCapabilities {
         })
     }
 
-    pub fn supports(&self, mode: EsclColorMode) -> bool {
-        !self.color_modes.is_empty() && self.color_modes.contains(&mode)
-    }
-
-    fn supports_source(&self, source: MediaSource) -> bool {
-        self.input_sources.contains(&source)
+    pub fn source(&self, source: MediaSource) -> Option<&SourceCapabilities> {
+        self.sources.iter().find(|caps| caps.source == source)
     }
 }
 
@@ -153,6 +194,7 @@ pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities
         "GET",
         &endpoint.path("/eSCL/ScannerCapabilities"),
         None,
+        CONTROL_TIMEOUT,
     )?;
     if response.status != 200 {
         return Err(AcquireError::protocol(ProtocolFault::CapabilitiesStatus(
@@ -165,39 +207,53 @@ pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities
 pub fn scan_job(
     endpoint: &EsclEndpoint,
     settings: &RequestedSettings,
-    requirement: BitDepthRequirement,
-) -> Result<HardwareScan, AcquireError> {
+) -> Result<Vec<HardwareScan>, AcquireError> {
+    scan_job_with_timeout(endpoint, settings, SCAN_TIMEOUT)
+}
+
+pub fn scan_job_with_timeout(
+    endpoint: &EsclEndpoint,
+    settings: &RequestedSettings,
+    scan_timeout: Duration,
+) -> Result<Vec<HardwareScan>, AcquireError> {
     if settings.request_ir {
         return Err(AcquireError::UnsupportedIr);
     }
-    if settings.bit_depth_per_channel == BitDepth::Bit1 {
+    if matches!(
+        settings.bit_depth_per_channel,
+        BitDepth::Bit1 | BitDepth::Bit10 | BitDepth::Bit12 | BitDepth::Bit14
+    ) {
         return Err(AcquireError::UnsupportedBitDepth {
             requested: settings.bit_depth_per_channel,
         });
     }
     let capabilities = probe_capabilities(endpoint)?;
-    if !capabilities.supports_source(settings.media_source) {
-        return Err(AcquireError::UnsupportedMediaSource {
-            media_source: settings.media_source,
-        });
-    }
+    let source_capabilities =
+        capabilities
+            .source(settings.media_source)
+            .ok_or(AcquireError::UnsupportedMediaSource {
+                media_source: settings.media_source,
+            })?;
     let dpi = requested_dpi(settings)?;
-    if !capabilities.resolutions_dpi.is_empty() && !capabilities.resolutions_dpi.contains(&dpi) {
+    if !source_capabilities.resolutions_dpi.is_empty()
+        && !source_capabilities.resolutions_dpi.contains(&dpi)
+    {
         return Err(AcquireError::UnsupportedResolution {
             dpi,
-            supported: capabilities.resolutions_dpi.clone(),
+            supported: source_capabilities.resolutions_dpi.clone(),
         });
     }
     let mode = EsclColorMode::for_bit_depth(settings.bit_depth_per_channel);
-    if !capabilities.supports(mode) {
+    if !source_capabilities.color_modes.contains(&mode) {
         return Err(AcquireError::UnsupportedColorMode { mode });
     }
-    let body = scan_settings(settings, dpi, mode, &capabilities);
+    let body = scan_settings(settings, dpi, mode, source_capabilities);
     let created = request(
         endpoint,
         "POST",
         &endpoint.path("/eSCL/ScanJobs"),
         Some(("text/xml", body.as_bytes())),
+        CONTROL_TIMEOUT,
     )?;
     if !matches!(created.status, 200 | 201) {
         return Err(AcquireError::protocol(ProtocolFault::ScanJobsStatus(
@@ -209,22 +265,43 @@ pub fn scan_job(
         .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingLocation))?;
     let job_path = job_path(endpoint, &location);
     let guard = EsclJobGuard::new(endpoint, job_path.clone());
-    let document = request(endpoint, "GET", &format!("{job_path}/NextDocument"), None)?;
-    if document.status != 200 {
-        return Err(AcquireError::protocol(ProtocolFault::NextDocumentStatus(
-            document.status,
-        )));
+    let device = capabilities.device()?;
+    let backend = backend(BACKEND_NAME)?;
+    let mut scans = Vec::new();
+    loop {
+        let document = request(
+            endpoint,
+            "GET",
+            &format!("{job_path}/NextDocument"),
+            None,
+            scan_timeout,
+        )?;
+        if document.status == 404 {
+            break;
+        }
+        if document.status != 200 {
+            return Err(AcquireError::protocol(ProtocolFault::NextDocumentStatus(
+                document.status,
+            )));
+        }
+        let inspection = bitdepth::inspect_bytes(&document.body)?;
+        scans.push(HardwareScan::measured(
+            device.clone(),
+            backend.clone(),
+            settings,
+            TransferFunction::Unknown,
+            inspection,
+            document.body,
+        )?);
+        if settings.media_source != MediaSource::AdfDuplex {
+            break;
+        }
     }
-    let inspection = bitdepth::inspect_bytes_with(&document.body, requirement)?;
     drop(guard);
-    Ok(HardwareScan::measured(
-        capabilities.device()?,
-        backend(BACKEND_NAME)?,
-        settings,
-        TransferFunction::Unknown,
-        inspection,
-        document.body,
-    ))
+    if scans.is_empty() {
+        return Err(AcquireError::protocol(ProtocolFault::EmptyScan));
+    }
+    Ok(scans)
 }
 
 fn job_path(endpoint: &EsclEndpoint, location: &str) -> String {
@@ -256,7 +333,13 @@ impl<'a> EsclJobGuard<'a> {
 
 impl Drop for EsclJobGuard<'_> {
     fn drop(&mut self) {
-        let _ = request(self.endpoint, "DELETE", &self.location, None);
+        let _ = request(
+            self.endpoint,
+            "DELETE",
+            &self.location,
+            None,
+            CONTROL_TIMEOUT,
+        );
     }
 }
 
@@ -264,7 +347,7 @@ fn scan_settings(
     settings: &RequestedSettings,
     dpi: u32,
     mode: EsclColorMode,
-    capabilities: &ScannerCapabilities,
+    capabilities: &SourceCapabilities,
 ) -> String {
     let duplex = match settings.media_source {
         MediaSource::AdfDuplex => "<scan:Duplex>true</scan:Duplex>",
@@ -314,42 +397,78 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError
     )?;
     let serial_number =
         first_text(xml, &["SerialNumber"]).and_then(|value| NonBlankText::new(value).ok());
-    let mut resolutions_dpi = texts(xml, "XResolution")
+    Ok(ScannerCapabilities {
+        make_and_model,
+        serial_number,
+        sources: parse_sources(xml),
+    })
+}
+
+const SOURCE_BLOCKS: [(&str, MediaSource); 4] = [
+    ("PlatenInputCaps", MediaSource::Platen),
+    ("AdfSimplexInputCaps", MediaSource::AdfSimplex),
+    ("AdfDuplexInputCaps", MediaSource::AdfDuplex),
+    ("FilmInputCaps", MediaSource::TpuNegative),
+];
+
+fn parse_sources(xml: &str) -> Vec<SourceCapabilities> {
+    let mut sources = Vec::new();
+    for (tag, fallback) in SOURCE_BLOCKS {
+        for block in element_contents(xml, tag) {
+            let declared = first_text(block, &["InputSource"])
+                .and_then(|text| media_sources(text.trim()).first().copied());
+            let base = SourceCapabilities {
+                source: declared.unwrap_or(fallback),
+                resolutions_dpi: resolutions(block),
+                color_modes: color_modes(block),
+                max_width_300ths: dimension(block, &["MaxWidth", "MaxImageWidth"]),
+                max_height_300ths: dimension(block, &["MaxHeight", "MaxImageHeight"]),
+            };
+            match (declared.is_none(), tag) {
+                (true, "FilmInputCaps") => {
+                    for source in [MediaSource::TpuNegative, MediaSource::TpuPositive] {
+                        sources.push(SourceCapabilities {
+                            source,
+                            ..base.clone()
+                        });
+                    }
+                }
+                _ => sources.push(base),
+            }
+        }
+    }
+    sources.sort_by_key(|caps| caps.source);
+    sources.dedup_by_key(|caps| caps.source);
+    sources
+}
+
+fn resolutions(xml: &str) -> Vec<u32> {
+    let mut values = texts(xml, "XResolution")
         .iter()
         .filter_map(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
         .collect::<Vec<_>>();
-    resolutions_dpi.sort_unstable();
-    resolutions_dpi.dedup();
-    let mut color_modes = texts(xml, "ColorMode")
-        .iter()
-        .filter_map(|value| EsclColorMode::from_token(value.trim()))
-        .collect::<Vec<_>>();
-    color_modes.dedup();
-    let mut input_sources = texts(xml, "InputSource")
-        .iter()
-        .flat_map(|value| media_sources(value.trim()))
-        .copied()
-        .collect::<Vec<_>>();
-    input_sources.sort_unstable();
-    input_sources.dedup();
-    let max_width_300ths = first_text(xml, &["MaxWidth", "MaxImageWidth"])
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+fn color_modes(xml: &str) -> Vec<EsclColorMode> {
+    let mut modes = Vec::new();
+    for text in texts(xml, "ColorMode") {
+        if let Some(mode) = EsclColorMode::from_token(text.trim())
+            && !modes.contains(&mode)
+        {
+            modes.push(mode);
+        }
+    }
+    modes
+}
+
+fn dimension(xml: &str, tags: &[&str]) -> u32 {
+    first_text(xml, tags)
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingMaxWidth))?;
-    let max_height_300ths = first_text(xml, &["MaxHeight", "MaxImageHeight"])
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingMaxHeight))?;
-    Ok(ScannerCapabilities {
-        make_and_model,
-        serial_number,
-        resolutions_dpi,
-        color_modes,
-        input_sources,
-        max_width_300ths,
-        max_height_300ths,
-    })
+        .unwrap_or(0)
 }
 
 fn media_sources(token: &str) -> &'static [MediaSource] {
@@ -363,6 +482,18 @@ fn media_sources(token: &str) -> &'static [MediaSource] {
 }
 
 fn texts(xml: &str, tag: &str) -> Vec<String> {
+    element_contents(xml, tag)
+        .into_iter()
+        .map(strip_tags)
+        .collect()
+}
+
+fn first_text(xml: &str, tags: &[&str]) -> Option<String> {
+    tags.iter()
+        .find_map(|tag| texts(xml, tag).into_iter().next())
+}
+
+fn element_contents<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let mut found = Vec::new();
     let mut rest = xml;
     while let Some(open) = find_open_tag(rest, tag) {
@@ -374,15 +505,10 @@ fn texts(xml: &str, tag: &str) -> Vec<String> {
         let Some(close) = closing_tag(content, tag) else {
             break;
         };
-        found.push(strip_tags(&content[..close]));
+        found.push(&content[..close]);
         rest = &content[close..];
     }
     found
-}
-
-fn first_text(xml: &str, tags: &[&str]) -> Option<String> {
-    tags.iter()
-        .find_map(|tag| texts(xml, tag).into_iter().next())
 }
 
 fn find_open_tag(xml: &str, tag: &str) -> Option<usize> {
@@ -428,11 +554,11 @@ fn local_name(name: &str) -> &str {
 
 fn strip_tags(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
-    let mut depth = 0;
+    let mut depth = 0u32;
     for character in xml.chars() {
         match character {
             '<' => depth += 1,
-            '>' => depth -= 1,
+            '>' => depth = depth.saturating_sub(1),
             other if depth == 0 => out.push(other),
             _ => {}
         }
@@ -461,24 +587,23 @@ fn request(
     method: &str,
     target: &str,
     body: Option<(&str, &[u8])>,
+    timeout: Duration,
 ) -> Result<HttpResponse, AcquireError> {
+    let authority = endpoint.authority();
     let address = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
-        .map_err(|source| AcquireError::io("<escl>", source))?
+        .map_err(|source| AcquireError::transport(authority.clone(), source))?
         .next()
         .ok_or_else(|| AcquireError::protocol(ProtocolFault::UnresolvedEndpoint))?;
-    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)
-        .map_err(|source| AcquireError::io("<escl>", source))?;
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
-        .map_err(|source| AcquireError::io("<escl>", source))?;
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     let content = body.map(|(_, bytes)| bytes);
-    let mut head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n",
-        host = endpoint.host,
-        port = endpoint.port,
-    );
+    let mut head =
+        format!("{method} {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",);
     if let Some((content_type, bytes)) = body {
         head.push_str(&format!(
             "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
@@ -493,11 +618,11 @@ fn request(
             None => Ok(()),
         })
         .and_then(|()| stream.flush())
-        .map_err(|source| AcquireError::io("<escl>", source))?;
+        .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
-        .map_err(|source| AcquireError::io("<escl>", source))?;
+        .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     parse_response(raw)
 }
 

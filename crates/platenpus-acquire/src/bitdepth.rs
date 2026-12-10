@@ -1,5 +1,5 @@
 use platenpus_contracts::{
-    BitDepth, ChannelOrder, ContainerBitDepth, DimensionsPx, ExifOrientation,
+    BitDepth, ChannelOrder, ContainerBitDepth, DimensionsPx, ExifOrientation, PositiveFinite,
 };
 use serde::Serialize;
 use std::num::NonZeroU32;
@@ -7,68 +7,165 @@ use std::path::Path;
 
 use crate::error::AcquireError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BitDepthRequirement {
-    Any,
-    True16Bit,
-}
-
-impl BitDepthRequirement {
-    pub const fn from_requested(depth: BitDepth) -> Self {
-        match depth {
-            BitDepth::Bit16 => Self::True16Bit,
-            _ => Self::Any,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct MeasuredDpi {
+    pub x: PositiveFinite,
+    pub y: PositiveFinite,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImageInspection {
-    pub dimensions: DimensionsPx,
-    pub container_bit_depth: ContainerBitDepth,
-    pub effective_bit_depth: BitDepth,
-    pub padded_bit_depth: bool,
-    pub channel_order: ChannelOrder,
-    pub has_alpha: bool,
+    dimensions: DimensionsPx,
+    container_bit_depth: ContainerBitDepth,
+    effective_bit_depth: BitDepth,
+    padded_bit_depth: bool,
+    channel_order: ChannelOrder,
+    has_alpha: bool,
+    dpi: Option<MeasuredDpi>,
+}
+
+impl ImageInspection {
+    pub const fn dimensions(&self) -> DimensionsPx {
+        self.dimensions
+    }
+
+    pub const fn container_bit_depth(&self) -> ContainerBitDepth {
+        self.container_bit_depth
+    }
+
+    pub const fn effective_bit_depth(&self) -> BitDepth {
+        self.effective_bit_depth
+    }
+
+    pub const fn padded_bit_depth(&self) -> bool {
+        self.padded_bit_depth
+    }
+
+    pub const fn channel_order(&self) -> ChannelOrder {
+        self.channel_order
+    }
+
+    pub const fn has_alpha(&self) -> bool {
+        self.has_alpha
+    }
+
+    pub const fn dpi(&self) -> Option<MeasuredDpi> {
+        self.dpi
+    }
 }
 
 pub fn inspect_file(path: &Path) -> Result<ImageInspection, AcquireError> {
-    inspect_file_with(path, BitDepthRequirement::Any)
-}
-
-pub fn inspect_file_with(
-    path: &Path,
-    requirement: BitDepthRequirement,
-) -> Result<ImageInspection, AcquireError> {
     let bytes = std::fs::read(path).map_err(|source| AcquireError::io(path, source))?;
-    inspect_bytes_with(&bytes, requirement)
+    inspect_bytes(&bytes)
 }
 
 pub fn inspect_bytes(bytes: &[u8]) -> Result<ImageInspection, AcquireError> {
-    inspect_bytes_with(bytes, BitDepthRequirement::Any)
+    let decoded = image::load_from_memory(bytes)?;
+    let mut inspection = inspect_dynamic(&decoded)?;
+    inspection.dpi = image_dpi(bytes);
+    Ok(inspection)
 }
 
-pub fn inspect_bytes_with(
-    bytes: &[u8],
-    requirement: BitDepthRequirement,
-) -> Result<ImageInspection, AcquireError> {
-    let decoded = image::load_from_memory(bytes)?;
-    let inspection = inspect_dynamic(&decoded)?;
-    match requirement {
-        BitDepthRequirement::Any => Ok(inspection),
-        BitDepthRequirement::True16Bit => {
-            let met = inspection.container_bit_depth == ContainerBitDepth::Bit16
-                && inspection.effective_bit_depth == BitDepth::Bit16
-                && !inspection.padded_bit_depth;
-            match met {
-                true => Ok(inspection),
-                false => Err(AcquireError::PaddedBitDepth {
-                    container: inspection.container_bit_depth,
-                    effective: inspection.effective_bit_depth,
-                }),
-            }
+fn image_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => png_dpi(bytes),
+        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff_dpi(bytes),
+        _ => None,
+    }
+}
+
+fn measured_dpi(x: f64, y: f64) -> Option<MeasuredDpi> {
+    if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 {
+        Some(MeasuredDpi {
+            x: PositiveFinite::new(x).ok()?,
+            y: PositiveFinite::new(y).ok()?,
+        })
+    } else {
+        None
+    }
+}
+
+fn png_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
+    let mut cursor = 8usize;
+    while cursor + 8 <= bytes.len() {
+        let length = u32::from_be_bytes(bytes.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
+        let kind = bytes.get(cursor + 4..cursor + 8)?;
+        let start = cursor + 8;
+        let end = start.checked_add(length)?;
+        if end.checked_add(4)? > bytes.len() {
+            return None;
         }
+        if kind == b"pHYs" && length >= 9 {
+            let x = u32::from_be_bytes(bytes.get(start..start + 4)?.try_into().ok()?);
+            let y = u32::from_be_bytes(bytes.get(start + 4..start + 8)?.try_into().ok()?);
+            return match bytes[start + 8] {
+                1 => measured_dpi(f64::from(x) * 0.0254, f64::from(y) * 0.0254),
+                _ => None,
+            };
+        }
+        cursor = end + 4;
+    }
+    None
+}
+
+fn tiff_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
+    let little = match bytes.get(..4)? {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let value = bytes.get(offset..offset + 2)?;
+        Some(match little {
+            true => u16::from_le_bytes([value[0], value[1]]),
+            false => u16::from_be_bytes([value[0], value[1]]),
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let value = bytes.get(offset..offset + 4)?;
+        Some(match little {
+            true => u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+            false => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
+        })
+    };
+    let ifd = read_u32(4)? as usize;
+    let entries = read_u16(ifd)? as usize;
+    let mut x_resolution = None;
+    let mut y_resolution = None;
+    let mut unit = None;
+    for index in 0..entries {
+        let entry = ifd + 2 + index * 12;
+        let tag = read_u16(entry)?;
+        let value_type = read_u16(entry + 2)?;
+        let value = read_u32(entry + 8)? as usize;
+        match (tag, value_type) {
+            (282, 5) => x_resolution = rational(bytes, value, little),
+            (283, 5) => y_resolution = rational(bytes, value, little),
+            (296, 3) => unit = read_u16(entry + 8),
+            _ => {}
+        }
+    }
+    let scale = match unit? {
+        2 => 1.0,
+        3 => 2.54,
+        _ => return None,
+    };
+    measured_dpi(x_resolution? * scale, y_resolution? * scale)
+}
+
+fn rational(bytes: &[u8], offset: usize, little: bool) -> Option<f64> {
+    let read = |start: usize| -> Option<u32> {
+        let value = bytes.get(start..start + 4)?;
+        Some(match little {
+            true => u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+            false => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
+        })
+    };
+    let numerator = read(offset)?;
+    let denominator = read(offset + 4)?;
+    match denominator {
+        0 => None,
+        _ => Some(f64::from(numerator) / f64::from(denominator)),
     }
 }
 
@@ -158,6 +255,7 @@ fn inspect_dynamic(decoded: &image::DynamicImage) -> Result<ImageInspection, Acq
         padded_bit_depth,
         channel_order,
         has_alpha,
+        dpi: None,
     })
 }
 
@@ -273,7 +371,9 @@ impl Measurements {
     }
 
     fn effective_bits(self) -> u16 {
-        16 - self.union.trailing_zeros() as u16
+        16u16
+            .saturating_sub(self.union.leading_zeros() as u16)
+            .saturating_sub(self.union.trailing_zeros() as u16)
     }
 }
 

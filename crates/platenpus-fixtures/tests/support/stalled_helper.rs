@@ -1,12 +1,12 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const HEARTBEAT: &str = "platenpus-stalled-helper.beats";
-
 fn main() -> ExitCode {
+    let path = heartbeat_path(std::env::args().skip(1));
     loop {
-        if let Err(message) = beat() {
+        if let Err(message) = beat(&path) {
             let _ = writeln!(std::io::stderr(), "{message}");
             return ExitCode::FAILURE;
         }
@@ -14,12 +14,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn beat() -> Result<(), String> {
-    let path = std::env::temp_dir().join(HEARTBEAT);
+fn heartbeat_path(mut args: impl Iterator<Item = String>) -> PathBuf {
+    args.find_map(|arg| arg.strip_prefix("--heartbeat=").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "platenpus-stalled-helper-{}.beats",
+                std::process::id()
+            ))
+        })
+}
+
+fn beat(path: &Path) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .map_err(|source| format!("heartbeat open failed: {source}"))?;
     file.write_all(b".")
         .and_then(|()| file.flush())

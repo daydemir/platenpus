@@ -1,8 +1,8 @@
 use image::RgbImage;
 use platenpus_contracts::{
     BackAssociation, BackStatus, CandidateAlternative, CaptureDigestRef, Finite, FlipModel,
-    FrontRegion, ItemGeometryRecord, ItemKind, LogicalItemId, NonBlankText, PointPx,
-    ProducerVersion, RecordId, ReviewState, Revision, UnitInterval,
+    FrontRegion, ItemGeometryRecord, ItemKind, LogicalItemId, NonBlankText, NonNegativeFinite,
+    PointPx, ProducerVersion, RecordId, ReviewState, Revision, UnitInterval,
 };
 use platenpus_core::{LedgerRecord, SealedReceipt, append, capture_asset, geometry_heads};
 use serde::Serialize;
@@ -15,10 +15,10 @@ use crate::split::{RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detec
 pub struct PairOptions {
     pub flip_model: FlipModel,
     pub split: SplitOptions,
-    pub max_match_cost: f64,
-    pub ambiguity_margin: f64,
-    pub blank_std_threshold: f64,
-    pub blank_edge_threshold: f64,
+    pub max_match_cost: NonNegativeFinite,
+    pub ambiguity_margin: NonNegativeFinite,
+    pub blank_std_threshold: NonNegativeFinite,
+    pub blank_edge_threshold: NonNegativeFinite,
 }
 
 impl Default for PairOptions {
@@ -26,10 +26,10 @@ impl Default for PairOptions {
         Self {
             flip_model: FlipModel::Duplex,
             split: SplitOptions::default(),
-            max_match_cost: 0.3,
-            ambiguity_margin: 0.03,
-            blank_std_threshold: 4.0,
-            blank_edge_threshold: 3.0,
+            max_match_cost: NonNegativeFinite::new(0.3).unwrap_or_default(),
+            ambiguity_margin: NonNegativeFinite::new(0.03).unwrap_or_default(),
+            blank_std_threshold: NonNegativeFinite::new(4.0).unwrap_or_default(),
+            blank_edge_threshold: NonNegativeFinite::new(3.0).unwrap_or_default(),
         }
     }
 }
@@ -110,8 +110,7 @@ pub fn pair_captures(
     let mut receipts = Vec::new();
     let mut assignments = Vec::new();
     for (row, (record, region)) in templates.iter().enumerate() {
-        let (back_association, assignment) = match decide(row, &costs, &matched, &detected, options)
-        {
+        let (back_association, assignment) = match decide(row, &costs, &matched, options) {
             Decision::Matched { column, cost } => {
                 let region_index = detected[column].0;
                 let candidate = &back_regions[region_index];
@@ -222,34 +221,24 @@ fn decide(
     row: usize,
     costs: &[Vec<f64>],
     matched: &[Option<usize>],
-    detected: &[(usize, &RegionCandidate)],
     options: &PairOptions,
 ) -> Decision {
-    let Some(row_costs) = costs.get(row) else {
-        return Decision::NoCandidate;
-    };
-    if detected.is_empty() || row_costs.len() != detected.len() {
-        return Decision::NoCandidate;
-    }
-    let within_threshold = |cost: f64| cost <= options.max_match_cost;
+    let row_costs = &costs[row];
+    let within_threshold = |cost: f64| cost <= options.max_match_cost.get();
     let threshold_columns = row_costs
         .iter()
         .enumerate()
         .filter(|(_, cost)| within_threshold(**cost))
         .map(|(column, _)| column)
         .collect::<Vec<_>>();
-    let chosen = matched
-        .get(row)
-        .copied()
-        .flatten()
-        .filter(|column| within_threshold(row_costs[*column]));
+    let chosen = matched[row].filter(|column| within_threshold(row_costs[*column]));
     match chosen {
         Some(column) => {
             let cost = row_costs[column];
             let contested = row_costs.iter().enumerate().any(|(other, other_cost)| {
                 other != column
                     && within_threshold(*other_cost)
-                    && (*other_cost < cost || *other_cost - cost < options.ambiguity_margin)
+                    && (*other_cost < cost || *other_cost - cost < options.ambiguity_margin.get())
             });
             match contested {
                 true => Decision::Ambiguous {
@@ -418,7 +407,8 @@ fn mirror(model: FlipModel, width: f64, height: f64, point: [f64; 2]) -> [f64; 2
 
 fn is_blank(image: &RgbImage, candidate: &RegionCandidate, options: &PairOptions) -> bool {
     let stats = content_stats(image, &candidate.polygon_px);
-    stats.std <= options.blank_std_threshold && stats.edge_energy <= options.blank_edge_threshold
+    stats.std <= options.blank_std_threshold.get()
+        && stats.edge_energy <= options.blank_edge_threshold.get()
 }
 
 struct ContentStats {
@@ -459,27 +449,43 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
         .map(|point| point[1])
         .fold(f64::NEG_INFINITY, f64::max) as u32)
         .min(height.saturating_sub(1));
-    let inside = |x: u32, y: u32| {
-        let sample = f64::from(x) + 0.5;
-        let vertical = f64::from(y) + 0.5;
-        (1..=2).all(|offset| {
-            point_in_polygon(&points, sample, vertical)
-                && point_in_polygon(&points, sample - f64::from(offset), vertical)
-                && point_in_polygon(&points, sample + f64::from(offset), vertical)
-                && point_in_polygon(&points, sample, vertical - f64::from(offset))
-                && point_in_polygon(&points, sample, vertical + f64::from(offset))
-        })
-    };
+    if max_x < min_x || max_y < min_y {
+        return ContentStats {
+            std: 0.0,
+            edge_energy: 0.0,
+        };
+    }
+    let columns = (max_x - min_x + 1) as usize;
+    let rows = (max_y - min_y + 1) as usize;
+    let mut mask = vec![false; columns * rows];
+    for (row, y) in (min_y..=max_y).enumerate() {
+        for (column, x) in (min_x..=max_x).enumerate() {
+            mask[row * columns + column] = pixel_inside(&points, x, y);
+        }
+    }
     let mut count = 0u64;
     let mut sum = 0.0;
     let mut sum_squares = 0.0;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            if inside(x, y) {
-                let value = luma(image.get_pixel(x, y).0);
-                count += 1;
-                sum += value;
-                sum_squares += value * value;
+    let mut edge_sum = 0.0;
+    let mut edge_count = 0u64;
+    for row in 0..rows {
+        for column in 0..columns {
+            if !mask[row * columns + column] {
+                continue;
+            }
+            let x = min_x + column as u32;
+            let y = min_y + row as u32;
+            let value = luma(image.get_pixel(x, y).0);
+            count += 1;
+            sum += value;
+            sum_squares += value * value;
+            if column + 1 < columns && mask[row * columns + column + 1] {
+                edge_sum += (value - luma(image.get_pixel(x + 1, y).0)).abs();
+                edge_count += 1;
+            }
+            if row + 1 < rows && mask[(row + 1) * columns + column] {
+                edge_sum += (value - luma(image.get_pixel(x, y + 1).0)).abs();
+                edge_count += 1;
             }
         }
     }
@@ -491,24 +497,6 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
     }
     let mean = sum / count as f64;
     let variance = (sum_squares / count as f64 - mean * mean).max(0.0);
-    let mut edge_sum = 0.0;
-    let mut edge_count = 0u64;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            if !inside(x, y) {
-                continue;
-            }
-            let value = luma(image.get_pixel(x, y).0);
-            if x < max_x && inside(x + 1, y) {
-                edge_sum += (value - luma(image.get_pixel(x + 1, y).0)).abs();
-                edge_count += 1;
-            }
-            if y < max_y && inside(x, y + 1) {
-                edge_sum += (value - luma(image.get_pixel(x, y + 1).0)).abs();
-                edge_count += 1;
-            }
-        }
-    }
     ContentStats {
         std: variance.sqrt(),
         edge_energy: match edge_count {
@@ -516,6 +504,18 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
             _ => edge_sum / edge_count as f64,
         },
     }
+}
+
+fn pixel_inside(polygon: &[[f64; 2]], x: u32, y: u32) -> bool {
+    let sample = f64::from(x) + 0.5;
+    let vertical = f64::from(y) + 0.5;
+    (1..=2).all(|offset| {
+        point_in_polygon(polygon, sample, vertical)
+            && point_in_polygon(polygon, sample - f64::from(offset), vertical)
+            && point_in_polygon(polygon, sample + f64::from(offset), vertical)
+            && point_in_polygon(polygon, sample, vertical - f64::from(offset))
+            && point_in_polygon(polygon, sample, vertical + f64::from(offset))
+    })
 }
 
 fn luma(pixel: [u8; 3]) -> f64 {
