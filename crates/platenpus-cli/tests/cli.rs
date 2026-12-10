@@ -3,8 +3,9 @@ use platenpus_contracts::{
 };
 use platenpus_core::{LedgerEntry, LedgerRecord};
 use platenpus_fixtures::{
-    Fact, assertion_record, digest_of, evaluation_record, export_record, geometry_record,
-    record_value, remove_asset, render_record, sandbox, seal_into_root, tamper,
+    Content, Fact, Print, assertion_record, digest_of, evaluation_record, export_record,
+    geometry_record, record_value, remove_asset, render_record, render_sheet, sandbox,
+    seal_into_root, tamper, write_png,
 };
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -1351,4 +1352,86 @@ fn log_status_and_append_fail_fast_on_a_logically_invalid_ledger() {
         refused["issue"]["kind"]["kind"], "duplicate_id",
         "{refused}"
     );
+}
+
+#[test]
+fn inspect_image_reports_measured_depth_as_json() {
+    let workspace = Workspace::new("inspect-image");
+    let source = workspace.root.join("sheet.png");
+    write_png(
+        &source,
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [160.0, 120.0],
+                angle_deg: 6.0,
+                content: Content::Stripes { period: 9.0 },
+            }],
+        ),
+    );
+    let value = workspace.value(&["inspect-image", "--source", source.to_str().expect("path")]);
+    assert_eq!(value["container_bit_depth"], 8);
+    assert_eq!(value["effective_bit_depth"], 8);
+    assert_eq!(value["padded_bit_depth"], false);
+    assert_eq!(value["dimensions"]["width"], 400);
+    assert_eq!(value["dimensions"]["height"], 300);
+}
+
+#[test]
+fn inspect_image_failure_is_structured_json() {
+    let workspace = Workspace::new("inspect-image-bad");
+    let source = workspace.root.join("broken.png");
+    std::fs::write(&source, b"not an image").expect("broken");
+    let value = workspace.fails_with(
+        &["inspect-image", "--source", source.to_str().expect("path")],
+        "acquire",
+    );
+    assert!(
+        value["message"]
+            .as_str()
+            .expect("message")
+            .contains("decode")
+    );
+}
+
+#[test]
+fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
+    let workspace = Workspace::new("acquire-cli");
+    workspace.init();
+    let folder = sandbox("acquire-cli-folder");
+    write_png(
+        &folder.join("sheet.png"),
+        &render_sheet(
+            600,
+            450,
+            &[Print {
+                center: [300.0, 225.0],
+                size: [240.0, 180.0],
+                angle_deg: 5.0,
+                content: Content::Stripes { period: 11.0 },
+            }],
+        ),
+    );
+    let report = workspace.value(&[
+        "ingest-folder",
+        "--folder",
+        folder.to_str().expect("folder"),
+        "--batch-id",
+        "batch_cli",
+        "--side",
+        "front",
+    ]);
+    assert_eq!(report["ingested"].as_array().expect("ingested").len(), 1);
+    let capture_id = report["ingested"][0]["record"]["id"]
+        .as_str()
+        .or_else(|| report["ingested"][0]["id"].as_str())
+        .expect("capture id")
+        .to_owned();
+    let split = workspace.value(&["split", "--capture-id", &capture_id]);
+    assert_eq!(split["regions"].as_array().expect("regions").len(), 1);
+    assert_eq!(split["receipts"].as_array().expect("receipts").len(), 1);
+    workspace.assert_ok();
+    let _ = std::fs::remove_dir_all(&folder);
 }

@@ -463,6 +463,13 @@ impl StagedBytes {
         &self.digest
     }
 
+    pub fn digest_ref(&self) -> AssetDigestRef {
+        AssetDigestRef {
+            path: self.relative.clone(),
+            sha256: self.digest.clone(),
+        }
+    }
+
     pub fn relative(&self) -> &RelativeAssetPath {
         &self.relative
     }
@@ -512,21 +519,51 @@ pub fn stage(root: &Path, directory: AssetDir, source: &Path) -> Result<StagedBy
     let hashed = stream_hash(source, &temp, &mut output);
     drop(output);
     match hashed {
-        Ok(digest) => {
-            let relative = directory.relative_path(&digest)?;
-            Ok(StagedBytes {
-                destination: archive_root(root).join(relative.as_str()),
-                relative,
-                temp,
-                digest,
-                installed: false,
-            })
-        }
+        Ok(digest) => staged_bytes(root, directory, temp, digest),
         Err(error) => {
             let _ = remove_file_clearing_readonly(&temp);
             Err(error)
         }
     }
+}
+
+pub fn stage_bytes(
+    root: &Path,
+    directory: AssetDir,
+    bytes: &[u8],
+) -> Result<StagedBytes, CoreError> {
+    let asset_dir = archive_root(root).join(directory.name());
+    ensure_dir(&asset_dir)?;
+    let (temp, mut output) = create_temp(&asset_dir.join("staged"))?;
+    let digest = hash_bytes(bytes);
+    let written = output
+        .write_all(bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|source| CoreError::io(&temp, source));
+    drop(output);
+    match written {
+        Ok(()) => staged_bytes(root, directory, temp, digest),
+        Err(error) => {
+            let _ = remove_file_clearing_readonly(&temp);
+            Err(error)
+        }
+    }
+}
+
+fn staged_bytes(
+    root: &Path,
+    directory: AssetDir,
+    temp: PathBuf,
+    digest: Sha256Digest,
+) -> Result<StagedBytes, CoreError> {
+    let relative = directory.relative_path(&digest)?;
+    Ok(StagedBytes {
+        destination: archive_root(root).join(relative.as_str()),
+        relative,
+        temp,
+        digest,
+        installed: false,
+    })
 }
 
 fn set_read_only(path: &Path, readonly: bool) -> Result<(), CoreError> {

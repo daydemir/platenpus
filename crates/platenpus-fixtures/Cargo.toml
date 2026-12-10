@@ -15,5 +15,6 @@ path = "tests/support/fixtures.rs"
 [dependencies]
 platenpus-contracts.workspace = true
 platenpus-core.workspace = true
+image = { workspace = true, features = ["png", "tiff", "jpeg"] }
 serde_json.workspace = true
 sha2.workspace = true

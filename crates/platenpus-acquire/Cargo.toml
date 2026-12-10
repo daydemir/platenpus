@@ -1,0 +1,26 @@
+[package]
+name = "platenpus-acquire"
+description = "Scanner acquisition, ingest, split and pairing for Platenpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+image = { workspace = true, features = ["png", "tiff", "jpeg"] }
+platenpus-fixtures.workspace = true
+serde_json.workspace = true
+
+[dependencies]
+platenpus-contracts.workspace = true
+platenpus-core.workspace = true
+image = { workspace = true, features = ["png", "tiff", "jpeg"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[[bin]]
+name = "virtual-sane"
+path = "src/bin/virtual_sane.rs"

@@ -289,6 +289,8 @@ pub struct ItemGeometryRecord {
     pub logical_item_id: LogicalItemId,
     pub item_kind: ItemKind,
     pub sequence_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<RecordId>,
     pub front_region: Option<FrontRegion>,
     pub back_association: BackAssociation,
     pub review_state: ReviewState,
@@ -299,6 +301,9 @@ impl ItemGeometryRecord {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
+        if self.supersedes.is_some() && self.revision == Revision::FIRST {
+            return Err(ContractError::FieldValueMismatch(Field::SupersededRevision));
+        }
         self.back_association.validate_for(self.item_kind)?;
         match (&self.item_kind, &self.front_region) {
             (ItemKind::OrphanBack, None) => Ok(()),
@@ -375,6 +380,7 @@ mod tests {
             logical_item_id: LogicalItemId::new("item_unit").expect("item"),
             item_kind: kind,
             sequence_index: 1,
+            supersedes: None,
             front_region: None,
             back_association: back,
             review_state: ReviewState::Confirmed,

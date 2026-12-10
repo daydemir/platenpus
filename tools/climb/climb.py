@@ -275,6 +275,16 @@ def run_cmd(cmd: list[str], cwd: pathlib.Path = REPO_ROOT, timeout: int = 300) -
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def acquisition_gate(*targets: str, filter: str | None = None) -> dict:
+    cmd = ["cargo", "test", "-p", "platenpus-acquire"]
+    for target in targets:
+        cmd.extend(["--test", target])
+    if filter is not None:
+        cmd.extend(["--", filter])
+    rc, out, err = run_cmd(cmd)
+    return {"ok": rc == 0, "rc": rc, "tail": (out + "\n" + err).strip()[-1800:]}
+
+
 def scan_rust_gates() -> dict:
     crates_dir = REPO_ROOT / "crates"
     if not crates_dir.exists():
@@ -447,6 +457,16 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
         "enforced": require_clean_tree,
         "dirty_count": len(dirty_files),
     }
+
+    if stage >= Stage.ACQUISITION:
+        gates[Gate.BACKS_PRESERVED.value] = acquisition_gate(
+            "pair", filter="pairing_preserves_every_back_and_pairs_blanks"
+        )
+        gates[Gate.PADDED_BIT_DEPTH_REJECTED.value] = acquisition_gate("bitdepth")
+        gates[Gate.VIRTUAL_SCANNER_MATRIX.value] = acquisition_gate("escl", "sane")
+        gates[Gate.BENCH_BUDGET.value] = acquisition_gate(
+            "bench", filter="four_print_deskew_stays_under_the_bench_budget"
+        )
 
     for g in active_gates(stage):
         if g.value not in gates:

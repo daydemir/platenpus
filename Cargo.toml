@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/platenpus-contracts",
     "crates/platenpus-core",
+    "crates/platenpus-acquire",
     "crates/platenpus-cli",
     "crates/platenpus-fixtures",
 ]
@@ -17,7 +18,9 @@ repository = "https://github.com/daydemir/platenpus"
 [workspace.dependencies]
 platenpus-contracts = { path = "crates/platenpus-contracts" }
 platenpus-core = { path = "crates/platenpus-core" }
+platenpus-acquire = { path = "crates/platenpus-acquire" }
 platenpus-fixtures = { path = "crates/platenpus-fixtures" }
+image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

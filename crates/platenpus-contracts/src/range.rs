@@ -31,6 +31,16 @@ macro_rules! bounded_f64_newtype {
             }
         }
 
+        impl std::str::FromStr for $name {
+            type Err = ContractError;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                text.parse::<f64>()
+                    .map_err(|_| ContractError::$error)
+                    .and_then(Self::new)
+            }
+        }
+
         impl From<$name> for f64 {
             fn from(value: $name) -> Self {
                 value.get()

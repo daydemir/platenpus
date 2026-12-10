@@ -31,8 +31,8 @@ pub enum IssueKind {
     InvalidContract(#[from] platenpus_contracts::ContractError),
     #[error("stored asset {0}")]
     Asset(AssetIssue),
-    #[error("capture bytes were never measured before append: {capture_id}")]
-    UnmeasuredCaptureAppend { capture_id: RecordId },
+    #[error("capture bytes were never measured before append")]
+    UnmeasuredCaptureAppend,
     #[error("non-monotonic revision: {revisions:?}")]
     NonMonotonicRevision { revisions: Vec<Revision> },
     #[error("dangling superseded revision: {}", previous.get())]
@@ -46,6 +46,8 @@ pub enum IssueKind {
     },
     #[error("dangling geometry revision: {}", revision.get())]
     DanglingGeometryRevision { revision: Revision },
+    #[error("dangling superseded geometry: {previous}")]
+    DanglingGeometrySupersedes { previous: RecordId },
     #[error("dangling render revision: {}", revision.get())]
     DanglingRenderRevision { revision: Revision },
     #[error("dangling assertion revision: {}", revision.get())]
@@ -186,6 +188,7 @@ pub(crate) struct LogicalAudit {
     evaluation_runs: usize,
     items: BTreeSet<LogicalItemId>,
     geometries: BTreeMap<LogicalItemId, Vec<Revision>>,
+    geometry_ids: BTreeMap<RecordId, Revision>,
     renders: BTreeMap<LogicalItemId, Vec<Revision>>,
     assertions: BTreeMap<AssertionKey, Vec<Revision>>,
     exports: BTreeMap<ExportKey, Vec<Revision>>,
@@ -225,6 +228,18 @@ impl LogicalAudit {
             }
             LedgerRecord::Geometry(geometry) => {
                 let item = geometry.logical_item_id.clone();
+                if let Some(previous) = &geometry.supersedes
+                    && !self.geometry_ids.contains_key(previous)
+                {
+                    issues.push(VerificationIssue::new(
+                        id.clone(),
+                        IssueKind::DanglingGeometrySupersedes {
+                            previous: previous.clone(),
+                        },
+                    ));
+                }
+                self.geometry_ids
+                    .insert(geometry.id.clone(), geometry.revision);
                 bump(
                     &mut self.geometries,
                     &geometry.id,

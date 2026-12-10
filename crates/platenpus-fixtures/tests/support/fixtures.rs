@@ -603,3 +603,60 @@ pub fn ingest(root: &Path, name: &str, bytes: &[u8], capture_id: &str) -> Ingest
 }
 
 const TEMPLATE: &str = include_str!("../../worked_box.jsonl");
+
+#[derive(Clone, Copy)]
+pub enum Content {
+    Blank,
+    Stripes { period: f64 },
+}
+
+#[derive(Clone, Copy)]
+pub struct Print {
+    pub center: [f64; 2],
+    pub size: [f64; 2],
+    pub angle_deg: f64,
+    pub content: Content,
+}
+
+pub fn render_sheet(width: u32, height: u32, prints: &[Print]) -> image::RgbImage {
+    image::RgbImage::from_fn(width, height, |x, y| {
+        let point = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+        let mut value = 243.0 + ((x * 7 + y * 13) % 5) as f64;
+        for print in prints {
+            let local = local_point(print, point);
+            if local[0].abs() <= print.size[0] / 2.0 && local[1].abs() <= print.size[1] / 2.0 {
+                value = match print.content {
+                    Content::Blank => 198.0,
+                    Content::Stripes { period } => {
+                        match ((local[0] + local[1]) / period).floor() as i64 % 2 {
+                            0 => 24.0,
+                            _ => 214.0,
+                        }
+                    }
+                };
+            }
+        }
+        let level = value.clamp(0.0, 255.0) as u8;
+        image::Rgb([level, level, level])
+    })
+}
+
+fn local_point(print: &Print, point: [f64; 2]) -> [f64; 2] {
+    let dx = point[0] - print.center[0];
+    let dy = point[1] - print.center[1];
+    let (sin, cos) = print.angle_deg.to_radians().sin_cos();
+    [dx * cos + dy * sin, -dx * sin + dy * cos]
+}
+
+pub fn encode_png(image: &image::RgbImage) -> Vec<u8> {
+    let dynamic = image::DynamicImage::ImageRgb8(image.clone());
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    dynamic
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .expect("encode sheet");
+    buffer.into_inner()
+}
+
+pub fn write_png(path: &Path, image: &image::RgbImage) {
+    std::fs::write(path, encode_png(image)).expect("write sheet");
+}

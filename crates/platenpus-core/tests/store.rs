@@ -1829,7 +1829,7 @@ fn append_never_admits_an_unmeasured_capture() {
                 &[],
             ),
             Err(CoreError::Invariant(VerificationIssue {
-                kind: IssueKind::UnmeasuredCaptureAppend { .. },
+                kind: IssueKind::UnmeasuredCaptureAppend,
                 ..
             }))
         ));

@@ -1,11 +1,13 @@
 use platenpus_contracts::{
-    AcquisitionKind, AssertionState, AssetDigestRef, BatchId, CaptureRecord, ChannelOrder,
-    ChannelPlane, CompletionState, Contract, LogicalItemId, NonBlankText, PhysicalSide, PlaneRole,
-    ProducerVersion, ReceiptStatus, RecordId, RelativeAssetPath, Revision, Sha256Digest,
-    UtcTimestamp,
+    AcquisitionKind, ActualSettings, AssertionState, AssetDigestRef, Backend, BatchId, BitDepth,
+    CaptureRecord, ChannelOrder, ChannelPlane, CompletionState, ContainerBitDepth, Contract,
+    Device, DimensionsPx, ItemGeometryRecord, LogicalItemId, NonBlankText, PhysicalSide, PlaneRole,
+    ProducerVersion, ReceiptStatus, RecordId, RelativeAssetPath, RequestedSettings, Revision,
+    Sha256Digest, TransferFunction, UtcTimestamp,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::ledger::{
@@ -245,18 +247,16 @@ pub fn append(
     record.validate().map_err(CoreError::Contract)?;
     let (_lock, chain, audit, logical) = locked_and_checked(root)?;
     if let LedgerRecord::Capture(capture) = &record {
-        return Err(invariant(
-            &capture.id,
-            IssueKind::UnmeasuredCaptureAppend {
-                capture_id: capture.id.clone(),
-            },
-        ));
+        return Err(invariant(&capture.id, IssueKind::UnmeasuredCaptureAppend));
     }
     let staged = attachments
         .iter()
         .map(|attachment| fsx::stage(root, attachment.dir.asset_dir(), &attachment.path))
         .collect::<Result<Vec<_>, _>>()?;
-    let staged_refs = staged_refs(&staged);
+    let staged_refs = staged
+        .iter()
+        .map(fsx::StagedBytes::digest_ref)
+        .collect::<Vec<_>>();
     require_attached(&record, &staged_refs)?;
     check_assets(root, &record, &staged_refs)?;
     if let Some(receipt) = settled(root, &chain, &record)? {
@@ -282,16 +282,6 @@ fn require_attached(record: &LedgerRecord, staged: &[AssetDigestRef]) -> Result<
             },
         )),
     }
-}
-
-fn staged_refs(staged: &[fsx::StagedBytes]) -> Vec<AssetDigestRef> {
-    staged
-        .iter()
-        .map(|staged| AssetDigestRef {
-            path: staged.relative().clone(),
-            sha256: staged.digest().clone(),
-        })
-        .collect()
 }
 
 fn commit_locked(
@@ -561,6 +551,155 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
     commit_locked(root, &audit.hashes, pending)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareIngestRequest {
+    pub bytes: Vec<u8>,
+    pub original_filename: NonBlankText,
+    pub capture_id: RecordId,
+    pub batch_id: BatchId,
+    pub side: PhysicalSide,
+    pub producer_version: ProducerVersion,
+    pub device: Device,
+    pub backend: Backend,
+    pub requested_settings: RequestedSettings,
+    pub actual_settings: ActualSettings,
+    pub dimensions_px: DimensionsPx,
+    pub effective_bit_depth: BitDepth,
+    pub container_bit_depth: ContainerBitDepth,
+    pub transfer_function: TransferFunction,
+}
+
+pub fn ingest_hardware_capture(
+    root: &Path,
+    request: HardwareIngestRequest,
+) -> Result<SealedReceipt, CoreError> {
+    let (_lock, chain, audit, logical) = locked_and_checked(root)?;
+    let rgb = StagedAsset {
+        original_filename: request.original_filename.clone(),
+        staged: fsx::stage_bytes(root, fsx::AssetDir::Raw, &request.bytes)?,
+    };
+    let record = hardware_record(&request, UtcTimestamp::now_utc()?, &rgb)?;
+    let pending = LedgerRecord::Capture(Box::new(record));
+    if let Some(receipt) = settled(root, &chain, &pending)? {
+        return Ok(receipt);
+    }
+    let staged = vec![rgb.staged];
+    preflight_staged(&staged)?;
+    admit(&pending, logical)?;
+    install_staged(staged)?;
+    commit_locked(root, &audit.hashes, pending)
+}
+
+fn hardware_record(
+    request: &HardwareIngestRequest,
+    captured_at_utc: UtcTimestamp,
+    rgb: &StagedAsset,
+) -> Result<CaptureRecord, CoreError> {
+    let record = CaptureRecord {
+        schema_version: Contract::CaptureV1,
+        id: request.capture_id.clone(),
+        revision: Revision::FIRST,
+        producer_version: request.producer_version.clone(),
+        batch_id: request.batch_id.clone(),
+        physical_side: request.side,
+        pass_index: Some(NonZeroU32::MIN),
+        acquisition_kind: AcquisitionKind::DirectOs,
+        device: Some(request.device.clone()),
+        backend: Some(request.backend.clone()),
+        requested_settings: Some(request.requested_settings.clone()),
+        actual_settings: Some(request.actual_settings.clone()),
+        dimensions_px: Some(request.dimensions_px),
+        effective_bit_depth: Some(request.effective_bit_depth),
+        container_bit_depth: Some(request.container_bit_depth),
+        transfer_function: Some(request.transfer_function),
+        icc_profile_ref: None,
+        black_level_ref: None,
+        white_level_ref: None,
+        channel_planes: vec![rgb.plane(PlaneRole::RawOriginal)],
+        completion_state: CompletionState::Completed,
+        captured_at_utc,
+    };
+    record.validate().map_err(CoreError::Contract)?;
+    Ok(record)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureAsset {
+    pub record: CaptureRecord,
+    pub digest: Sha256Digest,
+    pub bytes: Vec<u8>,
+}
+
+pub fn capture_asset(root: &Path, capture_id: &RecordId) -> Result<CaptureAsset, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    let record = chain
+        .records()
+        .into_iter()
+        .find_map(|record| match record {
+            LedgerRecord::Capture(capture) if &capture.id == capture_id => {
+                Some(capture.as_ref().clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| CoreError::CaptureNotFound(capture_id.clone()))?;
+    let plane = record
+        .channel_planes
+        .iter()
+        .find(|plane| plane.role.is_primary())
+        .ok_or_else(|| CoreError::CaptureNotFound(capture_id.clone()))?;
+    let bytes = fsx::read_bytes(&fsx::archive_root(root).join(plane.path.as_str()))?;
+    Ok(CaptureAsset {
+        digest: plane.sha256.clone(),
+        bytes,
+        record,
+    })
+}
+
+pub fn archived_digests(root: &Path) -> Result<BTreeSet<Sha256Digest>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    Ok(chain
+        .records()
+        .into_iter()
+        .flat_map(|record| record.asset_refs())
+        .map(|(_, asset)| asset.sha256)
+        .collect())
+}
+
+pub fn geometry_heads(
+    root: &Path,
+    capture_id: &RecordId,
+) -> Result<Vec<ItemGeometryRecord>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    let mut heads: BTreeMap<LogicalItemId, ItemGeometryRecord> = BTreeMap::new();
+    for record in chain.records() {
+        let LedgerRecord::Geometry(geometry) = record else {
+            continue;
+        };
+        let matches = geometry
+            .front_region
+            .as_ref()
+            .is_some_and(|region| &region.capture.capture_id == capture_id);
+        if !matches {
+            continue;
+        }
+        let supersedes_head = heads
+            .get(&geometry.logical_item_id)
+            .is_none_or(|head| head.revision < geometry.revision);
+        if supersedes_head {
+            heads.insert(geometry.logical_item_id.clone(), geometry.as_ref().clone());
+        }
+    }
+    let mut ordered = heads.into_values().collect::<Vec<_>>();
+    ordered.sort_by_key(|geometry| (geometry.sequence_index, geometry.logical_item_id.clone()));
+    Ok(ordered)
+}
+
 #[derive(Debug)]
 pub(crate) struct StagedAsset {
     pub original_filename: NonBlankText,
@@ -569,10 +708,7 @@ pub(crate) struct StagedAsset {
 
 impl StagedAsset {
     fn digest_ref(&self) -> AssetDigestRef {
-        AssetDigestRef {
-            path: self.staged.relative().clone(),
-            sha256: self.staged.digest().clone(),
-        }
+        self.staged.digest_ref()
     }
 
     fn plane(&self, role: PlaneRole) -> ChannelPlane {

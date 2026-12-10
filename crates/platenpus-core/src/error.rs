@@ -1,4 +1,4 @@
-use platenpus_contracts::{ContractError, RelativeAssetPath, Sha256Digest};
+use platenpus_contracts::{ContractError, RecordId, RelativeAssetPath, Sha256Digest};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -14,6 +14,7 @@ pub enum ErrorKind {
     Archive,
     Invariant,
     Asset,
+    CaptureNotFound,
     UnknownContract,
     NonUtf8Path,
     OffsetOutOfRange,
@@ -102,6 +103,8 @@ pub enum CoreError {
     Invariant(VerificationIssue),
     #[error("stored asset {0}")]
     Asset(AssetIssue),
+    #[error("capture not found: {0}")]
+    CaptureNotFound(RecordId),
     #[error("unknown archived contract: {0}")]
     UnknownContract(String),
     #[error("path is not valid UTF-8: {0}")]
@@ -149,6 +152,7 @@ impl CoreError {
             Self::Archive(_) => ErrorKind::Archive,
             Self::Invariant(_) => ErrorKind::Invariant,
             Self::Asset(_) => ErrorKind::Asset,
+            Self::CaptureNotFound(_) => ErrorKind::CaptureNotFound,
             Self::UnknownContract(_) => ErrorKind::UnknownContract,
             Self::NonUtf8Path(_) => ErrorKind::NonUtf8Path,
             Self::OffsetOutOfRange { .. } => ErrorKind::OffsetOutOfRange,
