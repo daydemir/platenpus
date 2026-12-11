@@ -367,7 +367,12 @@ fn big_endian_tiff_centimeter_densities_are_measured() {
     bytes[2..4].reverse();
     bytes[4..8].reverse();
     bytes[8..10].reverse();
-    for (index, entry) in bytes[10..166].chunks_exact_mut(12).enumerate() {
+    for (index, entry) in bytes[10..166]
+        .as_chunks_mut::<12>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let short = entry[2..4] == 3u16.to_le_bytes() && entry[4..8] == 1u32.to_le_bytes();
         entry[..2].reverse();
         entry[2..4].reverse();
@@ -380,13 +385,13 @@ fn big_endian_tiff_centimeter_densities_are_measured() {
             entry[8..12].reverse();
         }
     }
-    for word in bytes[170..176].chunks_exact_mut(2) {
+    for word in bytes[170..176].as_chunks_mut::<2>().0 {
         word.reverse();
     }
-    for word in bytes[176..192].chunks_exact_mut(4) {
+    for word in bytes[176..192].as_chunks_mut::<4>().0 {
         word.reverse();
     }
-    for word in bytes[192..].chunks_exact_mut(2) {
+    for word in bytes[192..].as_chunks_mut::<2>().0 {
         word.reverse();
     }
     let dpi = inspect_bytes(&bytes).expect("inspect").dpi().expect("dpi");
