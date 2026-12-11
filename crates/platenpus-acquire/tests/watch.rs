@@ -162,6 +162,7 @@ fn watch_ingests_late_files_and_stops_on_cancel() {
             &watch_request,
             &WatchOptions::default(),
             Duration::from_millis(20),
+            None,
             &watch_token,
         )
     });

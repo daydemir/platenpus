@@ -4,6 +4,7 @@ members = [
     "crates/platenpus-contracts",
     "crates/platenpus-core",
     "crates/platenpus-acquire",
+    "crates/platenpus-color",
     "crates/platenpus-cli",
     "crates/platenpus-fixtures",
 ]
@@ -19,6 +20,7 @@ repository = "https://github.com/daydemir/platenpus"
 platenpus-contracts = { path = "crates/platenpus-contracts" }
 platenpus-core = { path = "crates/platenpus-core" }
 platenpus-acquire = { path = "crates/platenpus-acquire" }
+platenpus-color = { path = "crates/platenpus-color" }
 platenpus-fixtures = { path = "crates/platenpus-fixtures" }
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }

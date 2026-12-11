@@ -4,20 +4,23 @@ use clap::{ArgGroup, Parser, Subcommand, value_parser};
 use platenpus_acquire::{
     AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ErrorKind as AcquisitionErrorKind,
     EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter, ScannerBackend, SplitOptions,
-    WatchOptions, ingest_folder, inspect_file, pair_captures, split_capture,
+    WatchOptions, ingest_folder, inspect_file, pair_captures, split_capture, watch_folder,
 };
+use platenpus_color::{ColorError, FilmPhysicsInput, IrOptions, RenderRequest, render_item};
 use platenpus_contracts::{
-    BatchId, BitDepth, FlipModel, MediaSource, NonBlankText, NonNegativeFinite, OpenUnitInterval,
-    PhysicalSide, PositiveFinite, ProducerVersion, RecordId, RequestedSettings, Sha256Digest,
-    UnitInterval, relative_optical_density,
+    BatchId, BitDepth, BoundsPx, Finite, FlipModel, LogicalItemId, MediaSource, NonBlankText,
+    NonNegativeFinite, OpenUnitInterval, Operation, PhysicalSide, Polarity, PositiveFinite,
+    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, StockMedium, UnitInterval,
+    WorkingSpace, relative_optical_density,
 };
 use platenpus_core::{
     Attachment, CoreError, ErrorDetail, IngestRequest, LedgerRecord, SidecarDir, append, entries,
     ingest_file, init, repair_manifest, status, verify,
 };
 use serde::Serialize;
-use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::io::Write;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -36,6 +39,7 @@ enum ErrorKind {
 enum CliErrorKind {
     InvalidArguments,
     VerificationFailed,
+    ColorRestorationFailed,
 }
 
 #[derive(Parser)]
@@ -45,7 +49,13 @@ enum CliErrorKind {
     about = "CLI-first photo and film scanning studio"
 )]
 struct Cli {
-    #[arg(long, global = true, default_value = ".", value_name = "DIR")]
+    #[arg(
+        long,
+        visible_alias = "archive",
+        global = true,
+        default_value = ".",
+        value_name = "DIR"
+    )]
     root: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -120,6 +130,42 @@ enum Command {
         batch_id: BatchId,
         #[arg(long, value_name = "SIDE", value_enum)]
         side: PhysicalSide,
+    },
+    #[command(about = "Watch for stable images until cancelled or the pass limit is reached")]
+    WatchFolder {
+        #[arg(long, value_name = "DIR")]
+        folder: PathBuf,
+        #[arg(long, value_parser = value_parser!(BatchId))]
+        batch_id: BatchId,
+        #[arg(long, value_enum)]
+        side: PhysicalSide,
+        #[arg(long, default_value = "500")]
+        poll_interval_ms: NonZeroU64,
+        #[arg(long, default_value_t = 40)]
+        stability_window_ms: u64,
+        #[arg(long)]
+        max_passes: Option<NonZeroUsize>,
+    },
+    #[command(about = "Restore one item and seal a render revision")]
+    Render {
+        #[arg(long, value_parser = value_parser!(LogicalItemId))]
+        item_id: LogicalItemId,
+        #[arg(long, value_enum, default_value = "linear_srgb")]
+        working_space: WorkingSpace,
+        #[arg(long, value_enum)]
+        stock: StockMedium,
+        #[arg(long, value_enum)]
+        polarity: Polarity,
+        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<OpenUnitInterval, 3>, help = "Linear film base, otherwise estimated from the brightest percent of the item")]
+        film_base_rgb: Option<[OpenUnitInterval; 3]>,
+        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<UnitInterval, 3>)]
+        fade_survival_rgb: Option<[UnitInterval; 3]>,
+        #[arg(long)]
+        enable_ir: bool,
+        #[arg(long = "protect-region", value_name = "X0,Y0,X1,Y1", value_parser = protected_region)]
+        protected_regions: Vec<BoundsPx>,
+        #[arg(long, value_name = "PATH")]
+        master_out: Option<PathBuf>,
     },
     #[command(
         about = "Scan through eSCL or SANE and seal the capture",
@@ -201,6 +247,78 @@ enum Command {
     },
 }
 
+fn csv_array<T: std::str::FromStr, const N: usize>(text: &str) -> Result<[T; N], String>
+where
+    T::Err: std::fmt::Display,
+{
+    text.split(',')
+        .map(|value| value.parse::<T>().map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| format!("expected {N} comma-separated values"))
+}
+
+fn protected_region(text: &str) -> Result<BoundsPx, String> {
+    BoundsPx::new(csv_array::<u32, 4>(text)?).map_err(|error| error.to_string())
+}
+
+fn master_destination(root: &Path, path: &Path) -> Result<PathBuf, CliError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|error| CoreError::io(parent, error))?;
+    let archive = root.join("archive");
+    let archive = archive
+        .canonicalize()
+        .map_err(|error| CoreError::io(archive, error))?;
+    if parent.starts_with(archive) {
+        return Err(CliError::InvalidArguments(
+            "master output must be outside the managed archive".to_owned(),
+        ));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| CliError::InvalidArguments("master output must name a file".to_owned()))?;
+    let destination = parent.join(name);
+    match destination.symlink_metadata() {
+        Ok(_) => Err(CliError::InvalidArguments(format!(
+            "master output already exists: {}",
+            destination.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(destination),
+        Err(error) => Err(CoreError::io(destination, error).into()),
+    }
+}
+
+fn render_operations(
+    polarity: Polarity,
+    survival: Option<[UnitInterval; 3]>,
+) -> Result<Vec<Operation>, CoreError> {
+    let mut operations = vec![Operation::CrosstalkUnmix {
+        enabled: true,
+        model_or_algo_hash: NonBlankText::new("platenpus-color/density-matrix-v1")?,
+    }];
+    if polarity == Polarity::Negative {
+        operations.push(Operation::HdPrintCurve {
+            enabled: true,
+            toe: Finite::new(0.0)?,
+            shoulder: Finite::new(2.5)?,
+            model_or_algo_hash: NonBlankText::new("platenpus-color/smoothstep-v1")?,
+        });
+    }
+    if let Some(survival_rgb) = survival {
+        operations.push(Operation::BeerLambertFade {
+            enabled: true,
+            survival_rgb,
+            model_or_algo_hash: NonBlankText::new("platenpus-color/beer-lambert-v1")?,
+        });
+    }
+    Ok(operations)
+}
+
 fn attachment(text: &str) -> Result<Attachment, String> {
     let (name, path) = text
         .split_once('=')
@@ -233,6 +351,8 @@ enum CliError {
     Core(#[from] CoreError),
     #[error(transparent)]
     Acquire(#[from] AcquireError),
+    #[error(transparent)]
+    Color(#[from] ColorError),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
     #[error("{0}")]
@@ -266,7 +386,7 @@ impl ErrorOutput<'_> {
 impl CliError {
     fn output(&self) -> ErrorOutput<'_> {
         match self {
-            Self::Core(error) => ErrorOutput {
+            Self::Core(error) | Self::Color(ColorError::Core(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
@@ -276,7 +396,8 @@ impl CliError {
                 message: error.to_string(),
                 detail: error.detail(),
             },
-            Self::Acquire(AcquireError::Contract(error)) => ErrorOutput {
+            Self::Acquire(AcquireError::Contract(error))
+            | Self::Color(ColorError::Contract(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(platenpus_core::ErrorKind::Contract),
                 message: error.to_string(),
                 detail: Some(ErrorDetail::Contract(error)),
@@ -288,6 +409,10 @@ impl CliError {
                 };
                 ErrorOutput::new(kind, error.to_string())
             }
+            Self::Color(_) => ErrorOutput::new(
+                ErrorKind::Cli(CliErrorKind::ColorRestorationFailed),
+                self.to_string(),
+            ),
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKind::Cli(CliErrorKind::VerificationFailed),
                 self.to_string(),
@@ -399,6 +524,69 @@ fn run(cli: Cli) -> Result<(), CliError> {
             },
             &WatchOptions::default(),
         )?),
+        Command::WatchFolder {
+            folder,
+            batch_id,
+            side,
+            poll_interval_ms,
+            stability_window_ms,
+            max_passes,
+        } => {
+            watch_folder(
+                root,
+                &FolderIngestRequest {
+                    folder,
+                    batch_id,
+                    side,
+                    producer_version: producer_version()?,
+                },
+                &WatchOptions {
+                    stability_window: Duration::from_millis(stability_window_ms),
+                },
+                Duration::from_millis(poll_interval_ms.get()),
+                max_passes,
+                &CancelToken::default(),
+            )?;
+            emit(&status(root)?)
+        }
+        Command::Render {
+            item_id,
+            working_space,
+            stock,
+            polarity,
+            film_base_rgb,
+            fade_survival_rgb,
+            enable_ir,
+            protected_regions,
+            master_out,
+        } => {
+            let master_out = master_out
+                .as_deref()
+                .map(|path| master_destination(root, path))
+                .transpose()?;
+            let report = render_item(
+                root,
+                RenderRequest {
+                    logical_item_id: item_id,
+                    working_space,
+                    film_physics: FilmPhysicsInput::from_parameters(
+                        polarity,
+                        stock,
+                        film_base_rgb,
+                    )?,
+                    operations: render_operations(polarity, fade_survival_rgb)?,
+                    user_protected_regions_px: protected_regions,
+                    ir_options: enable_ir.then(IrOptions::default),
+                },
+            )?;
+            if let Some(path) = master_out {
+                let mut file = std::fs::File::create_new(&path)
+                    .map_err(|error| CoreError::io(&path, error))?;
+                file.write_all(&report.master_rgb_tiff)
+                    .map_err(|error| CoreError::io(&path, error))?;
+            }
+            emit(&report)
+        }
         Command::Acquire {
             escl,
             sane_device,

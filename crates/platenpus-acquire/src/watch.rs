@@ -1,6 +1,7 @@
 use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
 use platenpus_core::{IngestRequest, SealedReceipt, archived_digests, hash_file, ingest_file};
 use serde::Serialize;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -131,10 +132,18 @@ pub fn watch_folder(
     request: &FolderIngestRequest,
     options: &WatchOptions,
     poll_interval: Duration,
+    max_passes: Option<NonZeroUsize>,
     cancel: &CancelToken,
 ) -> Result<(), AcquireError> {
+    let mut remaining = max_passes.map(NonZeroUsize::get);
     while !cancel.is_cancelled() {
         ingest_folder(root, request, options)?;
+        if let Some(passes) = remaining.as_mut() {
+            *passes -= 1;
+            if *passes == 0 {
+                break;
+            }
+        }
         let started = Instant::now();
         while !cancel.is_cancelled() {
             let remaining = poll_interval.saturating_sub(started.elapsed());

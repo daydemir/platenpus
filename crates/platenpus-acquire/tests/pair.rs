@@ -618,3 +618,35 @@ fn re_pair_retires_orphan_heads_that_become_paired_and_can_orphan_again() {
     assert_ne!(active[0].logical_item_id, original.logical_item_id);
     assert!(verify(&root, None).expect("verify").ok);
 }
+
+#[test]
+fn equidistant_fronts_contesting_one_back_are_both_ambiguous() {
+    let front = [
+        Print {
+            center: [450.0, 500.0],
+            size: [200.0, 140.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 9.0 },
+        },
+        Print {
+            center: [750.0, 500.0],
+            size: [200.0, 140.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 9.0 },
+        },
+    ];
+    let back = [Print {
+        center: [600.0, 500.0],
+        size: [200.0, 140.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 9.0 },
+    }];
+    let (root, report) = run_pair("contested-back", FlipModel::Duplex, &front, &back);
+    assert_eq!(report.assignments.len(), 2);
+    for assignment in &report.assignments {
+        assert_eq!(assignment.status, BackStatus::Ambiguous);
+        assert_eq!(assignment.back_region_index, None);
+    }
+    assert_eq!(report.orphan_backs, vec![0]);
+    assert!(platenpus_core::verify(&root, None).expect("verify").ok);
+}

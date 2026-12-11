@@ -275,14 +275,17 @@ def run_cmd(cmd: list[str], cwd: pathlib.Path = REPO_ROOT, timeout: int = 300) -
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def acquisition_gate(*targets: str, filter: str | None = None) -> dict:
-    cmd = ["cargo", "test", "-p", "platenpus-acquire"]
+def test_gate(package: str, *targets: str, filter: str | None = None, exact: bool = False) -> dict:
+    cmd = ["cargo", "test", "-p", package]
     for target in targets:
         cmd.extend(["--test", target])
     if filter is not None:
         cmd.extend(["--", filter])
+        if exact:
+            cmd.append("--exact")
     rc, out, err = run_cmd(cmd)
-    return {"ok": rc == 0, "rc": rc, "tail": (out + "\n" + err).strip()[-1800:]}
+    ran_test = not exact or f"test {filter} ... ok" in out
+    return {"ok": rc == 0 and ran_test, "rc": rc, "tail": (out + "\n" + err).strip()[-1800:]}
 
 
 def scan_rust_gates() -> dict:
@@ -459,14 +462,18 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
     }
 
     if stage >= Stage.ACQUISITION:
-        gates[Gate.BACKS_PRESERVED.value] = acquisition_gate(
-            "pair", filter="pairing_preserves_every_back_and_pairs_blanks"
+        gates[Gate.BACKS_PRESERVED.value] = test_gate(
+            "platenpus-acquire", "pair", filter="pairing_preserves_every_back_and_pairs_blanks"
         )
-        gates[Gate.PADDED_BIT_DEPTH_REJECTED.value] = acquisition_gate("bitdepth")
-        gates[Gate.VIRTUAL_SCANNER_MATRIX.value] = acquisition_gate("escl", "sane")
-        gates[Gate.BENCH_BUDGET.value] = acquisition_gate(
-            "bench", filter="four_print_deskew_stays_under_the_bench_budget"
+        gates[Gate.PADDED_BIT_DEPTH_REJECTED.value] = test_gate("platenpus-acquire", "bitdepth")
+        gates[Gate.VIRTUAL_SCANNER_MATRIX.value] = test_gate("platenpus-acquire", "escl", "sane")
+        gates[Gate.BENCH_BUDGET.value] = test_gate(
+            "platenpus-acquire", "bench", filter="four_print_deskew_stays_under_the_bench_budget"
         )
+
+    if stage >= Stage.COLOR_RESTORATION:
+        for g in (Gate.OUTSIDE_MASK_IDENTITY, Gate.DETERMINISTIC_RENDER, Gate.UNVALIDATED_IR_DISABLED):
+            gates[g.value] = test_gate("platenpus-color", "restoration", filter=g.value, exact=True)
 
     for g in active_gates(stage):
         if g.value not in gates:

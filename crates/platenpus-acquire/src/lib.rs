@@ -275,6 +275,7 @@ pub fn acquire_and_archive(
         };
         let request = HardwareIngestRequest {
             bytes: scan.bytes,
+            ir_plane: None,
             original_filename: NonBlankText::new(format!("{}.{extension}", digest.hex()))?,
             capture_id,
             batch_id: intent.batch_id.clone(),

@@ -291,12 +291,9 @@ fn components(
             boundary: Vec::new(),
             boundary_distance: 0.0,
         };
+        labels[start] = label;
         stack.push(start);
         while let Some(index) = stack.pop() {
-            if labels[index] != u32::MAX {
-                continue;
-            }
-            labels[index] = label;
             let x = index % width;
             let y = index / width;
             component.area += 1;
@@ -308,7 +305,13 @@ fn components(
                 let ny = y as i64 + dy;
                 let inside = nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height;
                 match inside && mask[ny as usize * width + nx as usize] {
-                    true => stack.push(ny as usize * width + nx as usize),
+                    true => {
+                        let neighbor = ny as usize * width + nx as usize;
+                        if labels[neighbor] == u32::MAX {
+                            labels[neighbor] = label;
+                            stack.push(neighbor);
+                        }
+                    }
                     false => boundary = true,
                 }
             }

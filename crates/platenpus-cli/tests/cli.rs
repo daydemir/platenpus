@@ -1701,3 +1701,183 @@ fn acquire_refuses_ir_and_conflicting_backend_arguments() {
     );
     assert_eq!(status(&workspace.root).expect("status").capture_count, 0);
 }
+
+#[test]
+fn watch_folder_and_render_split_item_end_to_end() {
+    let workspace = Workspace::new("watch-render");
+    workspace.init();
+    let folder = sandbox("watch-render-folder");
+    write_png(
+        &folder.join("front.png"),
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [180.0, 120.0],
+                angle_deg: 6.0,
+                content: Content::Stripes { period: 11.0 },
+            }],
+        ),
+    );
+    let summary = workspace.value(&[
+        "watch-folder",
+        "--folder",
+        folder.to_str().expect("folder"),
+        "--batch-id",
+        "batch_render",
+        "--side",
+        "front",
+        "--poll-interval-ms",
+        "1",
+        "--stability-window-ms",
+        "1",
+        "--max-passes",
+        "2",
+    ]);
+    assert_eq!(summary["capture_count"], 1);
+    let log = workspace.value(&["log"]);
+    let capture_id = log[0]["record"]["id"].as_str().expect("capture id");
+    let split = workspace.value(&["split", "--capture-id", capture_id]);
+    let item_id = split["receipts"][0]["record"]["logical_item_id"]
+        .as_str()
+        .expect("item");
+    let master_out = workspace.root.join("master.tiff");
+    let root = workspace.root.to_str().expect("root");
+    let (success, stdout, stderr) = tool(&[
+        "render",
+        "--archive",
+        root,
+        "--item-id",
+        item_id,
+        "--working-space",
+        "linear_display_p3",
+        "--stock",
+        "print_reflective",
+        "--polarity",
+        "positive",
+        "--film-base-rgb",
+        "1,1,1",
+        "--fade-survival-rgb",
+        "0.8,0.9,1",
+        "--enable-ir",
+        "--protect-region",
+        "10,10,20,20",
+        "--protect-region",
+        "30,30,40,40",
+        "--master-out",
+        master_out.to_str().expect("path"),
+    ]);
+    assert!(success, "{stdout} / {stderr}");
+    let report = parse(&stdout);
+    assert_eq!(report["record"]["schema_version"], "render_repair.v1");
+    assert_eq!(report["record"]["logical_item_id"], item_id);
+    assert_eq!(report["record"]["working_space"], "linear_display_p3");
+    assert_eq!(
+        report["ir_registration"]["bailout_reason"],
+        "no_ir_plane_on_reflective_print"
+    );
+    assert_eq!(report["ir_registration"]["applied"], false);
+    assert_eq!(
+        report["repair_safety"]["user_protected_regions_px"],
+        json!([[10, 10, 20, 20], [30, 30, 40, 40]])
+    );
+    let bytes = std::fs::read(&master_out).expect("master");
+    assert_eq!(report["master_rgb_sha256"], digest_of(&bytes).as_str());
+    let preview =
+        std::fs::read(report["preview_path"].as_str().expect("preview path")).expect("preview");
+    assert_eq!(
+        report["record"]["output_artifacts"]["preview_srgb_sha256"],
+        digest_of(&preview).as_str()
+    );
+    assert_ne!(
+        report["master_rgb_sha256"],
+        report["record"]["output_artifacts"]["preview_srgb_sha256"]
+    );
+    workspace.assert_ok();
+    let before = std::fs::read(workspace.ledger()).expect("ledger");
+    let managed_output = workspace.archive().join("master.tiff");
+    for path in [&master_out, &managed_output] {
+        workspace.fails_with(
+            &[
+                "render",
+                "--item-id",
+                item_id,
+                "--stock",
+                "print_reflective",
+                "--polarity",
+                "positive",
+                "--master-out",
+                path.to_str().expect("path"),
+            ],
+            "invalid_arguments",
+        );
+    }
+    assert_eq!(bytes, std::fs::read(&master_out).expect("preserved output"));
+    assert!(!managed_output.exists());
+    assert_eq!(before, std::fs::read(workspace.ledger()).expect("ledger"));
+    workspace.fails_with(
+        &[
+            "render",
+            "--item-id",
+            item_id,
+            "--stock",
+            "print_reflective",
+            "--polarity",
+            "positive",
+            "--fade-survival-rgb",
+            "1,0,1",
+        ],
+        "color_restoration_failed",
+    );
+    assert_eq!(before, std::fs::read(workspace.ledger()).expect("ledger"));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn render_file_ingest_with_non_ir_payload_bails_out_without_touching_it() {
+    let workspace = Workspace::new("unverified-ir-render");
+    workspace.init();
+    let rgb = workspace.root.join("front.png");
+    write_png(
+        &rgb,
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [200.0, 140.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            }],
+        ),
+    );
+    let ir = workspace.scan("sources", "ir.tiff", b"not a decodable IR plane");
+    let mut args = workspace.ingest_args(rgb.to_str().expect("rgb"), "cap_ir_test");
+    args.extend(["--ir-plane", &ir]);
+    let capture = workspace.value(&args);
+    let split = workspace.value(&["split", "--capture-id", "cap_ir_test"]);
+    let item = split["receipts"][0]["record"]["logical_item_id"]
+        .as_str()
+        .expect("item");
+    let report = workspace.value(&[
+        "render",
+        "--item-id",
+        item,
+        "--stock",
+        "c41",
+        "--polarity",
+        "positive",
+        "--enable-ir",
+    ]);
+    let registration = &report["record"]["ir_registration"];
+    assert_eq!(registration["applied"], false);
+    assert_eq!(registration["bailout_reason"], "ir_plane_synthetic");
+    assert_eq!(
+        report["record"]["immutable_original_ref"]["ir_sha256"],
+        capture["record"]["channel_planes"][1]["sha256"]
+    );
+    assert!(report["record"]["output_artifacts"]["master_ir_tiff_sha256"].is_null());
+    assert!(report["repair_safety"]["actual_changed_mask_sha256"].is_null());
+    workspace.assert_ok();
+}

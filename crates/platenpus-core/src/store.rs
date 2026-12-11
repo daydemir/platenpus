@@ -617,8 +617,15 @@ pub fn ingest_file(root: &Path, request: IngestRequest) -> Result<SealedReceipt,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct HardwareIrPlane {
+    pub bytes: Vec<u8>,
+    pub original_filename: NonBlankText,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HardwareIngestRequest {
     pub bytes: Vec<u8>,
+    pub ir_plane: Option<HardwareIrPlane>,
     pub original_filename: NonBlankText,
     pub capture_id: RecordId,
     pub batch_id: BatchId,
@@ -644,12 +651,23 @@ pub fn ingest_hardware_capture(
         original_filename: request.original_filename.clone(),
         staged: fsx::stage_bytes(root, fsx::AssetDir::Raw, &request.bytes)?,
     };
-    let record = hardware_record(&request, UtcTimestamp::now_utc()?, &rgb)?;
+    let ir = request
+        .ir_plane
+        .as_ref()
+        .map(|plane| {
+            Ok::<_, CoreError>(StagedAsset {
+                original_filename: plane.original_filename.clone(),
+                staged: fsx::stage_bytes(root, fsx::AssetDir::Raw, &plane.bytes)?,
+            })
+        })
+        .transpose()?;
+    let record = hardware_record(&request, UtcTimestamp::now_utc()?, &rgb, ir.as_ref())?;
     let pending = LedgerRecord::Capture(Box::new(record));
     if let Some(receipt) = settled(root, &chain, &pending)? {
         return Ok(receipt);
     }
-    let staged = vec![rgb.staged];
+    let mut staged = vec![rgb.staged];
+    staged.extend(ir.map(|plane| plane.staged));
     preflight_staged(&staged)?;
     admit(&pending, logical)?;
     install_staged(staged)?;
@@ -660,6 +678,7 @@ fn hardware_record(
     request: &HardwareIngestRequest,
     captured_at_utc: UtcTimestamp,
     rgb: &StagedAsset,
+    ir: Option<&StagedAsset>,
 ) -> Result<CaptureRecord, CoreError> {
     let record = CaptureRecord {
         schema_version: Contract::CaptureV1,
@@ -681,7 +700,9 @@ fn hardware_record(
         icc_profile_ref: None,
         black_level_ref: None,
         white_level_ref: None,
-        channel_planes: vec![rgb.plane(PlaneRole::RawOriginal, request.channel_order)],
+        channel_planes: std::iter::once(rgb.plane(PlaneRole::RawOriginal, request.channel_order))
+            .chain(ir.map(|plane| plane.plane(PlaneRole::Ir, ChannelOrder::Gray)))
+            .collect(),
         completion_state: CompletionState::Completed,
         captured_at_utc,
     };
@@ -715,12 +736,29 @@ pub fn capture_asset(root: &Path, capture_id: &RecordId) -> Result<CaptureAsset,
         .iter()
         .find(|plane| plane.role.is_primary())
         .ok_or_else(|| CoreError::CaptureNotFound(capture_id.clone()))?;
-    let bytes = fsx::read_bytes(&fsx::archive_root(root).join(plane.path.as_str()))?;
+    let bytes = read_capture_plane(root, plane)?;
     Ok(CaptureAsset {
         digest: plane.sha256.clone(),
         bytes,
         record,
     })
+}
+
+pub fn read_capture_plane(root: &Path, plane: &ChannelPlane) -> Result<Vec<u8>, CoreError> {
+    let path = fsx::archive_root(root).join(plane.path.as_str());
+
+    if plane.path != fsx::AssetDir::Raw.relative_path(&plane.sha256)? {
+        return Err(CoreError::Contract(
+            platenpus_contracts::ContractError::InvalidRelativePath(plane.path.to_string()),
+        ));
+    }
+    fsx::read_verified_bytes(
+        &path,
+        &AssetDigestRef {
+            path: plane.path.clone(),
+            sha256: plane.sha256.clone(),
+        },
+    )
 }
 
 pub fn archived_digests(root: &Path) -> Result<BTreeSet<Sha256Digest>, CoreError> {

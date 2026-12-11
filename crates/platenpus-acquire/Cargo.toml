@@ -8,7 +8,6 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
-image = { workspace = true, features = ["png", "tiff", "jpeg"] }
 platenpus-fixtures.workspace = true
 serde_json.workspace = true
 
@@ -17,7 +16,6 @@ platenpus-contracts.workspace = true
 platenpus-core.workspace = true
 image = { workspace = true, features = ["png", "tiff", "jpeg"] }
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tempfile = "3.27.0"

@@ -98,21 +98,41 @@ pub fn hash_file(path: &Path) -> std::io::Result<Sha256Digest> {
     digest(&mut reader, std::convert::identity, |_: &[u8]| Ok(()))
 }
 
-pub fn asset_fault(path: &Path, expected: &Sha256Digest) -> Option<AssetFault> {
+fn regular_asset(path: &Path) -> Result<(), AssetFault> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => Some(AssetFault::NotRegularFile),
-        Ok(_) => match hash_file(path) {
-            Ok(found) if found == *expected => None,
-            Ok(found) => Some(AssetFault::HashMismatch { found }),
-            Err(error) => Some(AssetFault::Unreadable {
-                cause: UnreadableCause::of(&error),
-            }),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(AssetFault::Missing),
-        Err(error) => Some(AssetFault::Unreadable {
-            cause: UnreadableCause::of(&error),
-        }),
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(AssetFault::NotRegularFile),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AssetFault::Missing),
+        Err(error) => Err(unreadable_asset(&error)),
     }
+}
+
+fn unreadable_asset(error: &std::io::Error) -> AssetFault {
+    AssetFault::Unreadable {
+        cause: UnreadableCause::of(error),
+    }
+}
+
+pub fn asset_fault(path: &Path, expected: &Sha256Digest) -> Option<AssetFault> {
+    if let Err(fault) = regular_asset(path) {
+        return Some(fault);
+    }
+    match hash_file(path) {
+        Ok(found) if found == *expected => None,
+        Ok(found) => Some(AssetFault::HashMismatch { found }),
+        Err(error) => Some(unreadable_asset(&error)),
+    }
+}
+
+pub fn read_verified_bytes(path: &Path, asset: &AssetDigestRef) -> Result<Vec<u8>, CoreError> {
+    let failure = |fault| asset_error(&asset.path, fault);
+    regular_asset(path).map_err(failure)?;
+    let bytes = fs::read(path).map_err(|error| failure(unreadable_asset(&error)))?;
+    let found = hash_bytes(&bytes);
+    if found != asset.sha256 {
+        return Err(failure(AssetFault::HashMismatch { found }));
+    }
+    Ok(bytes)
 }
 
 fn asset_error(relative: &RelativeAssetPath, fault: AssetFault) -> CoreError {

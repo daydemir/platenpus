@@ -1,0 +1,368 @@
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+use moxcms::{ColorDateTime, ColorProfile, LocalizableString, ProfileText, ToneReprCurve};
+use platenpus_contracts::{
+    DensityFormula, FilmPhysics, Matrix3x3, OpenUnitInterval, Operation, Polarity, StockMedium,
+    UnitInterval, WorkingSpace, relative_optical_density,
+};
+use std::io::Cursor;
+
+use crate::{ColorError, Ir16Image, Rgb16Image};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilmPhysicsInput {
+    Explicit(FilmPhysics),
+    Estimate {
+        polarity: Polarity,
+        stock_medium: StockMedium,
+    },
+}
+
+impl From<FilmPhysics> for FilmPhysicsInput {
+    fn from(value: FilmPhysics) -> Self {
+        Self::Explicit(value)
+    }
+}
+
+impl FilmPhysicsInput {
+    pub fn from_parameters(
+        polarity: Polarity,
+        stock_medium: StockMedium,
+        base: Option<[OpenUnitInterval; 3]>,
+    ) -> Result<Self, ColorError> {
+        match base {
+            Some(base) => Ok(Self::Explicit(default_physics(
+                polarity,
+                stock_medium,
+                base,
+            )?)),
+            None => Ok(Self::Estimate {
+                polarity,
+                stock_medium,
+            }),
+        }
+    }
+
+    pub fn resolve(self, image: &Rgb16Image) -> Result<FilmPhysics, ColorError> {
+        match self {
+            Self::Explicit(physics) => Ok(physics),
+            Self::Estimate {
+                polarity,
+                stock_medium,
+            } => default_physics(polarity, stock_medium, estimate_base(image)?),
+        }
+    }
+
+    pub fn polarity(&self) -> Polarity {
+        match self {
+            Self::Explicit(physics) => physics.polarity,
+            Self::Estimate { polarity, .. } => *polarity,
+        }
+    }
+}
+
+fn default_physics(
+    polarity: Polarity,
+    stock_medium: StockMedium,
+    film_base_tb: [OpenUnitInterval; 3],
+) -> Result<FilmPhysics, ColorError> {
+    Ok(FilmPhysics {
+        polarity,
+        stock_medium,
+        film_base_tb,
+        density_formula: DensityFormula::RelativeToBase,
+        noise_floor_epsilon: OpenUnitInterval::new(1.0 / 65535.0)?,
+        crosstalk_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?,
+    })
+}
+
+fn estimate_base(image: &Rgb16Image) -> Result<[OpenUnitInterval; 3], ColorError> {
+    let count = u64::from(image.width()) * u64::from(image.height());
+    if count == 0 {
+        return Err(ColorError::InvalidDimensions);
+    }
+    let mut bins = vec![[0u64; 3]; 65536];
+    for pixel in image.pixels() {
+        for (channel, sample) in pixel.0.into_iter().enumerate() {
+            bins[usize::from(sample)][channel] += 1;
+        }
+    }
+    let highlight_rank = count - count / 100;
+    let estimate = |channel: usize| {
+        let mut cumulative = 0;
+        for (sample, bin) in bins.iter().enumerate() {
+            cumulative += bin[channel];
+            if cumulative >= highlight_rank {
+                return OpenUnitInterval::new(sample as f64 / 65535.0);
+            }
+        }
+        Err(platenpus_contracts::ContractError::InvalidOpenUnitInterval)
+    };
+    Ok([estimate(0)?, estimate(1)?, estimate(2)?])
+}
+
+pub fn density_rgb(rgb: [u16; 3], physics: &FilmPhysics) -> Result<[f64; 3], ColorError> {
+    let density = |channel: usize| {
+        Ok::<_, ColorError>(relative_optical_density(
+            UnitInterval::new(f64::from(rgb[channel]) / 65535.0)?,
+            physics.film_base_tb[channel],
+            physics.noise_floor_epsilon,
+        ))
+    };
+    Ok([density(0)?, density(1)?, density(2)?])
+}
+
+fn multiply(matrix: [f64; 9], rgb: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|row| (0..3).map(|col| matrix[row * 3 + col] * rgb[col]).sum())
+}
+
+pub fn unmix_density(density: [f64; 3], matrix: Matrix3x3) -> [f64; 3] {
+    multiply(matrix.into(), density)
+}
+
+pub fn hd_print_curve(density: f64, toe: f64, shoulder: f64) -> Result<f64, ColorError> {
+    if !toe.is_finite() || !shoulder.is_finite() || toe < 0.0 || shoulder <= toe {
+        return Err(ColorError::InvalidPrintCurve);
+    }
+    Ok(smoothstep(density, toe, shoulder))
+}
+
+fn smoothstep(density: f64, toe: f64, shoulder: f64) -> f64 {
+    let position = ((density - toe) / (shoulder - toe)).clamp(0.0, 1.0);
+    position * position * (3.0 - 2.0 * position)
+}
+
+pub fn beer_lambert_recover(
+    density: [f64; 3],
+    survival: [UnitInterval; 3],
+) -> Result<[f64; 3], ColorError> {
+    let survival = survival.map(UnitInterval::get);
+    if survival.contains(&0.0) {
+        return Err(ColorError::ZeroSurvival);
+    }
+    Ok(recover(density, survival))
+}
+
+fn recover(density: [f64; 3], survival: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|channel| {
+        10f64
+            .powf(-density[channel] / survival[channel])
+            .clamp(0.0, 1.0)
+    })
+}
+
+#[derive(Default)]
+struct EnabledOperations {
+    unmix: bool,
+    curve: Option<(f64, f64)>,
+    fade: Option<[f64; 3]>,
+}
+
+impl EnabledOperations {
+    fn parse(operations: &[Operation]) -> Result<Self, ColorError> {
+        let mut result = Self::default();
+        for operation in operations {
+            match operation {
+                Operation::IccTransform { enabled: true, .. } => {
+                    return Err(ColorError::UnsupportedIccTransform);
+                }
+                Operation::CrosstalkUnmix { enabled: true, .. } => {
+                    if result.unmix {
+                        return Err(ColorError::DuplicateOperation);
+                    }
+                    result.unmix = true;
+                }
+                Operation::HdPrintCurve {
+                    enabled: true,
+                    toe,
+                    shoulder,
+                    ..
+                } => {
+                    hd_print_curve(0.0, toe.get(), shoulder.get())?;
+                    if result.curve.replace((toe.get(), shoulder.get())).is_some() {
+                        return Err(ColorError::DuplicateOperation);
+                    }
+                }
+                Operation::BeerLambertFade {
+                    enabled: true,
+                    survival_rgb,
+                    ..
+                } => {
+                    beer_lambert_recover([0.0; 3], *survival_rgb)?;
+                    if result
+                        .fade
+                        .replace(survival_rgb.map(UnitInterval::get))
+                        .is_some()
+                    {
+                        return Err(ColorError::DuplicateOperation);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn restore(
+        &self,
+        mut density: [f64; 3],
+        physics: &FilmPhysics,
+    ) -> Result<[u16; 3], ColorError> {
+        if self.unmix {
+            density = unmix_density(density, physics.crosstalk_3x3);
+        }
+        if !density.iter().all(|value| value.is_finite()) {
+            return Err(platenpus_contracts::ContractError::InvalidFinite.into());
+        }
+        let linear = match physics.polarity {
+            Polarity::Positive => recover(density, self.fade.unwrap_or([1.0; 3])),
+            Polarity::Negative => {
+                let positive = density.map(|value| match self.curve {
+                    Some((toe, shoulder)) => smoothstep(value, toe, shoulder),
+                    None => 1.0 - 10f64.powf(-value.max(0.0)),
+                });
+                match self.fade {
+                    Some(survival) => std::array::from_fn(|channel| {
+                        positive[channel].powf(1.0 / survival[channel])
+                    }),
+                    None => positive,
+                }
+            }
+        };
+        Ok(linear.map(quantize_16))
+    }
+}
+
+pub(crate) fn quantize_16(value: f64) -> u16 {
+    (value.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+pub fn restore_rgb(
+    image: &Rgb16Image,
+    physics: &FilmPhysics,
+    operations: &[Operation],
+) -> Result<Rgb16Image, ColorError> {
+    let enabled = EnabledOperations::parse(operations)?;
+    let mut restored = image.clone();
+    for pixel in restored.pixels_mut() {
+        *pixel = Rgb(enabled.restore(density_rgb(pixel.0, physics)?, physics)?);
+    }
+    Ok(restored)
+}
+
+pub fn srgb_oetf(linear: f64) -> f64 {
+    let linear = linear.clamp(0.0, 1.0);
+    if linear <= 0.0031308 {
+        12.92 * linear
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+pub(crate) fn srgb_eotf(encoded: f64) -> f64 {
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn working_space_name(space: WorkingSpace) -> &'static str {
+    match space {
+        WorkingSpace::LinearSrgb => "Linear sRGB",
+        WorkingSpace::LinearAdobeRgb => "Linear Adobe RGB 1998",
+        WorkingSpace::LinearDisplayP3 => "Linear Display P3",
+        WorkingSpace::LinearProphotoRgb => "Linear ProPhoto RGB",
+    }
+}
+
+fn linear_profile(space: WorkingSpace) -> ColorProfile {
+    let mut profile = match space {
+        WorkingSpace::LinearSrgb => ColorProfile::new_srgb(),
+        WorkingSpace::LinearAdobeRgb => ColorProfile::new_adobe_rgb(),
+        WorkingSpace::LinearDisplayP3 => ColorProfile::new_display_p3(),
+        WorkingSpace::LinearProphotoRgb => ColorProfile::new_pro_photo_rgb(),
+    };
+    let linear = Some(ToneReprCurve::Parametric(vec![1.0]));
+    profile.red_trc = linear.clone();
+    profile.green_trc = linear.clone();
+    profile.blue_trc = linear;
+    profile.cicp = None;
+    profile.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+        "en".to_owned(),
+        "US".to_owned(),
+        working_space_name(space).to_owned(),
+    )]));
+    fixed_profile_date(profile)
+}
+
+fn fixed_profile_date(mut profile: ColorProfile) -> ColorProfile {
+    profile.creation_date_time = ColorDateTime {
+        year: 2000,
+        month: 1,
+        day_of_the_month: 1,
+        hours: 0,
+        minutes: 0,
+        seconds: 0,
+    };
+    profile
+}
+
+pub fn preview_rgb(image: &Rgb16Image, space: WorkingSpace) -> RgbImage {
+    let matrix = linear_profile(space)
+        .transform_matrix(&ColorProfile::new_srgb())
+        .v;
+    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+        let linear = image
+            .get_pixel(x, y)
+            .0
+            .map(|sample| f64::from(sample) / 65535.0);
+        let srgb: [f64; 3] = if space == WorkingSpace::LinearSrgb {
+            linear
+        } else {
+            std::array::from_fn(|row| (0..3).map(|col| matrix[row][col] * linear[col]).sum())
+        };
+        Rgb(srgb.map(|value| (srgb_oetf(value) * 255.0).round() as u8))
+    })
+}
+
+pub fn encode_preview(image: &Rgb16Image, space: WorkingSpace) -> Result<Vec<u8>, ColorError> {
+    let preview = preview_rgb(image, space);
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder
+        .set_icc_profile(fixed_profile_date(ColorProfile::new_srgb()).encode()?)
+        .map_err(image::ImageError::Unsupported)?;
+    encoder.write_image(
+        preview.as_raw(),
+        preview.width(),
+        preview.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(bytes)
+}
+
+pub fn encode_master(image: &Rgb16Image, space: WorkingSpace) -> Result<Vec<u8>, ColorError> {
+    let mut bytes = Cursor::new(Vec::new());
+    let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut bytes);
+    encoder
+        .set_icc_profile(linear_profile(space).encode()?)
+        .map_err(image::ImageError::Unsupported)?;
+    let native_bytes = image
+        .as_raw()
+        .iter()
+        .flat_map(|sample| sample.to_ne_bytes())
+        .collect::<Vec<_>>();
+    encoder.write_image(
+        &native_bytes,
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgb16,
+    )?;
+    Ok(bytes.into_inner())
+}
+
+pub fn encode_ir_master(image: Ir16Image) -> Result<Vec<u8>, ColorError> {
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma16(image).write_to(&mut bytes, image::ImageFormat::Tiff)?;
+    Ok(bytes.into_inner())
+}

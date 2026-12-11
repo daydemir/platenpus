@@ -283,11 +283,18 @@ fn decide(
     match chosen {
         Some(column) => {
             let cost = row_costs[column];
-            let contested = row_costs.iter().enumerate().any(|(other, other_cost)| {
-                other != column
-                    && within_threshold(*other_cost)
-                    && (*other_cost < cost || *other_cost - cost < options.ambiguity_margin.get())
-            });
+            let contests = |other_cost: f64| {
+                within_threshold(other_cost)
+                    && (other_cost < cost || other_cost - cost < options.ambiguity_margin.get())
+            };
+            let contested = row_costs
+                .iter()
+                .enumerate()
+                .any(|(other, other_cost)| other != column && contests(*other_cost))
+                || costs
+                    .iter()
+                    .enumerate()
+                    .any(|(other, row_costs)| other != row && contests(row_costs[column]));
             match contested {
                 true => Decision::Ambiguous {
                     columns: threshold_columns,
