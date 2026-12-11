@@ -412,6 +412,25 @@ fn deterministic_render() {
         .expect("master TIFF");
     let profile = tiff.icc_profile().expect("ICC").expect("embedded ICC");
     let profile = moxcms::ColorProfile::new_from_slice(&profile).expect("profile");
+    let mut png = image::codecs::png::PngDecoder::new(Cursor::new(&preview)).expect("preview PNG");
+    let preview_profile = png.icc_profile().expect("ICC").expect("embedded ICC");
+    let preview_profile =
+        moxcms::ColorProfile::new_from_slice(&preview_profile).expect("preview profile");
+    assert_eq!(
+        profile.creation_date_time,
+        moxcms::ColorDateTime {
+            year: 2000,
+            month: 1,
+            day_of_the_month: 1,
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+        }
+    );
+    assert_eq!(
+        preview_profile.creation_date_time,
+        profile.creation_date_time
+    );
     assert_eq!(
         profile.red_trc,
         Some(moxcms::ToneReprCurve::Parametric(vec![1.0]))

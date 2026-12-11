@@ -15,7 +15,6 @@ use crate::assertions::{Archive, AssertionProposal, commit};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocationPreset {
-    pub id: NonBlankText,
     pub place_label: NonBlankText,
     pub lat: Latitude,
     pub lon: Longitude,
@@ -31,8 +30,14 @@ pub struct LocationChange {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocationPreview {
-    pub preset_id: NonBlankText,
     pub changes: Vec<LocationChange>,
+    pub skipped: Vec<AssertionRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocationReport {
+    pub applied: Vec<AssertionRecord>,
+    pub skipped: Vec<AssertionRecord>,
 }
 
 fn item_evidence(geometry: &ItemGeometryRecord) -> Option<Evidence> {
@@ -66,52 +71,51 @@ pub fn preview_location_preset(
     producer: ProducerVersion,
 ) -> Result<LocationPreview, EnrichError> {
     let archive = Archive::open(root)?;
-    for item in item_ids {
-        archive.require_item(item)?;
+    let mut changes = Vec::new();
+    let mut skipped = Vec::new();
+    for item in item_ids.iter().collect::<BTreeSet<_>>() {
+        let subject = AssertionSubject::Item {};
+        let field_name = FieldName::DepictedPlace;
+        let previous = archive
+            .heads
+            .get(&AssertionKey::new(item, field_name, &subject));
+        let result = archive.prepare(AssertionProposal {
+            producer_version: producer.clone(),
+            logical_item_id: item.clone(),
+            subject,
+            field_name,
+            value: AssertionValue::Place {
+                place_label: preset.place_label.clone(),
+                lat: preset.lat,
+                lon: preset.lon,
+                uncertainty_radius_m: preset.uncertainty_radius_m,
+                iptc_hierarchy: preset.iptc_hierarchy.clone(),
+            },
+            evidence: archive.geometry.get(item).and_then(item_evidence),
+            provenance: Provenance {
+                asserted_by: actor,
+                model_id: None,
+                confidence: UnitInterval::ratio::<1, 1>(),
+            },
+            state: if actor == AssertedBy::User {
+                AssertionState::Confirmed
+            } else {
+                AssertionState::Suggested
+            },
+            conflicts_with_assertion_ids: Vec::new(),
+        });
+        match (result, previous) {
+            (Ok(proposed), previous) => changes.push(LocationChange {
+                previous: previous.cloned(),
+                proposed,
+            }),
+            (Err(EnrichError::ConfirmedHead { .. }), Some(previous)) => {
+                skipped.push(previous.clone());
+            }
+            (Err(error), _) => return Err(error),
+        }
     }
-    let changes = item_ids
-        .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|item| {
-            let subject = AssertionSubject::Item {};
-            let field_name = FieldName::DepictedPlace;
-            let previous = archive
-                .heads
-                .get(&AssertionKey::new(item, field_name, &subject))
-                .cloned();
-            let proposed = archive.prepare(AssertionProposal {
-                producer_version: producer.clone(),
-                logical_item_id: item.clone(),
-                subject,
-                field_name,
-                value: AssertionValue::Place {
-                    place_label: preset.place_label.clone(),
-                    lat: preset.lat,
-                    lon: preset.lon,
-                    uncertainty_radius_m: preset.uncertainty_radius_m,
-                    iptc_hierarchy: preset.iptc_hierarchy.clone(),
-                },
-                evidence: archive.geometry.get(item).and_then(item_evidence),
-                provenance: Provenance {
-                    asserted_by: actor,
-                    model_id: None,
-                    confidence: UnitInterval::ratio::<1, 1>(),
-                },
-                state: if actor == AssertedBy::User {
-                    AssertionState::Confirmed
-                } else {
-                    AssertionState::Suggested
-                },
-                conflicts_with_assertion_ids: Vec::new(),
-            })?;
-            Ok(LocationChange { previous, proposed })
-        })
-        .collect::<Result<_, EnrichError>>()?;
-    Ok(LocationPreview {
-        preset_id: preset.id.clone(),
-        changes,
-    })
+    Ok(LocationPreview { changes, skipped })
 }
 
 pub fn apply_location_preset(
@@ -120,14 +124,18 @@ pub fn apply_location_preset(
     preset: &LocationPreset,
     actor: AssertedBy,
     producer: ProducerVersion,
-) -> Result<Vec<AssertionRecord>, EnrichError> {
+) -> Result<LocationReport, EnrichError> {
     let preview = preview_location_preset(root, item_ids, preset, actor, producer)?;
-    commit(
+    let applied = commit(
         root,
         preview
             .changes
             .into_iter()
             .map(|change| change.proposed)
             .collect(),
-    )
+    )?;
+    Ok(LocationReport {
+        applied,
+        skipped: preview.skipped,
+    })
 }

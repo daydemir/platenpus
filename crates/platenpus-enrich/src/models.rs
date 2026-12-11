@@ -4,16 +4,23 @@ use serde::{Deserialize, Serialize};
 use crate::EnrichError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum SpdxLicense {
     #[serde(rename = "Apache-2.0")]
+    #[cfg_attr(feature = "cli", value(name = "Apache-2.0"))]
     Apache2,
     #[serde(rename = "MIT")]
+    #[cfg_attr(feature = "cli", value(name = "MIT"))]
     Mit,
     #[serde(rename = "BSD-3-Clause")]
+    #[cfg_attr(feature = "cli", value(name = "BSD-3-Clause"))]
     Bsd3Clause,
     #[serde(rename = "CC-BY-NC-4.0")]
+    #[cfg_attr(feature = "cli", value(name = "CC-BY-NC-4.0"))]
     CcByNc,
+    #[cfg_attr(feature = "cli", value(name = "Proprietary"))]
     Proprietary,
+    #[cfg_attr(feature = "cli", value(name = "Unknown"))]
     Unknown,
 }
 
@@ -21,13 +28,12 @@ impl SpdxLicense {
     pub const fn is_permissive_open_source(self) -> bool {
         matches!(self, Self::Apache2 | Self::Mit | Self::Bsd3Clause)
     }
-}
 
-impl std::str::FromStr for SpdxLicense {
-    type Err = serde::de::value::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::new(value))
+    pub fn validate_permissive(self, model_id: &NonBlankText) -> Result<(), EnrichError> {
+        if !self.is_permissive_open_source() {
+            return Err(EnrichError::DisallowedModelLicense(model_id.clone()));
+        }
+        Ok(())
     }
 }
 
@@ -58,7 +64,7 @@ pub struct RegisteredModel {
     pub sha256_hex: &'static str,
 }
 
-pub const ALLOWED_MODELS: [RegisteredModel; 3] = [
+pub const ALLOWED_MODELS: [RegisteredModel; 2] = [
     RegisteredModel {
         id: "yunet-2023mar",
         role: ModelRole::FaceDetector,
@@ -71,42 +77,27 @@ pub const ALLOWED_MODELS: [RegisteredModel; 3] = [
         license: SpdxLicense::Apache2,
         sha256_hex: "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60",
     },
-    RegisteredModel {
-        id: "local-back-ocr-v1",
-        role: ModelRole::BackOcr,
-        license: SpdxLicense::Apache2,
-        sha256_hex: "4f105d4aed766937df8cfdecaec1d21d42ead6a57a88d88b6f603477468070f1",
-    },
 ];
 
-pub const LOCAL_BACK_OCR_DESCRIPTOR: &str =
-    "platenpus local-back-ocr-v1 literal transcription input";
-
-fn registered(id: &NonBlankText) -> Option<RegisteredModel> {
-    ALLOWED_MODELS
+fn registered(id: &NonBlankText, license: SpdxLicense) -> Result<RegisteredModel, EnrichError> {
+    let entry = ALLOWED_MODELS
         .into_iter()
         .find(|entry| entry.id == id.as_str())
-}
-
-fn require_license(id: &NonBlankText, license: SpdxLicense) -> Result<(), EnrichError> {
-    if !license.is_permissive_open_source() {
+        .ok_or_else(|| EnrichError::UnknownModel(id.clone()))?;
+    license.validate_permissive(id)?;
+    if license != entry.license {
         return Err(EnrichError::DisallowedModelLicense(id.clone()));
     }
-    Ok(())
+    Ok(entry)
 }
 
 pub fn validate_model_spec(spec: &LocalModelSpec) -> Result<(), EnrichError> {
-    require_license(&spec.id, spec.license)?;
+    let entry = registered(&spec.id, spec.license)?;
     if !spec.local_only {
         return Err(EnrichError::NetworkModelForbidden(spec.id.clone()));
     }
-    if let Some(entry) = registered(&spec.id) {
-        if spec.license != entry.license {
-            return Err(EnrichError::DisallowedModelLicense(spec.id.clone()));
-        }
-        if spec.role != entry.role || spec.sha256.hex() != entry.sha256_hex {
-            return Err(EnrichError::ModelMismatch(spec.id.clone()));
-        }
+    if spec.role != entry.role || spec.sha256.hex() != entry.sha256_hex {
+        return Err(EnrichError::ModelMismatch(spec.id.clone()));
     }
     Ok(())
 }
@@ -115,15 +106,12 @@ pub fn registered_model(
     id: NonBlankText,
     license: SpdxLicense,
 ) -> Result<LocalModelSpec, EnrichError> {
-    require_license(&id, license)?;
-    let entry = registered(&id).ok_or_else(|| EnrichError::UnknownModel(id.clone()))?;
-    let spec = LocalModelSpec {
+    let entry = registered(&id, license)?;
+    Ok(LocalModelSpec {
         id,
         role: entry.role,
         license,
         sha256: Sha256Digest::from_hex(entry.sha256_hex)?,
         local_only: true,
-    };
-    validate_model_spec(&spec)?;
-    Ok(spec)
+    })
 }

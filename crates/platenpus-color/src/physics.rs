@@ -1,5 +1,5 @@
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
-use moxcms::{ColorDateTime, ColorProfile, LocalizableString, ProfileText, ToneReprCurve};
+use moxcms::{CmsError, ColorProfile, LocalizableString, ProfileText, ToneReprCurve};
 use platenpus_contracts::{
     DensityFormula, FilmPhysics, Finite, Matrix3x3, NonBlankText, OpenUnitInterval, Operation,
     Polarity, StockMedium, UnitInterval, WorkingSpace, relative_optical_density,
@@ -388,19 +388,18 @@ fn linear_profile(space: WorkingSpace) -> ColorProfile {
         "US".to_owned(),
         working_space_name(space).to_owned(),
     )]));
-    fixed_profile_date(profile)
+    profile
 }
 
-fn fixed_profile_date(mut profile: ColorProfile) -> ColorProfile {
-    profile.creation_date_time = ColorDateTime {
-        year: 2000,
-        month: 1,
-        day_of_the_month: 1,
-        hours: 0,
-        minutes: 0,
-        seconds: 0,
-    };
-    profile
+fn encode_profile(profile: ColorProfile) -> Result<Vec<u8>, CmsError> {
+    const ICC_CREATION_DATE: std::ops::Range<usize> = 24..36;
+    let mut encoded = profile.encode()?;
+    let fixed_date = [2000_u16, 1, 1, 0, 0, 0].map(u16::to_be_bytes);
+    encoded
+        .get_mut(ICC_CREATION_DATE)
+        .ok_or(CmsError::InvalidProfile)?
+        .copy_from_slice(fixed_date.as_flattened());
+    Ok(encoded)
 }
 
 fn primaries_matrix(source: WorkingSpace, destination: WorkingSpace) -> [f64; 9] {
@@ -440,7 +439,7 @@ pub fn encode_preview(image: &Rgb16Image, space: WorkingSpace) -> Result<Vec<u8>
     let mut bytes = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
     encoder
-        .set_icc_profile(fixed_profile_date(ColorProfile::new_srgb()).encode()?)
+        .set_icc_profile(encode_profile(ColorProfile::new_srgb())?)
         .map_err(image::ImageError::Unsupported)?;
     encoder.write_image(
         preview.as_raw(),
@@ -455,7 +454,7 @@ pub fn encode_master(image: &Rgb16Image, space: WorkingSpace) -> Result<Vec<u8>,
     let mut bytes = Cursor::new(Vec::new());
     let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut bytes);
     encoder
-        .set_icc_profile(linear_profile(space).encode()?)
+        .set_icc_profile(encode_profile(linear_profile(space))?)
         .map_err(image::ImageError::Unsupported)?;
     let native_bytes = image
         .as_raw()

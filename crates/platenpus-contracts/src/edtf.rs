@@ -7,12 +7,19 @@ use crate::ContractError;
 pub enum EdtfPrecision {
     Day,
     Month,
-    Year,
     Season,
+    Year,
     Decade,
-    CircaYear,
-    CircaMonth,
     Interval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdtfQualifier {
+    None,
+    Uncertain,
+    Approximate,
+    UncertainApproximate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -20,6 +27,7 @@ pub enum EdtfPrecision {
 pub struct EdtfDate {
     literal: String,
     precision: EdtfPrecision,
+    qualifier: EdtfQualifier,
 }
 
 const MONTH_DAYS: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -65,13 +73,18 @@ fn day_valid(year: u16, month: u8, day: u8) -> bool {
     day >= 1 && day <= max
 }
 
-fn unqualified(value: &str) -> &str {
-    value.strip_suffix(['?', '~', '%']).unwrap_or(value)
+fn split_qualifier(value: &str) -> (&str, EdtfQualifier) {
+    let qualifier = match value.as_bytes().last() {
+        Some(b'?') => EdtfQualifier::Uncertain,
+        Some(b'~') => EdtfQualifier::Approximate,
+        Some(b'%') => EdtfQualifier::UncertainApproximate,
+        _ => return (value, EdtfQualifier::None),
+    };
+    (&value[..value.len() - 1], qualifier)
 }
 
 fn date_precision(value: &str) -> Result<EdtfPrecision, ContractError> {
-    let date = unqualified(value);
-    let approximate = value.ends_with(['~', '%']);
+    let (date, _) = split_qualifier(value);
     if let Some(decade) = date.strip_suffix('X') {
         fixed_digits(decade, 3)?;
         return Ok(EdtfPrecision::Decade);
@@ -83,7 +96,6 @@ fn date_precision(value: &str) -> Result<EdtfPrecision, ContractError> {
     };
     let year = fixed_digits(year, 4)?;
     match rest {
-        "" if approximate => Ok(EdtfPrecision::CircaYear),
         "" => Ok(EdtfPrecision::Year),
         season if season.len() == 2 && season.starts_with('2') => {
             season_code(season)?;
@@ -91,11 +103,7 @@ fn date_precision(value: &str) -> Result<EdtfPrecision, ContractError> {
         }
         month if month.len() == 2 => {
             month_no(month)?;
-            Ok(if approximate {
-                EdtfPrecision::CircaMonth
-            } else {
-                EdtfPrecision::Month
-            })
+            Ok(EdtfPrecision::Month)
         }
         day => {
             let (month, day) = day.split_once('-').ok_or_else(|| invalid(value))?;
@@ -113,15 +121,15 @@ fn endpoint(value: &str, latest: bool) -> Result<Option<(u16, u8, u8)>, Contract
     if value == ".." || value.is_empty() {
         return Ok(None);
     }
+    let (date, _) = split_qualifier(value);
     let precision = date_precision(value)?;
-    let date = unqualified(value);
     let year = if let Some(decade) = date.strip_suffix('X') {
         fixed_digits(decade, 3)? * 10 + if latest { 9 } else { 0 }
     } else {
         fixed_digits(date.get(..4).ok_or_else(|| invalid(value))?, 4)?
     };
     let month = match precision {
-        EdtfPrecision::Month | EdtfPrecision::CircaMonth | EdtfPrecision::Day => {
+        EdtfPrecision::Month | EdtfPrecision::Day => {
             month_no(date.get(5..7).ok_or_else(|| invalid(value))?)?
         }
         _ => {
@@ -160,6 +168,7 @@ impl EdtfDate {
         Ok(Self {
             literal: value.to_owned(),
             precision,
+            qualifier: split_qualifier(value).1,
         })
     }
 
@@ -169,6 +178,10 @@ impl EdtfDate {
 
     pub const fn precision(&self) -> EdtfPrecision {
         self.precision
+    }
+
+    pub const fn qualifier(&self) -> EdtfQualifier {
+        self.qualifier
     }
 }
 
@@ -196,25 +209,34 @@ impl From<EdtfDate> for String {
 mod tests {
     use super::*;
 
-    fn accepted() -> [(&'static str, EdtfPrecision); 8] {
-        [
-            ("1986-09-04", EdtfPrecision::Day),
-            ("1986-09", EdtfPrecision::Month),
-            ("1986", EdtfPrecision::Year),
-            ("1986-22", EdtfPrecision::Season),
-            ("1986~", EdtfPrecision::CircaYear),
-            ("1986-09~", EdtfPrecision::CircaMonth),
-            ("198X", EdtfPrecision::Decade),
-            ("2024-02-29", EdtfPrecision::Day),
-        ]
-    }
-
     #[test]
     fn parses_every_supported_form() {
-        for (text, precision) in accepted() {
+        use EdtfPrecision as Precision;
+        use EdtfQualifier as Qualifier;
+
+        for (text, precision, qualifier) in [
+            ("1986-09-04", Precision::Day, Qualifier::None),
+            ("1986-09-04~", Precision::Day, Qualifier::Approximate),
+            ("1986-09", Precision::Month, Qualifier::None),
+            ("1986-07?", Precision::Month, Qualifier::Uncertain),
+            ("1986-09~", Precision::Month, Qualifier::Approximate),
+            ("1986", Precision::Year, Qualifier::None),
+            ("1984~", Precision::Year, Qualifier::Approximate),
+            ("1986-22", Precision::Season, Qualifier::None),
+            (
+                "1986-22%",
+                Precision::Season,
+                Qualifier::UncertainApproximate,
+            ),
+            ("198X", Precision::Decade, Qualifier::None),
+            ("198X~", Precision::Decade, Qualifier::Approximate),
+            ("2024-02-29", Precision::Day, Qualifier::None),
+            ("1984~/1986", Precision::Interval, Qualifier::None),
+            ("1984/1986?", Precision::Interval, Qualifier::Uncertain),
+        ] {
             assert_eq!(
-                EdtfDate::parse(text).map(|d| d.precision()),
-                Ok(precision),
+                EdtfDate::parse(text).map(|d| (d.precision(), d.qualifier())),
+                Ok((precision, qualifier)),
                 "{text}"
             );
         }

@@ -16,7 +16,7 @@ platenpus-contracts = { workspace = true, features = ["cli"] }
 platenpus-core.workspace = true
 platenpus-acquire.workspace = true
 platenpus-color.workspace = true
-platenpus-enrich.workspace = true
+platenpus-enrich = { workspace = true, features = ["cli"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

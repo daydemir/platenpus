@@ -22,12 +22,14 @@ pub enum EnrichError {
     AutoConfirmForbidden,
     #[error("an automated assertion requires capture evidence")]
     MissingEvidence,
-    #[error("capture {0} is missing or does not match the evidence side")]
+    #[error("capture {0} is missing or does not match the evidence side or item")]
     InvalidEvidenceCapture(RecordId),
     #[error("item {0} does not exist in the archive")]
     ItemNotFound(LogicalItemId),
     #[error("assertion {0} is not a current head")]
     AssertionNotFound(RecordId),
+    #[error("assertion {assertion_id} has a confirmed or rejected head")]
+    ConfirmedHead { assertion_id: RecordId },
     #[error("assertion {0} has reached the maximum revision")]
     RevisionOverflow(RecordId),
     #[error("face {0} has an empty, nonfinite, zero-norm or mismatched embedding")]
@@ -51,6 +53,7 @@ pub enum EnrichErrorKind {
     InvalidEvidenceCapture,
     ItemNotFound,
     AssertionNotFound,
+    ConfirmedHead,
     RevisionOverflow,
     InvalidEmbedding,
     DuplicateFace,
@@ -72,6 +75,7 @@ impl EnrichError {
             Self::InvalidEvidenceCapture(_) => Kind::InvalidEvidenceCapture,
             Self::ItemNotFound(_) => Kind::ItemNotFound,
             Self::AssertionNotFound(_) => Kind::AssertionNotFound,
+            Self::ConfirmedHead { .. } => Kind::ConfirmedHead,
             Self::RevisionOverflow(_) => Kind::RevisionOverflow,
             Self::InvalidEmbedding(_) => Kind::InvalidEmbedding,
             Self::DuplicateFace(_) => Kind::DuplicateFace,

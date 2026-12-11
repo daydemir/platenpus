@@ -2142,10 +2142,6 @@ fn enrich_transcribe_list_review_and_verify() {
         "cap_back",
         "--text",
         literal,
-        "--model-id",
-        "local-back-ocr-v1",
-        "--license",
-        "Apache-2.0",
         "--confidence",
         "0.84",
     ]);
@@ -2157,6 +2153,13 @@ fn enrich_transcribe_list_review_and_verify() {
         assert_eq!(suggestion["state"], "suggested");
         assert_eq!(suggestion["evidence"]["literal_transcription"], literal);
         assert_eq!(suggestion["provenance"]["confidence"], 0.84);
+        assert!(suggestion["provenance"]["model_id"].is_null());
+        let actor = if suggestion["field_name"] == "caption_text" {
+            "user"
+        } else {
+            "rule_inference"
+        };
+        assert_eq!(suggestion["provenance"]["asserted_by"], actor);
     }
     let date = list
         .iter()
@@ -2177,6 +2180,55 @@ fn enrich_transcribe_list_review_and_verify() {
     assert_eq!(confirmed["revision"], 2);
     assert_eq!(confirmed["superseded_revision"], 1);
     assert_eq!(confirmed["provenance"]["asserted_by"], "user");
+
+    let revised = workspace.value(&[
+        "enrich",
+        "transcribe-back",
+        "--item-id",
+        "item_enrich",
+        "--back-capture-id",
+        "cap_back",
+        "--text",
+        "July 1987",
+    ]);
+    assert_eq!(revised.as_array().expect("revised caption").len(), 1);
+    assert_eq!(revised[0]["field_name"], "caption_text");
+    assert_eq!(revised[0]["revision"], 2);
+    assert!(
+        workspace
+            .value(&["enrich", "list", "--item-id", "item_enrich"])
+            .as_array()
+            .expect("heads")
+            .contains(&confirmed)
+    );
+    let caption = workspace.value(&[
+        "enrich",
+        "review",
+        "--assertion-id",
+        revised[0]["id"].as_str().expect("caption id"),
+        "--decision",
+        "confirm",
+    ]);
+    assert_eq!(
+        workspace.value(&[
+            "enrich",
+            "transcribe-back",
+            "--item-id",
+            "item_enrich",
+            "--back-capture-id",
+            "cap_back",
+            "--text",
+            "July 1988",
+        ]),
+        json!([])
+    );
+    assert!(
+        workspace
+            .value(&["enrich", "list", "--item-id", "item_enrich"])
+            .as_array()
+            .expect("heads")
+            .contains(&caption)
+    );
 
     let preview = workspace.value(&[
         "enrich",
@@ -2211,17 +2263,20 @@ fn enrich_transcribe_list_review_and_verify() {
         2
     );
 
-    let detections = workspace.record(
-        "detections.json",
-        &json!([{
-            "subject_key": "face_enrich",
+    let face = |subject_key: &str, embedding: [f64; 3]| {
+        json!({
+            "subject_key": subject_key,
             "logical_item_id": "item_enrich",
             "capture_id": "cap_front",
             "box_px": [0, 0, 4, 4],
             "coordinate_space": "canonical_oriented",
-            "embedding": [1, 0, 0]
-        }]),
-    );
+            "embedding": embedding
+        })
+    };
+    let left = face("left", [1., 0., 0.]);
+    let near_left = face("near_left", [1., 0.1, 0.]);
+    let right = face("right", [0., 1., 0.]);
+    let detections = workspace.record("detections.json", &json!([left, near_left, right]));
     let people = workspace.value(&[
         "enrich",
         "cluster-faces",
@@ -2232,8 +2287,38 @@ fn enrich_transcribe_list_review_and_verify() {
         "--license",
         "Apache-2.0",
     ]);
-    assert_eq!(people[0]["state"], "suggested");
-    assert_eq!(people[0]["provenance"]["asserted_by"], "face_cluster");
+    let people = people.as_array().expect("people");
+    assert_eq!(people.len(), 3);
+    for person in people {
+        assert_eq!(person["state"], "suggested");
+        assert_eq!(person["provenance"]["asserted_by"], "face_cluster");
+    }
+    let person_id = |subject| {
+        &people
+            .iter()
+            .find(|person| person["subject"]["subject_key"] == subject)
+            .expect("face assertion")["value"]["local_person_id"]
+    };
+    assert!(person_id("left").is_string());
+    assert_eq!(person_id("left"), person_id("near_left"));
+    assert_ne!(person_id("left"), person_id("right"));
+
+    let duplicate = workspace.record("duplicate.json", &json!([left, left]));
+    let head = workspace.head();
+    workspace.fails_with(
+        &[
+            "enrich",
+            "cluster-faces",
+            "--detections",
+            &duplicate,
+            "--model-id",
+            "fal/AuraFace-v1",
+            "--license",
+            "Apache-2.0",
+        ],
+        "duplicate_face",
+    );
+    assert_eq!(workspace.head(), head);
     workspace.fails_with(
         &[
             "enrich",
@@ -2241,7 +2326,7 @@ fn enrich_transcribe_list_review_and_verify() {
             "--detections",
             "absent.json",
             "--model-id",
-            "insightface",
+            "fal/AuraFace-v1",
             "--license",
             "CC-BY-NC-4.0",
         ],

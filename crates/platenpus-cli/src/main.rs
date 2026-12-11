@@ -416,7 +416,8 @@ impl CliError {
                 detail: error.detail(),
             },
             Self::Acquire(AcquireError::Contract(error))
-            | Self::Color(ColorError::Contract(error)) => ErrorOutput {
+            | Self::Color(ColorError::Contract(error))
+            | Self::Enrich(EnrichError::Contract(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(platenpus_core::ErrorKind::Contract),
                 message: error.to_string(),
                 detail: Some(ErrorDetail::Contract(error)),

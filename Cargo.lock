@@ -453,6 +453,7 @@ dependencies = [
 name = "platenpus-enrich"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "platenpus-contracts",
  "platenpus-core",
  "serde",

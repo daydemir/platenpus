@@ -25,7 +25,7 @@ pub use capture::{
 };
 pub use density::relative_optical_density;
 pub use digest::Sha256Digest;
-pub use edtf::{EdtfDate, EdtfPrecision};
+pub use edtf::{EdtfDate, EdtfPrecision, EdtfQualifier};
 pub use evaluation::{
     ClimbName, CorpusSplit, CostAndTime, Decision, EvalGateResult, EvalStratumScore,
     EvaluationRunRecord, GateName, HostEnvironment, SampleUnit, Scores,

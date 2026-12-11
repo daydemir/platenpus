@@ -3,14 +3,14 @@ use std::path::Path;
 
 use platenpus_contracts::{
     AssertedBy, AssertionKey, AssertionRecord, AssertionState, AssertionSubject, AssertionValue,
-    ContractError, CoordinateSpace, EdtfDate, Evidence, EvidenceSide, FieldName, LiteralText,
-    LogicalItemId, NonBlankText, ProducerVersion, Provenance, RecordId, RectF64, UnitInterval,
+    ContractError, CoordinateSpace, EdtfDate, EdtfPrecision, Evidence, EvidenceSide, FieldName,
+    LiteralText, LogicalItemId, NonBlankText, ProducerVersion, Provenance, RecordId, RectF64,
+    UnitInterval,
 };
 use serde::Deserialize;
 
 use crate::EnrichError;
 use crate::assertions::{Archive, AssertionProposal, commit};
-use crate::models::{LocalModelSpec, ModelRole, validate_model_spec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpretedDate {
@@ -19,18 +19,15 @@ pub struct InterpretedDate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "cli",
+    derive(clap::ValueEnum),
+    value(rename_all = "snake_case")
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptionKind {
     Caption,
     BackAddress,
-}
-
-impl std::str::FromStr for TranscriptionKind {
-    type Err = serde::de::value::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::new(value))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +142,14 @@ fn collect_dates(words: &[&str], lab_stamp: bool, dates: &mut BTreeMap<EdtfDate,
             .rev()
             .find_map(|end| {
                 let label = words[start..end].join(" ");
-                interpret(&label, lab_stamp).ok().map(|date| (end, date))
+                let date = interpret(&label, lab_stamp).ok()?;
+                if date.edtf.precision() == EdtfPrecision::Year {
+                    let year = date.edtf.as_str().get(..4)?.parse::<u16>().ok()?;
+                    if !(1826..=2100).contains(&year) {
+                        return None;
+                    }
+                }
+                Some((end, date))
             });
         match span {
             Some((end, date)) => {
@@ -164,17 +168,21 @@ fn date_fields(text: &str) -> impl Iterator<Item = (FieldName, AssertionValue)> 
         let words: Vec<_> = line.split_whitespace().map(token).collect();
         let stamp = words.iter().enumerate().find_map(|(i, word)| {
             let marker = word.to_ascii_lowercase();
-            (matches!(marker.as_str(), "processed" | "processing")
-                || (word.eq_ignore_ascii_case("kodak")
-                    && words.get(i + 1).is_some_and(|next| {
-                        next.eq_ignore_ascii_case("lab") || next.eq_ignore_ascii_case("processing")
-                    })))
-            .then_some(i)
+            let brand = matches!(marker.as_str(), "kodak" | "fuji" | "fujifilm");
+            let explicit = matches!(marker.as_str(), "processed" | "processing")
+                || (brand
+                    && words.get(i + 1).is_some_and(|word| {
+                        matches!(
+                            word.to_ascii_lowercase().as_str(),
+                            "lab" | "processed" | "processing"
+                        )
+                    }));
+            (brand || explicit).then_some((i, explicit))
         });
-        if let Some(i) = stamp {
+        if let Some((i, explicit)) = stamp {
             let mut lab_dates = BTreeMap::new();
             collect_dates(&words[i + 1..], true, &mut lab_dates);
-            if lab_dates.is_empty() {
+            if lab_dates.is_empty() && explicit {
                 collect_dates(&words[..i], true, &mut processed);
             } else {
                 processed.extend(lab_dates);
@@ -203,15 +211,8 @@ fn date_fields(text: &str) -> impl Iterator<Item = (FieldName, AssertionValue)> 
 pub fn transcribe_back(
     root: &Path,
     transcription: BackTranscription,
-    model: &LocalModelSpec,
     producer: ProducerVersion,
 ) -> Result<Vec<AssertionRecord>, EnrichError> {
-    validate_model_spec(model)?;
-    let asserted_by = match model.role {
-        ModelRole::BackOcr => AssertedBy::OcrLocal,
-        ModelRole::BackVlm => AssertedBy::VlmLocal,
-        _ => return Err(EnrichError::ModelMismatch(model.id.clone())),
-    };
     let archive = Archive::open(root)?;
     let subject = AssertionSubject::Item {};
     let evidence = Evidence {
@@ -223,43 +224,66 @@ pub fn transcribe_back(
     };
     archive.require_item(&transcription.logical_item_id)?;
     archive.require_capture(&evidence)?;
+    let associated = archive
+        .geometry
+        .get(&transcription.logical_item_id)
+        .is_some_and(|geometry| {
+            let back = &geometry.back_association;
+            back.capture
+                .as_ref()
+                .is_some_and(|capture| capture.capture_id == evidence.capture_id)
+                || back
+                    .candidate_alternatives
+                    .iter()
+                    .any(|candidate| candidate.capture_id == evidence.capture_id)
+        });
+    if !associated {
+        return Err(EnrichError::InvalidEvidenceCapture(evidence.capture_id));
+    }
     let field_name = match transcription.kind {
         TranscriptionKind::Caption => FieldName::CaptionText,
         TranscriptionKind::BackAddress => FieldName::BackAddressText,
     };
-    let literal = (
-        field_name,
-        AssertionValue::Text {
-            text: transcription.text.clone(),
-        },
-    );
-    let assertions = std::iter::once(literal)
-        .chain(date_fields(transcription.text.as_str()))
-        .filter_map(|(field_name, value)| {
-            let key = AssertionKey::new(&transcription.logical_item_id, field_name, &subject);
-            if archive
-                .heads
-                .get(&key)
-                .is_some_and(|head| head.state != AssertionState::Suggested)
-            {
-                return None;
-            }
-            Some(archive.prepare(AssertionProposal {
-                producer_version: producer.clone(),
-                logical_item_id: transcription.logical_item_id.clone(),
-                subject: subject.clone(),
-                field_name,
-                value,
-                evidence: Some(evidence.clone()),
-                provenance: Provenance {
-                    asserted_by,
-                    model_id: Some(model.id.clone()),
-                    confidence: transcription.confidence,
-                },
-                state: AssertionState::Suggested,
-                conflicts_with_assertion_ids: Vec::new(),
-            }))
+    let prepare = |field_name, value, asserted_by| {
+        archive.prepare(AssertionProposal {
+            producer_version: producer.clone(),
+            logical_item_id: transcription.logical_item_id.clone(),
+            subject: subject.clone(),
+            field_name,
+            value,
+            evidence: Some(evidence.clone()),
+            provenance: Provenance {
+                asserted_by,
+                model_id: None,
+                confidence: transcription.confidence,
+            },
+            state: AssertionState::Suggested,
+            conflicts_with_assertion_ids: Vec::new(),
         })
-        .collect::<Result<Vec<_>, _>>()?;
+    };
+    let mut assertions = Vec::new();
+    let literal_key = AssertionKey::new(&transcription.logical_item_id, field_name, &subject);
+    if archive
+        .heads
+        .get(&literal_key)
+        .is_none_or(|head| head.state == AssertionState::Suggested)
+    {
+        assertions.push(prepare(
+            field_name,
+            AssertionValue::Text {
+                text: transcription.text.clone(),
+            },
+            AssertedBy::User,
+        )?);
+    }
+    if transcription.kind == TranscriptionKind::Caption {
+        for (field_name, value) in date_fields(transcription.text.as_str()) {
+            match prepare(field_name, value, AssertedBy::RuleInference) {
+                Ok(record) => assertions.push(record),
+                Err(EnrichError::ConfirmedHead { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     commit(root, assertions)
 }

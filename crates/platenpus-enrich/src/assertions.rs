@@ -39,18 +39,11 @@ impl AssertionProposal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDecision {
     Confirm,
     Reject,
-}
-
-impl std::str::FromStr for ReviewDecision {
-    type Err = serde::de::value::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::new(value))
-    }
 }
 
 #[derive(Default)]
@@ -112,18 +105,27 @@ impl Archive {
         &self,
         proposal: AssertionProposal,
     ) -> Result<AssertionRecord, EnrichError> {
+        let key = AssertionKey::new(
+            &proposal.logical_item_id,
+            proposal.field_name,
+            &proposal.subject,
+        );
+        let head = self.heads.get(&key);
+        if proposal.provenance.asserted_by != AssertedBy::User
+            && let Some(head) = head
+            && head.state != AssertionState::Suggested
+        {
+            return Err(EnrichError::ConfirmedHead {
+                assertion_id: head.id.clone(),
+            });
+        }
         proposal.validate_provenance()?;
         self.require_item(&proposal.logical_item_id)?;
         if let Some(evidence) = &proposal.evidence {
             self.require_capture(evidence)?;
         }
 
-        let key = AssertionKey::new(
-            &proposal.logical_item_id,
-            proposal.field_name,
-            &proposal.subject,
-        );
-        let (id, revision, superseded_revision) = match self.heads.get(&key) {
+        let (id, revision, superseded_revision) = match head {
             Some(head) => (head.id.clone(), next_revision(head)?, Some(head.revision)),
             None => {
                 let digest = hash_bytes(&serde_json::to_vec(&key)?);
@@ -178,21 +180,13 @@ pub(crate) fn commit(
     Ok(assertions)
 }
 
-fn commit_one(root: &Path, record: AssertionRecord) -> Result<AssertionRecord, EnrichError> {
-    append_batch(
-        root,
-        vec![LedgerRecord::Assertion(Box::new(record.clone()))],
-    )?;
-    Ok(record)
-}
-
 pub fn propose_assertion(
     root: &Path,
     proposal: AssertionProposal,
 ) -> Result<AssertionRecord, EnrichError> {
-    proposal.validate_provenance()?;
     let record = Archive::open(root)?.prepare(proposal)?;
-    commit_one(root, record)
+    commit(root, vec![record.clone()])?;
+    Ok(record)
 }
 
 pub fn review_assertion(
@@ -219,7 +213,8 @@ pub fn review_assertion(
         ReviewDecision::Confirm => AssertionState::Confirmed,
         ReviewDecision::Reject => AssertionState::Rejected,
     };
-    commit_one(root, record)
+    commit(root, vec![record.clone()])?;
+    Ok(record)
 }
 
 pub fn list_assertions(

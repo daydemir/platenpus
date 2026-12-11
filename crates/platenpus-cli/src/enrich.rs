@@ -43,13 +43,9 @@ pub(super) enum EnrichCommand {
         back_capture_id: RecordId,
         #[arg(long, value_name = "LITERAL")]
         text: LiteralText,
-        #[arg(long)]
-        model_id: NonBlankText,
-        #[arg(long, value_name = "SPDX")]
-        license: SpdxLicense,
         #[arg(long, value_parser = value_parser!(UnitInterval), default_value = "0")]
         confidence: UnitInterval,
-        #[arg(long, value_name = "caption|back_address", default_value = "caption")]
+        #[arg(long, value_enum, default_value = "caption")]
         kind: TranscriptionKind,
     },
     #[command(about = "Preview or apply a place to a set of items")]
@@ -82,14 +78,14 @@ pub(super) enum EnrichCommand {
         detections: PathBuf,
         #[arg(long)]
         model_id: NonBlankText,
-        #[arg(long, value_name = "SPDX")]
+        #[arg(long, value_enum)]
         license: SpdxLicense,
     },
     #[command(about = "Confirm or reject the current revision of an assertion")]
     Review {
         #[arg(long)]
         assertion_id: RecordId,
-        #[arg(long, value_name = "confirm|reject")]
+        #[arg(long, value_enum)]
         decision: ReviewDecision,
     },
     #[command(about = "List current assertion revisions")]
@@ -106,8 +102,6 @@ impl EnrichCommand {
                 item_id,
                 back_capture_id,
                 text,
-                model_id,
-                license,
                 confidence,
                 kind,
             } => emit(&transcribe_back(
@@ -121,7 +115,6 @@ impl EnrichCommand {
                     kind,
                     confidence,
                 },
-                &registered_model(model_id, license)?,
                 producer_version()?,
             )?),
             Self::ApplyPlace {
@@ -135,7 +128,6 @@ impl EnrichCommand {
                 preview,
             } => {
                 let preset = LocationPreset {
-                    id: label.clone(),
                     place_label: label,
                     lat,
                     lon,
