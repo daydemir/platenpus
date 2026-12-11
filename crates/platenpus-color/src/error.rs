@@ -25,6 +25,8 @@ pub enum ColorError {
     InvalidPrintCurve,
     #[error("multiple enabled operations of the same kind")]
     DuplicateOperation,
+    #[error("enabled operations must follow crosstalk, fade, then H&D print curve order")]
+    OperationOrder,
     #[error("ICC input transforms are not implemented")]
     UnsupportedIccTransform,
     #[error("the IR correlation floor must be positive")]
@@ -60,6 +62,7 @@ pub enum ColorErrorKind {
     ZeroSurvival,
     InvalidPrintCurve,
     DuplicateOperation,
+    OperationOrder,
     UnsupportedIccTransform,
     InvalidCorrelationFloor,
     InvalidProtectedRegion,
@@ -84,6 +87,7 @@ impl ColorError {
             Self::ZeroSurvival => ColorErrorKind::ZeroSurvival,
             Self::InvalidPrintCurve => ColorErrorKind::InvalidPrintCurve,
             Self::DuplicateOperation => ColorErrorKind::DuplicateOperation,
+            Self::OperationOrder => ColorErrorKind::OperationOrder,
             Self::UnsupportedIccTransform => ColorErrorKind::UnsupportedIccTransform,
             Self::InvalidCorrelationFloor => ColorErrorKind::InvalidCorrelationFloor,
             Self::InvalidProtectedRegion => ColorErrorKind::InvalidProtectedRegion,

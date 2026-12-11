@@ -41,6 +41,23 @@ pub enum FieldName {
     FilmStockNote,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AssertionKey {
+    pub logical_item_id: LogicalItemId,
+    pub field_name: FieldName,
+    pub subject: AssertionSubject,
+}
+
+impl AssertionKey {
+    pub fn new(item: &LogicalItemId, field_name: FieldName, subject: &AssertionSubject) -> Self {
+        Self {
+            logical_item_id: item.clone(),
+            field_name,
+            subject: subject.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSide {
@@ -88,8 +105,48 @@ pub enum AssertionValue {
         coordinate_space: CoordinateSpace,
     },
     Text {
-        text: NonBlankText,
+        text: LiteralText,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LiteralText(String);
+
+impl LiteralText {
+    pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ContractError::EmptyField(Field::Text));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for LiteralText {
+    type Error = ContractError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl std::str::FromStr for LiteralText {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl From<LiteralText> for String {
+    fn from(value: LiteralText) -> Self {
+        value.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,7 +154,7 @@ pub enum AssertionValue {
 pub struct Evidence {
     pub side: EvidenceSide,
     pub capture_id: RecordId,
-    pub literal_transcription: Option<NonBlankText>,
+    pub literal_transcription: Option<LiteralText>,
     pub region_px: Option<RectF64>,
     pub coordinate_space: CoordinateSpace,
 }
@@ -130,6 +187,10 @@ pub struct AssertionRecord {
 
 impl AssertionRecord {
     pub const SCHEMA: Contract = Contract::AssertionV1;
+
+    pub fn key(&self) -> AssertionKey {
+        AssertionKey::new(&self.logical_item_id, self.field_name, &self.subject)
+    }
 
     pub fn validate(&self) -> Result<(), ContractError> {
         self.schema_version.ensure(Self::SCHEMA)?;
@@ -243,7 +304,7 @@ mod tests {
 
     fn caption() -> AssertionValue {
         AssertionValue::Text {
-            text: text("Summer"),
+            text: LiteralText::new("Summer").expect("caption"),
         }
     }
 

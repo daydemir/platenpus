@@ -298,10 +298,10 @@ def scan_rust_gates() -> dict:
     sloc = 0
     comment_re = re.compile(r"(^|[^:])//|/\*")
     panic_re = re.compile(r"\.(unwrap|expect)\s*\(|panic!\s*\(")
-    escape_re = re.compile(r"#\[allow\(|#\[ignore\]|todo!\s*\(|unimplemented!\s*\(|\bunsafe\b|dbg!\s*\(")
+    escape_re = re.compile(r"#\[allow\(|#\[ignore\]|todo!\s*\(|unimplemented!\s*\(|unreachable!\s*\(|\bunsafe\b|dbg!\s*\(")
     for path in sorted(crates_dir.rglob("*.rs")):
         rel = str(path.relative_to(REPO_ROOT))
-        in_test_file = "/tests/" in rel
+        in_test_file = "tests" in path.relative_to(crates_dir).parts
         in_cfg_test = False
         for idx, line in enumerate(path.read_text().splitlines(), start=1):
             stripped = line.strip()
@@ -474,6 +474,10 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
     if stage >= Stage.COLOR_RESTORATION:
         for g in (Gate.OUTSIDE_MASK_IDENTITY, Gate.DETERMINISTIC_RENDER, Gate.UNVALIDATED_IR_DISABLED):
             gates[g.value] = test_gate("platenpus-color", "restoration", filter=g.value, exact=True)
+
+    if stage >= Stage.ENRICHMENT:
+        for g in (Gate.OFFLINE_ENRICHMENT, Gate.MODEL_LICENSES, Gate.NO_AUTO_CONFIRM):
+            gates[g.value] = test_gate("platenpus-enrich", "enrichment", filter=g.value, exact=True)
 
     for g in active_gates(stage):
         if g.value not in gates:

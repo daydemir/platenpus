@@ -5,6 +5,7 @@ members = [
     "crates/platenpus-core",
     "crates/platenpus-acquire",
     "crates/platenpus-color",
+    "crates/platenpus-enrich",
     "crates/platenpus-cli",
     "crates/platenpus-fixtures",
 ]
@@ -21,6 +22,7 @@ platenpus-contracts = { path = "crates/platenpus-contracts" }
 platenpus-core = { path = "crates/platenpus-core" }
 platenpus-acquire = { path = "crates/platenpus-acquire" }
 platenpus-color = { path = "crates/platenpus-color" }
+platenpus-enrich = { path = "crates/platenpus-enrich" }
 platenpus-fixtures = { path = "crates/platenpus-fixtures" }
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -1,7 +1,7 @@
 use platenpus_contracts::{
-    AssertionRecord, AssertionState, AssertionSubject, AssetDigestRef, AttemptId, DestinationKind,
-    FieldName, ItemRevisionRefs, LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId,
-    RelativeAssetPath, Revision, Sha256Digest, SideSelection,
+    AssertionKey, AssertionState, AssetDigestRef, AttemptId, DestinationKind, ItemRevisionRefs,
+    LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, Revision,
+    Sha256Digest, SideSelection,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,24 +138,11 @@ impl VerificationIssue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum AssertionSubjectKey {
-    Item,
-    Face(RecordId),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ExportKey {
     logical_item_id: LogicalItemId,
     destination: DestinationKind,
     target_id: NonBlankText,
     side_selection: SideSelection,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct AssertionKey {
-    item: LogicalItemId,
-    field: FieldName,
-    subject: AssertionSubjectKey,
 }
 
 #[derive(Default)]
@@ -182,7 +169,7 @@ fn keep_head<K: Ord, V>(
 #[derive(Default)]
 pub(crate) struct LogicalAudit {
     ids: BTreeSet<RecordId>,
-    assertion_ids: BTreeSet<RecordId>,
+    assertion_ids: BTreeMap<RecordId, (AssertionKey, Revision)>,
     capture_planes: BTreeMap<RecordId, BTreeMap<PlaneRole, BTreeSet<Sha256Digest>>>,
     capture_count: usize,
     evaluation_runs: usize,
@@ -211,7 +198,8 @@ impl LogicalAudit {
     pub(crate) fn observe(&mut self, record: &LedgerRecord) -> Vec<VerificationIssue> {
         let id = record.id().clone();
         let mut issues = Vec::new();
-        if !self.ids.insert(id.clone()) {
+        let new_id = self.ids.insert(id.clone());
+        if !new_id && !matches!(record, LedgerRecord::Assertion(_)) {
             issues.push(VerificationIssue::new(id.clone(), IssueKind::DuplicateId));
         }
         match record {
@@ -257,11 +245,20 @@ impl LogicalAudit {
             }
             LedgerRecord::Assertion(assertion) => {
                 let item = assertion.logical_item_id.clone();
-                let key = AssertionKey {
-                    item: item.clone(),
-                    field: assertion.field_name,
-                    subject: assertion_subject(assertion),
-                };
+                let key = assertion.key();
+                if !new_id
+                    && !self
+                        .assertion_ids
+                        .get(&id)
+                        .is_some_and(|(previous_key, previous)| {
+                            previous_key == &key
+                                && assertion.superseded_revision == Some(*previous)
+                                && self.assertions.get(&key).and_then(|trace| trace.last())
+                                    == Some(previous)
+                        })
+                {
+                    issues.push(VerificationIssue::new(id.clone(), IssueKind::DuplicateId));
+                }
                 if let Some(previous) = assertion.superseded_revision
                     && !self.revises(&key, previous)
                 {
@@ -283,7 +280,8 @@ impl LogicalAudit {
                         .iter()
                         .map(|conflict| (assertion.id.clone(), conflict.clone())),
                 );
-                self.assertion_ids.insert(assertion.id.clone());
+                self.assertion_ids
+                    .insert(id.clone(), (key.clone(), assertion.revision));
                 self.items.insert(item);
                 keep_head(
                     &mut self.heads.assertions,
@@ -446,13 +444,13 @@ impl LogicalAudit {
     fn assertion_revision(&self, item: &LogicalItemId, revision: &Revision) -> bool {
         self.assertions
             .iter()
-            .any(|(key, trace)| &key.item == item && trace.contains(revision))
+            .any(|(key, trace)| &key.logical_item_id == item && trace.contains(revision))
     }
 
     fn dangling_conflicts(&self) -> Vec<VerificationIssue> {
         self.conflicts
             .iter()
-            .filter(|(id, conflict)| conflict == id || !self.assertion_ids.contains(conflict))
+            .filter(|(id, conflict)| conflict == id || !self.assertion_ids.contains_key(conflict))
             .map(|(id, conflict)| {
                 VerificationIssue::new(
                     id.clone(),
@@ -526,15 +524,6 @@ fn tally<K: Ord + Copy>(keys: impl Iterator<Item = K>) -> BTreeMap<K, usize> {
         *found.entry(key).or_insert(0) += 1;
     }
     found
-}
-
-fn assertion_subject(record: &AssertionRecord) -> AssertionSubjectKey {
-    match &record.subject {
-        AssertionSubject::FaceRegion { subject_key } => {
-            AssertionSubjectKey::Face(subject_key.clone())
-        }
-        AssertionSubject::Item {} => AssertionSubjectKey::Item,
-    }
 }
 
 pub(crate) fn ledger_missing() -> VerificationReport {

@@ -244,6 +244,20 @@ fn archive_scan(
     ir: &Ir16Image,
     transfer_function: TransferFunction,
 ) -> LogicalItemId {
+    archive_scan_with_ir(
+        root,
+        rgb,
+        encode_ir_master(ir.clone()).expect("raw IR"),
+        transfer_function,
+    )
+}
+
+fn archive_scan_with_ir(
+    root: &Path,
+    rgb: &Rgb16Image,
+    ir_bytes: Vec<u8>,
+    transfer_function: TransferFunction,
+) -> LogicalItemId {
     init(root).expect("init");
     let template = measured_capture();
     let capture_id = RecordId::new("cap_render").expect("capture");
@@ -252,7 +266,7 @@ fn archive_scan(
         HardwareIngestRequest {
             bytes: encode_master(rgb, WorkingSpace::LinearSrgb).expect("raw RGB"),
             ir_plane: Some(HardwareIrPlane {
-                bytes: encode_ir_master(ir.clone()).expect("raw IR"),
+                bytes: ir_bytes,
                 original_filename: NonBlankText::new("ir.tiff").expect("name"),
             }),
             original_filename: NonBlankText::new("rgb.tiff").expect("name"),
@@ -831,6 +845,72 @@ fn render_rejects_invalid_geometry_and_protection_without_sealing() {
 }
 
 #[test]
+fn render_rejects_a_non_grayscale_ir_payload() {
+    let root = tempfile::tempdir().expect("root");
+    let (rgb, _) = scan(0, 0);
+    let ir_bytes = encode_master(&rgb, WorkingSpace::LinearSrgb).expect("RGB encoded as IR");
+    let item = archive_scan_with_ir(root.path(), &rgb, ir_bytes, TransferFunction::Linear);
+    assert_eq!(
+        render_item(root.path(), request(item, Polarity::Positive))
+            .expect_err("color IR payload")
+            .kind(),
+        ColorErrorKind::InvalidIrPlane
+    );
+    assert_eq!(
+        platenpus_core::entries(root.path()).expect("ledger").len(),
+        3
+    );
+}
+
+#[test]
+fn render_rejects_mismatched_rgb_and_ir_dimensions() {
+    let root = tempfile::tempdir().expect("root");
+    let (rgb, _) = scan(0, 0);
+    let ir = Ir16Image::new(WIDTH - 1, HEIGHT);
+    let item = archive_scan(root.path(), &rgb, &ir, TransferFunction::Linear);
+    assert_eq!(
+        render_item(root.path(), request(item, Polarity::Positive))
+            .expect_err("mismatched dimensions")
+            .kind(),
+        ColorErrorKind::InvalidDimensions
+    );
+    assert_eq!(
+        platenpus_core::entries(root.path()).expect("ledger").len(),
+        3
+    );
+}
+
+#[test]
+fn render_rejects_an_affine_warp_outside_the_source() {
+    let root = tempfile::tempdir().expect("root");
+    let (rgb, ir) = scan(0, 0);
+    let item = archive_scan(root.path(), &rgb, &ir, TransferFunction::Linear);
+    let mut geometry = geometry_heads(root.path(), &RecordId::new("cap_render").expect("capture"))
+        .expect("heads")
+        .remove(0);
+    geometry.supersedes = Some(geometry.id.clone());
+    geometry.id = RecordId::new("geo_render_r3").expect("id");
+    geometry.revision = Revision::new(3).expect("revision");
+    geometry
+        .front_region
+        .as_mut()
+        .expect("front")
+        .source_to_canonical_3x3 =
+        Matrix3x3::new([1., 0., -f64::from(WIDTH), 0., 1., 0., 0., 0., 1.]).expect("translation");
+    append(root.path(), LedgerRecord::Geometry(Box::new(geometry)), &[]).expect("geometry");
+    assert_eq!(
+        render_item(root.path(), request(item, Polarity::Positive))
+            .expect_err("out-of-bounds warp")
+            .kind(),
+        ColorErrorKind::InvalidGeometry
+    );
+    assert_eq!(
+        platenpus_core::entries(root.path()).expect("ledger").len(),
+        4
+    );
+}
+
+#[test]
 fn invalid_operation_models_fail_before_processing_pixels() {
     let image = Rgb16Image::new(0, 0);
     let positive = stock_physics(Polarity::Positive, StockMedium::C41, [1.; 3]);
@@ -889,13 +969,28 @@ fn invalid_operation_models_fail_before_processing_pixels() {
         ),
         (
             &positive,
-            vec![fade.clone(), fade],
+            vec![fade.clone(), fade.clone()],
             ColorErrorKind::DuplicateOperation,
         ),
         (
             &positive,
-            vec![crosstalk.clone(), crosstalk],
+            vec![crosstalk.clone(), crosstalk.clone()],
             ColorErrorKind::DuplicateOperation,
+        ),
+        (
+            &positive,
+            vec![fade.clone(), crosstalk.clone()],
+            ColorErrorKind::OperationOrder,
+        ),
+        (
+            &negative,
+            vec![curve(0., 2.5, true), fade],
+            ColorErrorKind::OperationOrder,
+        ),
+        (
+            &negative,
+            vec![curve(0., 2.5, true), crosstalk],
+            ColorErrorKind::OperationOrder,
         ),
         (
             &positive,

@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use clap::{ArgGroup, Parser, Subcommand, value_parser};
+mod enrich;
+
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_acquire::{
     AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ErrorKind as AcquisitionErrorKind,
     EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter, ScannerBackend, SplitOptions,
@@ -10,15 +12,16 @@ use platenpus_color::{
     ColorError, ColorErrorKind, FilmPhysicsInput, IrOptions, RenderRequest, render_item,
 };
 use platenpus_contracts::{
-    BatchId, BitDepth, BoundsPx, FlipModel, LogicalItemId, Matrix3x3, MediaSource, NonBlankText,
-    NonNegativeFinite, OpenUnitInterval, PhysicalSide, Polarity, PositiveFinite, ProducerVersion,
-    RecordId, RequestedSettings, Sha256Digest, StockMedium, TransferFunction, UnitInterval,
-    WorkingSpace, relative_optical_density,
+    BatchId, BitDepth, BoundsPx, Finite, FlipModel, LogicalItemId, Matrix3x3, MediaSource,
+    NonBlankText, NonNegativeFinite, OpenUnitInterval, PhysicalSide, Polarity, PositiveFinite,
+    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, StockMedium, TransferFunction,
+    UnitInterval, WorkingSpace, relative_optical_density,
 };
 use platenpus_core::{
     Attachment, CoreError, ErrorDetail, IngestRequest, LedgerRecord, SidecarDir, append, entries,
     ingest_file, init, repair_manifest, status, verify,
 };
+use platenpus_enrich::{EnrichError, EnrichErrorKind};
 use serde::Serialize;
 use std::io::Write;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -34,6 +37,7 @@ enum ErrorKind {
     Core(platenpus_core::ErrorKind),
     Acquire(AcquireErrorKind),
     Color(ColorErrorKind),
+    Enrich(EnrichErrorKind),
     Cli(CliErrorKind),
 }
 
@@ -148,6 +152,8 @@ enum Command {
         #[arg(long)]
         max_passes: Option<NonZeroUsize>,
     },
+    #[command(about = "Enrich archive metadata offline", subcommand)]
+    Enrich(enrich::EnrichCommand),
     #[command(about = "Restore one item and seal a render revision")]
     Render {
         #[arg(long, value_parser = value_parser!(LogicalItemId))]
@@ -158,8 +164,16 @@ enum Command {
         stock: StockMedium,
         #[arg(long, value_enum)]
         polarity: Polarity,
-        #[arg(long, value_parser = input_transfer, value_name = "linear|srgb|gamma22", help = "Declare the transfer function of an unmeasured file ingest")]
-        input_transfer: Option<TransferFunction>,
+        #[arg(
+            long,
+            value_enum,
+            help = "Declare the transfer function of an unmeasured file ingest"
+        )]
+        input_transfer: Option<DeclaredTransfer>,
+        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
+        hd_toe: Option<Finite>,
+        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
+        hd_shoulder: Option<Finite>,
         #[arg(long, value_name = "M00,M01,M02,M10,M11,M12,M20,M21,M22", value_parser = crosstalk_matrix, allow_hyphen_values = true)]
         crosstalk_3x3: Option<Matrix3x3>,
         #[arg(long, value_name = "R,G,B", value_parser = csv_array::<OpenUnitInterval, 3>, help = "Linear film base, otherwise estimated from the brightest percent of the item")]
@@ -299,12 +313,20 @@ fn master_destination(root: &Path, path: &Path) -> Result<PathBuf, CliError> {
     }
 }
 
-fn input_transfer(text: &str) -> Result<TransferFunction, String> {
-    match text {
-        "linear" => Ok(TransferFunction::Linear),
-        "srgb" => Ok(TransferFunction::Srgb),
-        "gamma22" => Ok(TransferFunction::Gamma22),
-        _ => Err("expected linear, srgb or gamma22".to_owned()),
+#[derive(Clone, Copy, ValueEnum)]
+enum DeclaredTransfer {
+    Linear,
+    Srgb,
+    Gamma22,
+}
+
+impl From<DeclaredTransfer> for TransferFunction {
+    fn from(value: DeclaredTransfer) -> Self {
+        match value {
+            DeclaredTransfer::Linear => Self::Linear,
+            DeclaredTransfer::Srgb => Self::Srgb,
+            DeclaredTransfer::Gamma22 => Self::Gamma22,
+        }
     }
 }
 
@@ -346,6 +368,8 @@ enum CliError {
     Acquire(#[from] AcquireError),
     #[error(transparent)]
     Color(#[from] ColorError),
+    #[error(transparent)]
+    Enrich(#[from] EnrichError),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
     #[error("{0}")]
@@ -379,7 +403,9 @@ impl ErrorOutput<'_> {
 impl CliError {
     fn output(&self) -> ErrorOutput<'_> {
         match self {
-            Self::Core(error) | Self::Color(ColorError::Core(error)) => ErrorOutput {
+            Self::Core(error)
+            | Self::Color(ColorError::Core(error))
+            | Self::Enrich(EnrichError::Core(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
@@ -404,6 +430,9 @@ impl CliError {
             }
             Self::Color(error) => {
                 ErrorOutput::new(ErrorKind::Color(error.kind()), error.to_string())
+            }
+            Self::Enrich(error) => {
+                ErrorOutput::new(ErrorKind::Enrich(error.kind()), error.to_string())
             }
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKind::Cli(CliErrorKind::VerificationFailed),
@@ -541,12 +570,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
             )?;
             emit(&status(root)?)
         }
+        Command::Enrich(command) => command.run(root),
         Command::Render {
             item_id,
             working_space,
             stock,
             polarity,
             input_transfer,
+            hd_toe,
+            hd_shoulder,
             crosstalk_3x3,
             film_base_rgb,
             fade_survival_rgb,
@@ -560,13 +592,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .transpose()?;
             let film_physics =
                 FilmPhysicsInput::from_parameters(polarity, stock, film_base_rgb, crosstalk_3x3)?;
-            let operations = film_physics.render_operations(fade_survival_rgb)?;
+            let operations = film_physics.render_operations_with_curve(
+                fade_survival_rgb,
+                hd_toe,
+                hd_shoulder,
+            )?;
             let report = render_item(
                 root,
                 RenderRequest {
                     logical_item_id: item_id,
                     working_space,
-                    input_transfer,
+                    input_transfer: input_transfer.map(Into::into),
                     film_physics,
                     operations,
                     user_protected_regions_px: protected_regions,

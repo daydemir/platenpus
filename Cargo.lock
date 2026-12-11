@@ -404,6 +404,7 @@ dependencies = [
  "platenpus-color",
  "platenpus-contracts",
  "platenpus-core",
+ "platenpus-enrich",
  "platenpus-fixtures",
  "serde",
  "serde_json",
@@ -445,6 +446,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "platenpus-enrich"
+version = "0.1.0"
+dependencies = [
+ "platenpus-contracts",
+ "platenpus-core",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

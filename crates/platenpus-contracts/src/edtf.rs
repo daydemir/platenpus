@@ -12,6 +12,7 @@ pub enum EdtfPrecision {
     Decade,
     CircaYear,
     CircaMonth,
+    Interval,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -64,53 +65,102 @@ fn day_valid(year: u16, month: u8, day: u8) -> bool {
     day >= 1 && day <= max
 }
 
+fn unqualified(value: &str) -> &str {
+    value.strip_suffix(['?', '~', '%']).unwrap_or(value)
+}
+
+fn date_precision(value: &str) -> Result<EdtfPrecision, ContractError> {
+    let date = unqualified(value);
+    let approximate = value.ends_with(['~', '%']);
+    if let Some(decade) = date.strip_suffix('X') {
+        fixed_digits(decade, 3)?;
+        return Ok(EdtfPrecision::Decade);
+    }
+    let (year, rest) = match date.split_once('-') {
+        Some((_, "")) => return Err(invalid(value)),
+        Some(parts) => parts,
+        None => (date, ""),
+    };
+    let year = fixed_digits(year, 4)?;
+    match rest {
+        "" if approximate => Ok(EdtfPrecision::CircaYear),
+        "" => Ok(EdtfPrecision::Year),
+        season if season.len() == 2 && season.starts_with('2') => {
+            season_code(season)?;
+            Ok(EdtfPrecision::Season)
+        }
+        month if month.len() == 2 => {
+            month_no(month)?;
+            Ok(if approximate {
+                EdtfPrecision::CircaMonth
+            } else {
+                EdtfPrecision::Month
+            })
+        }
+        day => {
+            let (month, day) = day.split_once('-').ok_or_else(|| invalid(value))?;
+            let month = month_no(month)?;
+            let day = fixed_digits(day, 2)? as u8;
+            if !day_valid(year, month, day) {
+                return Err(invalid(value));
+            }
+            Ok(EdtfPrecision::Day)
+        }
+    }
+}
+
+fn endpoint(value: &str, latest: bool) -> Result<Option<(u16, u8, u8)>, ContractError> {
+    if value == ".." || value.is_empty() {
+        return Ok(None);
+    }
+    let precision = date_precision(value)?;
+    let date = unqualified(value);
+    let year = if let Some(decade) = date.strip_suffix('X') {
+        fixed_digits(decade, 3)? * 10 + if latest { 9 } else { 0 }
+    } else {
+        fixed_digits(date.get(..4).ok_or_else(|| invalid(value))?, 4)?
+    };
+    let month = match precision {
+        EdtfPrecision::Month | EdtfPrecision::CircaMonth | EdtfPrecision::Day => {
+            month_no(date.get(5..7).ok_or_else(|| invalid(value))?)?
+        }
+        _ => {
+            if latest {
+                12
+            } else {
+                1
+            }
+        }
+    };
+    let day = match precision {
+        EdtfPrecision::Day => fixed_digits(date.get(8..).ok_or_else(|| invalid(value))?, 2)? as u8,
+        _ => {
+            if latest {
+                31
+            } else {
+                1
+            }
+        }
+    };
+    Ok(Some((year, month, day)))
+}
+
 impl EdtfDate {
     pub fn parse(text: impl AsRef<str>) -> Result<Self, ContractError> {
-        let literal = text.as_ref().to_owned();
-        let value = literal.as_str();
-        let build = |precision| Self {
-            literal: literal.clone(),
+        let value = text.as_ref();
+        let precision = if let Some((start, end)) = value.split_once('/') {
+            match (endpoint(start, false)?, endpoint(end, true)?) {
+                (None, None) => return Err(invalid(value)),
+                (Some(start), Some(end)) if start > end => return Err(invalid(value)),
+                _ => EdtfPrecision::Interval,
+            }
+        } else {
+            date_precision(value)?
+        };
+        Ok(Self {
+            literal: value.to_owned(),
             precision,
-        };
-        if let Some(rest) = value.strip_suffix('X') {
-            fixed_digits(rest, 3)?;
-            return Ok(build(EdtfPrecision::Decade));
-        }
-        if let Some(rest) = value.strip_suffix('~') {
-            let Some((year, month)) = rest.split_once('-') else {
-                fixed_digits(rest, 4)?;
-                return Ok(build(EdtfPrecision::CircaYear));
-            };
-            fixed_digits(year, 4)?;
-            month_no(month)?;
-            return Ok(build(EdtfPrecision::CircaMonth));
-        }
-        let (year, rest) = match value.split_once('-') {
-            Some((_, "")) => return Err(invalid(value)),
-            Some((year, rest)) => (year, rest),
-            None => (value, ""),
-        };
-        let year = fixed_digits(year, 4)?;
-        match rest {
-            "" => Ok(build(EdtfPrecision::Year)),
-            season if season.len() == 2 && season.starts_with('2') => {
-                season_code(season)?;
-                Ok(build(EdtfPrecision::Season))
-            }
-            month if month.len() == 2 => {
-                month_no(month)?;
-                Ok(build(EdtfPrecision::Month))
-            }
-            day => {
-                let (month, day) = day.split_once('-').ok_or_else(|| invalid(value))?;
-                let month = month_no(month)?;
-                let day = fixed_digits(day, 2)? as u8;
-                if !day_valid(year, month, day) {
-                    return Err(invalid(value));
-                }
-                Ok(build(EdtfPrecision::Day))
-            }
-        }
+        })
     }
 
     pub fn as_str(&self) -> &str {

@@ -2035,6 +2035,14 @@ fn render_negative_file_requires_explicit_linear_transfer_and_applies_density_mo
         overridden["record"]["operations"][0]["op"],
         "crosstalk_unmix"
     );
+    let mut custom_curve = args.clone();
+    custom_curve.extend(["--hd-toe", "0.1", "--hd-shoulder", "1.8"]);
+    let curved = workspace.value(&custom_curve);
+    assert_eq!(curved["record"]["operations"][1]["toe"], 0.1);
+    assert_eq!(curved["record"]["operations"][1]["shoulder"], 1.8);
+    assert_ne!(curved["master_rgb_sha256"], identity["master_rgb_sha256"]);
+    args.extend(["--hd-toe", "3"]);
+    workspace.fails_with(&args, "invalid_print_curve");
     workspace.assert_ok();
 }
 
@@ -2090,5 +2098,154 @@ fn render_positive_file_requires_transfer_declaration_and_decodes_the_declared_c
             assert!(sample.abs_diff(value) <= 1, "{transfer}: {sample}");
         }
     }
+    workspace.assert_ok();
+}
+
+#[test]
+fn enrich_transcribe_list_review_and_verify() {
+    let workspace = Workspace::new("enrich");
+    workspace.init();
+    let front = b"front";
+    let back = b"back";
+    workspace.ingest("front.tiff", front, "cap_front");
+    let source = workspace.scan("incoming", "back.tiff", back);
+    workspace.value(&[
+        "ingest",
+        "--source",
+        &source,
+        "--capture-id",
+        "cap_back",
+        "--batch-id",
+        "batch_it",
+        "--side",
+        "back",
+    ]);
+    let geometry = record_value(&geometry_record(
+        "geo_enrich",
+        1,
+        "item_enrich",
+        Fact::new("cap_front", &digest_of(front)),
+        Some(Fact::new("cap_back", &digest_of(back))),
+    ));
+    let path = workspace.record("geometry.json", &geometry);
+    workspace.value(&["append", "--record", &path]);
+
+    let literal = "July 1986? Bodrum - Ali & Deniz";
+    let result = workspace.value(&[
+        "enrich",
+        "transcribe-back",
+        "--archive",
+        workspace.root.to_str().expect("archive"),
+        "--item-id",
+        "item_enrich",
+        "--back-capture-id",
+        "cap_back",
+        "--text",
+        literal,
+        "--model-id",
+        "local-back-ocr-v1",
+        "--license",
+        "Apache-2.0",
+        "--confidence",
+        "0.84",
+    ]);
+    assert_eq!(result.as_array().expect("results").len(), 2);
+    let list = workspace.value(&["enrich", "list", "--item-id", "item_enrich"]);
+    let list = list.as_array().expect("list");
+    assert_eq!(list.len(), 2);
+    for suggestion in list {
+        assert_eq!(suggestion["state"], "suggested");
+        assert_eq!(suggestion["evidence"]["literal_transcription"], literal);
+        assert_eq!(suggestion["provenance"]["confidence"], 0.84);
+    }
+    let date = list
+        .iter()
+        .find(|record| record["field_name"] == "exposure_date_edtf")
+        .expect("date");
+    assert_eq!(date["value"]["edtf"], "1986-07?");
+    let id = date["id"].as_str().expect("id");
+    let confirmed = workspace.value(&[
+        "enrich",
+        "review",
+        "--assertion-id",
+        id,
+        "--decision",
+        "confirm",
+    ]);
+    assert_eq!(confirmed["id"], id);
+    assert_eq!(confirmed["state"], "confirmed");
+    assert_eq!(confirmed["revision"], 2);
+    assert_eq!(confirmed["superseded_revision"], 1);
+    assert_eq!(confirmed["provenance"]["asserted_by"], "user");
+
+    let preview = workspace.value(&[
+        "enrich",
+        "apply-place",
+        "--items",
+        "item_enrich",
+        "--label",
+        "Bodrum",
+        "--lat",
+        "37.03",
+        "--lon",
+        "27.43",
+        "--radius-m",
+        "250",
+        "--hierarchy",
+        "Türkiye,Muğla",
+        "--by",
+        "rule_inference",
+        "--preview",
+    ]);
+    assert_eq!(
+        preview["changes"][0]["proposed"]["field_name"],
+        "depicted_place"
+    );
+    assert_eq!(preview["changes"][0]["proposed"]["state"], "suggested");
+    assert_eq!(
+        workspace
+            .value(&["enrich", "list"])
+            .as_array()
+            .expect("heads")
+            .len(),
+        2
+    );
+
+    let detections = workspace.record(
+        "detections.json",
+        &json!([{
+            "subject_key": "face_enrich",
+            "logical_item_id": "item_enrich",
+            "capture_id": "cap_front",
+            "box_px": [0, 0, 4, 4],
+            "coordinate_space": "canonical_oriented",
+            "embedding": [1, 0, 0]
+        }]),
+    );
+    let people = workspace.value(&[
+        "enrich",
+        "cluster-faces",
+        "--detections",
+        &detections,
+        "--model-id",
+        "fal/AuraFace-v1",
+        "--license",
+        "Apache-2.0",
+    ]);
+    assert_eq!(people[0]["state"], "suggested");
+    assert_eq!(people[0]["provenance"]["asserted_by"], "face_cluster");
+    workspace.fails_with(
+        &[
+            "enrich",
+            "cluster-faces",
+            "--detections",
+            "absent.json",
+            "--model-id",
+            "insightface",
+            "--license",
+            "CC-BY-NC-4.0",
+        ],
+        "disallowed_model_license",
+    );
     workspace.assert_ok();
 }

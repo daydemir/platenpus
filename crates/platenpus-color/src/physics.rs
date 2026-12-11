@@ -74,6 +74,15 @@ impl FilmPhysicsInput {
         &self,
         survival: Option<[UnitInterval; 3]>,
     ) -> Result<Vec<Operation>, ColorError> {
+        self.render_operations_with_curve(survival, None, None)
+    }
+
+    pub fn render_operations_with_curve(
+        &self,
+        survival: Option<[UnitInterval; 3]>,
+        toe: Option<Finite>,
+        shoulder: Option<Finite>,
+    ) -> Result<Vec<Operation>, ColorError> {
         let matrix = match self {
             Self::Explicit(physics) => physics.crosstalk_3x3,
             Self::Estimate { crosstalk_3x3, .. } => *crosstalk_3x3,
@@ -94,12 +103,17 @@ impl FilmPhysicsInput {
             });
         }
         if self.polarity() == Polarity::Negative {
+            let toe = toe.unwrap_or(Finite::new(0.0)?);
+            let shoulder = shoulder.unwrap_or(Finite::new(2.5)?);
+            validate_curve(toe.get(), shoulder.get())?;
             operations.push(Operation::HdPrintCurve {
                 enabled: true,
-                toe: Finite::new(0.0)?,
-                shoulder: Finite::new(2.5)?,
+                toe,
+                shoulder,
                 model_or_algo_hash: NonBlankText::new(PRINT_MODEL)?,
             });
+        } else if toe.is_some() || shoulder.is_some() {
+            return Err(ColorError::UnsupportedPrintCurve);
         }
         Ok(operations)
     }
@@ -241,6 +255,9 @@ impl EnabledOperations {
                     if unmix {
                         return Err(ColorError::DuplicateOperation);
                     }
+                    if fade.is_some() || matches!(tone, Some(ToneModel::Negative { .. })) {
+                        return Err(ColorError::OperationOrder);
+                    }
                     unmix = true;
                 }
                 Operation::HdPrintCurve {
@@ -268,6 +285,9 @@ impl EnabledOperations {
                     survival_rgb,
                     ..
                 } => {
+                    if matches!(tone, Some(ToneModel::Negative { .. })) {
+                        return Err(ColorError::OperationOrder);
+                    }
                     let survival = survival_rgb.map(UnitInterval::get);
                     validate_survival(survival)?;
                     if fade.replace(survival).is_some() {

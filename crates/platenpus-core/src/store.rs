@@ -186,6 +186,12 @@ pub fn entries(root: &Path) -> Result<Vec<LedgerEntry>, CoreError> {
     checked(root).map(|(chain, _)| chain.entries().cloned().collect())
 }
 
+pub fn records(root: &Path) -> Result<Vec<LedgerRecord>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    checked(root).map(|(chain, _)| chain.records().into_iter().cloned().collect())
+}
+
 fn checked(root: &Path) -> Result<(Chain, LogicalAudit), CoreError> {
     let chain = read_chain(root)?;
     preflight(&chain)?;
@@ -376,9 +382,15 @@ fn settled(
     chain: &Chain,
     record: &LedgerRecord,
 ) -> Result<Option<SealedReceipt>, CoreError> {
-    let prior = chain
-        .decoded()
-        .find(|(_, _, existing)| existing.id() == record.id());
+    let prior = chain.decoded().find(|(_, _, existing)| {
+        existing.id() == record.id()
+            && match (existing, record) {
+                (LedgerRecord::Assertion(left), LedgerRecord::Assertion(right)) => {
+                    left.revision == right.revision
+                }
+                _ => true,
+            }
+    });
     let Some((sequence, entry, existing)) = prior else {
         return Ok(None);
     };

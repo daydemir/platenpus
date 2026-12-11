@@ -14,8 +14,8 @@ mod render;
 mod scalar;
 
 pub use assertion::{
-    AssertedBy, AssertionRecord, AssertionState, AssertionSubject, AssertionValue, Evidence,
-    EvidenceSide, FieldName, Provenance, SubjectKind,
+    AssertedBy, AssertionKey, AssertionRecord, AssertionState, AssertionSubject, AssertionValue,
+    Evidence, EvidenceSide, FieldName, LiteralText, Provenance, SubjectKind,
 };
 pub use capture::{
     AcquisitionKind, ActualSettings, AssetDigestRef, Backend, BitDepth, CaptureRecord,
