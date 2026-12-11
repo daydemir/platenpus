@@ -25,10 +25,10 @@ impl PairOptions {
     pub const DEFAULT: Self = Self {
         flip_model: FlipModel::Duplex,
         split: SplitOptions::DEFAULT,
-        max_match_cost: NonNegativeFinite::PAIR_MAX_MATCH_COST,
-        ambiguity_margin: NonNegativeFinite::PAIR_AMBIGUITY_MARGIN,
-        blank_std_threshold: NonNegativeFinite::PAIR_BLANK_STD_THRESHOLD,
-        blank_edge_threshold: NonNegativeFinite::PAIR_BLANK_EDGE_THRESHOLD,
+        max_match_cost: NonNegativeFinite::ratio::<3, 10>(),
+        ambiguity_margin: NonNegativeFinite::ratio::<3, 100>(),
+        blank_std_threshold: NonNegativeFinite::ratio::<4, 1>(),
+        blank_edge_threshold: NonNegativeFinite::ratio::<3, 1>(),
     };
 }
 
@@ -88,20 +88,25 @@ pub fn pair_captures(
         .iter()
         .filter_map(|record| record.front_region.as_ref().map(|region| (record, region)))
         .collect::<Vec<_>>();
-    let diagonal = (f64::from(front_image.width()).powi(2)
-        + f64::from(front_image.height()).powi(2))
-    .sqrt()
-    .max(1.0);
+    let diagonal = f64::from(back_image.width())
+        .hypot(f64::from(back_image.height()))
+        .max(1.0);
+    let scale_x = f64::from(back_image.width()) / f64::from(front_image.width());
+    let scale_y = f64::from(back_image.height()) / f64::from(front_image.height());
+    let project = |point| {
+        let [x, y] = mirror(
+            options.flip_model,
+            f64::from(front_image.width()),
+            f64::from(front_image.height()),
+            point,
+        );
+        [x * scale_x, y * scale_y]
+    };
     let costs = templates
         .iter()
         .map(|(_, region)| {
-            let mirrored = mirror(
-                options.flip_model,
-                f64::from(front_image.width()),
-                f64::from(front_image.height()),
-                polygon_centroid(&region.polygon_px),
-            );
-            let extent = front_extent(region);
+            let mirrored = project(polygon_centroid(&region.polygon_px));
+            let extent = front_extent(region) * (scale_x * scale_y).sqrt();
             detected
                 .iter()
                 .map(|(_, candidate)| pair_cost(mirrored, extent, candidate, diagonal))
@@ -158,18 +163,7 @@ pub fn pair_captures(
                 let polygon = region
                     .polygon_px
                     .iter()
-                    .map(|point| {
-                        let [x, y] = mirror(
-                            options.flip_model,
-                            f64::from(front_image.width()),
-                            f64::from(front_image.height()),
-                            (*point).into(),
-                        );
-                        PointPx::try_from([
-                            x * f64::from(back_image.width()) / f64::from(front_image.width()),
-                            y * f64::from(back_image.height()) / f64::from(front_image.height()),
-                        ])
-                    })
+                    .map(|point| PointPx::try_from(project((*point).into())))
                     .collect::<Result<Vec<_>, _>>()?;
                 if is_blank(&back_image, &polygon, options) {
                     back_association.status = BackStatus::PairedBlank;

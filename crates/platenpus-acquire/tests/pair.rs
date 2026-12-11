@@ -104,17 +104,29 @@ fn run_pair_with_back(
     front: &[Print],
     back: &image::RgbImage,
 ) -> (PathBuf, PairReport) {
+    run_pair_images(
+        label,
+        &render_sheet(1400, 1000, front),
+        back,
+        &PairOptions {
+            flip_model,
+            ..PairOptions::default()
+        },
+    )
+}
+
+fn run_pair_images(
+    label: &str,
+    front: &image::RgbImage,
+    back: &image::RgbImage,
+    options: &PairOptions,
+) -> (PathBuf, PairReport) {
     let root = sandbox(label);
     init(&root).expect("init");
     let producer = ProducerVersion::new("test/1").expect("producer");
     let front_capture = RecordId::new("cap_front").expect("front");
     let back_capture = RecordId::new("cap_back").expect("back");
-    ingest(
-        &root,
-        "front.png",
-        &front_capture,
-        &render_sheet(1400, 1000, front),
-    );
+    ingest(&root, "front.png", &front_capture, front);
     ingest(&root, "back.png", &back_capture, back);
     split_capture(
         &root,
@@ -124,17 +136,8 @@ fn run_pair_with_back(
         &producer,
     )
     .expect("split");
-    let report = pair_captures(
-        &root,
-        &front_capture,
-        &back_capture,
-        &PairOptions {
-            flip_model,
-            ..PairOptions::default()
-        },
-        &producer,
-    )
-    .expect("pair");
+    let report =
+        pair_captures(&root, &front_capture, &back_capture, options, &producer).expect("pair");
     (root, report)
 }
 
@@ -444,5 +447,47 @@ fn unsegmented_nonblank_content_is_retained_as_a_projected_alternative() {
         alt.polygon_px.as_ref(),
         Some(&geometry.front_region.expect("front").polygon_px)
     );
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn mirrored_pairing_scales_centroids_and_extents_when_scan_dimensions_differ() {
+    let front = render_sheet(
+        1200,
+        900,
+        &[Print {
+            center: [200.0, 650.0],
+            size: [300.0, 220.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let sx = 1220.0 / 1200.0;
+    let sy = 910.0 / 900.0;
+    let back = render_sheet(
+        1220,
+        910,
+        &[Print {
+            center: [1000.0 * sx, 650.0 * sy],
+            size: [300.0 * sx, 220.0 * sy],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let (root, report) = run_pair_images(
+        "acquire-pair-scaled",
+        &front,
+        &back,
+        &PairOptions {
+            flip_model: FlipModel::SheetHorizontal,
+            max_match_cost: platenpus_contracts::NonNegativeFinite::new(0.005).expect("cost"),
+            ..PairOptions::default()
+        },
+    );
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedAuto);
+    assert_eq!(report.assignments[0].back_region_index, Some(0));
+    assert!(report.assignments[0].cost.expect("cost") < 0.005);
+    assert!(report.orphan_backs.is_empty());
     assert!(verify(&root, None).expect("verify").ok);
 }

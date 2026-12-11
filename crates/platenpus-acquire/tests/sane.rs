@@ -1,5 +1,5 @@
 use platenpus_acquire::{
-    AcquireError, ArchiveIntent, SaneAdapter, ScannerBackend, acquire_and_archive,
+    AcquireError, ArchiveIntent, CancelToken, SaneAdapter, ScannerBackend, acquire_and_archive,
 };
 use platenpus_contracts::{
     BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
@@ -8,7 +8,7 @@ use platenpus_contracts::{
 use platenpus_core::{LedgerRecord, entries, init, status, verify};
 use platenpus_fixtures::{built_binary, sandbox};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn settings(bit_depth: BitDepth) -> RequestedSettings {
     RequestedSettings {
@@ -202,4 +202,43 @@ fn virtual_sane_adf_duplex_archives_both_sides_in_order() {
         .collect::<Vec<_>>();
     assert_eq!(sides, [PhysicalSide::DuplexFront, PhysicalSide::DuplexBack]);
     assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn cancelling_a_stalled_helper_reaps_it_and_the_next_scan_succeeds() {
+    let heartbeat = sandbox("acquire-cancel-heartbeat").join("beats");
+    let adapter = build_adapter().with_arguments([format!("--stall-once={}", heartbeat.display())]);
+    let device = find_device(&adapter, "virtual");
+    let token = CancelToken::default();
+    let scan_adapter = adapter.clone();
+    let scan_device = device.clone();
+    let scan_token = token.clone();
+    let scan = std::thread::spawn(move || {
+        scan_adapter.scan_with_cancel(&scan_device, &settings(BitDepth::Bit16), &scan_token)
+    });
+    let started = Instant::now();
+    while !std::fs::metadata(&heartbeat).is_ok_and(|meta| meta.len() > 0) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "helper did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = Instant::now();
+    token.cancel();
+    assert!(matches!(
+        scan.join().expect("scan thread"),
+        Err(AcquireError::Cancelled)
+    ));
+    assert!(cancelled.elapsed() < Duration::from_secs(3));
+    let stopped = std::fs::metadata(&heartbeat).expect("heartbeat").len();
+    let scans = adapter
+        .scan(&device, &settings(BitDepth::Bit16))
+        .expect("recovery scan");
+    assert_eq!(scans.len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        std::fs::metadata(&heartbeat).expect("heartbeat").len(),
+        stopped
+    );
 }

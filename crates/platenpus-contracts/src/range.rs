@@ -100,16 +100,17 @@ bounded_f64_newtype!(
 );
 
 impl UnitInterval {
-    pub const SPLIT_MIN_FILL_RATIO: Self = Self(0.78);
+    pub const fn ratio<const NUMERATOR: u32, const DENOMINATOR: u32>() -> Self {
+        const { assert!(DENOMINATOR > 0 && NUMERATOR <= DENOMINATOR) };
+        Self(NUMERATOR as f64 / DENOMINATOR as f64)
+    }
 }
 
 impl NonNegativeFinite {
-    pub const SPLIT_FOREGROUND_THRESHOLD: Self = Self(8.0);
-    pub const SPLIT_BORDER_CONTRAST: Self = Self(12.0);
-    pub const PAIR_MAX_MATCH_COST: Self = Self(0.3);
-    pub const PAIR_AMBIGUITY_MARGIN: Self = Self(0.03);
-    pub const PAIR_BLANK_STD_THRESHOLD: Self = Self(4.0);
-    pub const PAIR_BLANK_EDGE_THRESHOLD: Self = Self(3.0);
+    pub const fn ratio<const NUMERATOR: u32, const DENOMINATOR: u32>() -> Self {
+        const { assert!(DENOMINATOR > 0) };
+        Self(NUMERATOR as f64 / DENOMINATOR as f64)
+    }
 }
 
 #[cfg(test)]

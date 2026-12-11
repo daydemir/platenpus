@@ -22,81 +22,18 @@ use std::process::ExitCode;
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 enum ErrorKind {
+    Core(platenpus_core::ErrorKind),
+    Acquire(AcquireErrorKind),
+    Cli(CliErrorKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliErrorKind {
     InvalidArguments,
     VerificationFailed,
-    NotInitialized,
-    AlreadyInitialized,
-    DirtyArchive,
-    LockMissing,
-    Archive,
-    Invariant,
-    Asset,
-    UnknownContract,
-    NonUtf8Path,
-    OffsetOutOfRange,
-    Contract,
-    Json,
-    Io,
-    CaptureNotFound,
-    PaddedBitDepth,
-    InsufficientBitDepth,
-    AmbiguousBitDepth,
-    MissingMeasuredDpi,
-    MissingGeometry,
-    FlatFieldMismatch,
-    BackendUnavailable,
-    ScannerTimeout,
-    UnsupportedRequest,
-    AcquireProtocol,
-    ImageDecode,
-    TransportIo,
-    HelperFailed,
-}
-
-impl From<platenpus_core::ErrorKind> for ErrorKind {
-    fn from(kind: platenpus_core::ErrorKind) -> Self {
-        match kind {
-            platenpus_core::ErrorKind::NotInitialized => Self::NotInitialized,
-            platenpus_core::ErrorKind::AlreadyInitialized => Self::AlreadyInitialized,
-            platenpus_core::ErrorKind::DirtyArchive => Self::DirtyArchive,
-            platenpus_core::ErrorKind::LockMissing => Self::LockMissing,
-            platenpus_core::ErrorKind::Archive => Self::Archive,
-            platenpus_core::ErrorKind::Invariant => Self::Invariant,
-            platenpus_core::ErrorKind::Asset => Self::Asset,
-            platenpus_core::ErrorKind::UnknownContract => Self::UnknownContract,
-            platenpus_core::ErrorKind::NonUtf8Path => Self::NonUtf8Path,
-            platenpus_core::ErrorKind::OffsetOutOfRange => Self::OffsetOutOfRange,
-            platenpus_core::ErrorKind::CaptureNotFound => Self::CaptureNotFound,
-            platenpus_core::ErrorKind::Contract => Self::Contract,
-            platenpus_core::ErrorKind::Json => Self::Json,
-            platenpus_core::ErrorKind::Io => Self::Io,
-        }
-    }
-}
-
-impl From<AcquireErrorKind> for ErrorKind {
-    fn from(kind: AcquireErrorKind) -> Self {
-        match kind {
-            AcquireErrorKind::PaddedBitDepth => Self::PaddedBitDepth,
-            AcquireErrorKind::InsufficientBitDepth => Self::InsufficientBitDepth,
-            AcquireErrorKind::MissingMeasuredDpi => Self::MissingMeasuredDpi,
-            AcquireErrorKind::BackendUnavailable => Self::BackendUnavailable,
-            AcquireErrorKind::ScannerTimeout => Self::ScannerTimeout,
-            AcquireErrorKind::UnsupportedRequest => Self::UnsupportedRequest,
-            AcquireErrorKind::MissingGeometry => Self::MissingGeometry,
-            AcquireErrorKind::FlatFieldMismatch => Self::FlatFieldMismatch,
-            AcquireErrorKind::AcquireProtocol => Self::AcquireProtocol,
-            AcquireErrorKind::ImageDecode => Self::ImageDecode,
-            AcquireErrorKind::TransportIo => Self::TransportIo,
-            AcquireErrorKind::HelperFailed => Self::HelperFailed,
-            AcquireErrorKind::Io => Self::Io,
-            AcquireErrorKind::Archive(kind) => Self::from(kind),
-            AcquireErrorKind::AmbiguousBitDepth => Self::AmbiguousBitDepth,
-            AcquireErrorKind::Contract => Self::Contract,
-        }
-    }
 }
 
 #[derive(Parser)]
@@ -194,7 +131,12 @@ enum Command {
         escl: Option<EsclEndpoint>,
         #[arg(long, value_name = "DEVICE")]
         sane_device: Option<NonBlankText>,
-        #[arg(long, value_name = "FILE", default_value = "scanimage")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            default_value = "scanimage",
+            conflicts_with = "escl"
+        )]
         sane_binary: PathBuf,
         #[arg(long, value_parser = value_parser!(BatchId))]
         batch_id: BatchId,
@@ -206,6 +148,8 @@ enum Command {
         bit_depth: BitDepth,
         #[arg(long, value_name = "SOURCE", value_enum, default_value = "platen")]
         media_source: MediaSource,
+        #[arg(long)]
+        request_ir: bool,
     },
     #[command(about = "Split a flatbed capture into item geometry records")]
     Split {
@@ -319,24 +263,26 @@ impl CliError {
     fn output(&self) -> ErrorOutput<'_> {
         match self {
             Self::Core(error) => ErrorOutput {
-                error_kind: ErrorKind::from(error.kind()),
+                error_kind: ErrorKind::Core(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
             },
-            Self::Acquire(acquire @ AcquireError::Core(error)) => ErrorOutput {
-                error_kind: ErrorKind::from(acquire.kind()),
+            Self::Acquire(AcquireError::Core(error)) => ErrorOutput {
+                error_kind: ErrorKind::Core(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
             },
             Self::Acquire(error) => {
-                ErrorOutput::new(ErrorKind::from(error.kind()), error.to_string())
+                ErrorOutput::new(ErrorKind::Acquire(error.kind()), error.to_string())
             }
-            Self::VerificationFailed(_) => {
-                ErrorOutput::new(ErrorKind::VerificationFailed, self.to_string())
-            }
-            Self::InvalidArguments(_) => {
-                ErrorOutput::new(ErrorKind::InvalidArguments, self.to_string())
-            }
+            Self::VerificationFailed(_) => ErrorOutput::new(
+                ErrorKind::Cli(CliErrorKind::VerificationFailed),
+                self.to_string(),
+            ),
+            Self::InvalidArguments(_) => ErrorOutput::new(
+                ErrorKind::Cli(CliErrorKind::InvalidArguments),
+                self.to_string(),
+            ),
         }
     }
 }
@@ -448,12 +394,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
             dpi,
             bit_depth,
             media_source,
+            request_ir,
         } => {
             let settings = RequestedSettings {
                 dpi,
                 bit_depth_per_channel: bit_depth,
                 media_source,
-                request_ir: false,
+                request_ir,
                 exposure_ev: None,
             };
             let backend = escl

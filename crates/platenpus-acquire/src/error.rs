@@ -55,7 +55,8 @@ pub enum ProtocolFault {
     EmptyScan,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AcquireErrorKind {
     PaddedBitDepth,
     InsufficientBitDepth,
@@ -63,6 +64,8 @@ pub enum AcquireErrorKind {
     MissingMeasuredDpi,
     BackendUnavailable,
     ScannerTimeout,
+    Cancelled,
+    OddDuplexPageCount,
     UnsupportedRequest,
     MissingGeometry,
     FlatFieldMismatch,
@@ -103,7 +106,7 @@ pub enum AcquireError {
         requested: BitDepth,
         effective: BitDepth,
     },
-    #[error("right-aligned samples cannot establish sixteen-bit precision")]
+    #[error("right-aligned samples cannot establish effective bit depth")]
     AmbiguousBitDepth,
     #[error("image omitted measured DPI metadata")]
     MissingMeasuredDpi,
@@ -111,6 +114,12 @@ pub enum AcquireError {
     UnsupportedBitDepth { requested: BitDepth },
     #[error("scanner does not advertise the {media_source:?} media source")]
     UnsupportedMediaSource { media_source: MediaSource },
+    #[error("scanner does not advertise TIFF or PNG for the requested media source")]
+    UnsupportedDocumentFormat,
+    #[error("duplex scan returned an odd number of pages ({pages})")]
+    OddDuplexPageCount { pages: usize },
+    #[error("scanner operation cancelled")]
+    Cancelled,
     #[error("infrared capture is not verified non-synthetic by this backend")]
     UnsupportedIr,
     #[error("scanner does not advertise {dpi} dpi; supported: {supported:?}")]
@@ -132,7 +141,7 @@ pub enum AcquireError {
     Protocol { fault: ProtocolFault },
     #[error("scanner helper failed: {detail}")]
     HelperFailed { detail: String },
-    #[error("scanner helper timed out after {millis} ms")]
+    #[error("scanner operation timed out after {millis} ms")]
     Timeout { millis: u64 },
     #[error("front capture {capture_id} has no geometry; run split first")]
     MissingGeometry { capture_id: RecordId },
@@ -184,6 +193,7 @@ impl AcquireError {
             Self::MissingMeasuredDpi => AcquireErrorKind::MissingMeasuredDpi,
             Self::UnsupportedBitDepth { .. }
             | Self::UnsupportedMediaSource { .. }
+            | Self::UnsupportedDocumentFormat
             | Self::UnsupportedIr
             | Self::UnsupportedResolution { .. }
             | Self::ResolutionOutOfRange { .. }
@@ -194,6 +204,8 @@ impl AcquireError {
             Self::Protocol { .. } => AcquireErrorKind::AcquireProtocol,
             Self::HelperFailed { .. } => AcquireErrorKind::HelperFailed,
             Self::Timeout { .. } => AcquireErrorKind::ScannerTimeout,
+            Self::Cancelled => AcquireErrorKind::Cancelled,
+            Self::OddDuplexPageCount { .. } => AcquireErrorKind::OddDuplexPageCount,
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
             Self::Core(error) => AcquireErrorKind::Archive(error.kind()),

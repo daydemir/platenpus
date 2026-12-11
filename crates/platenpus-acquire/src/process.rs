@@ -5,8 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::error::AcquireError;
+use crate::{CancelToken, error::AcquireError};
 
+#[cfg(unix)]
 const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
 
 pub(crate) struct ChildGuard {
@@ -27,16 +28,16 @@ impl ChildGuard {
 
     fn interrupt(&mut self) {
         #[cfg(unix)]
-        if let Some(child) = self.child.as_ref() {
-            let _ = Command::new("kill")
-                .arg("-INT")
-                .arg(child.id().to_string())
-                .status();
-        }
-        let deadline = Instant::now() + INTERRUPT_GRACE;
-        loop {
-            match self.child.as_mut() {
-                Some(child) => match child.try_wait() {
+        {
+            if let Some(child) = self.child.as_ref() {
+                let _ = Command::new("kill")
+                    .arg("-INT")
+                    .arg(child.id().to_string())
+                    .status();
+            }
+            let deadline = Instant::now() + INTERRUPT_GRACE;
+            while let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
                     Ok(Some(_)) => {
                         self.child.take();
                         return;
@@ -45,8 +46,7 @@ impl ChildGuard {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     _ => break,
-                },
-                None => return,
+                }
             }
         }
         self.reap();
@@ -70,7 +70,9 @@ pub(crate) fn run_helper(
     args: &[String],
     timeout: Duration,
     transport: Transport,
+    cancel: &CancelToken,
 ) -> Result<HelperOutput, AcquireError> {
+    cancel.check()?;
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -88,13 +90,13 @@ pub(crate) fn run_helper(
     let stdout_reader = std::thread::spawn(move || read_stream(stdout));
     let stderr_reader = std::thread::spawn(move || read_stream(stderr));
     let mut guard = ChildGuard::new(child);
-    let status = wait_with_deadline(&mut guard, timeout)?;
-    let out = joined(stdout_reader)?;
-    let err = joined(stderr_reader)?;
+    let status = wait_with_deadline(&mut guard, timeout, cancel);
+    let out = joined(stdout_reader);
+    let err = joined(stderr_reader);
     Ok(HelperOutput {
-        success: status,
-        stdout: out,
-        stderr: err,
+        success: status?,
+        stdout: out?,
+        stderr: err?,
     })
 }
 
@@ -114,9 +116,17 @@ fn joined(handle: JoinHandle<Result<Vec<u8>, AcquireError>>) -> Result<Vec<u8>, 
     })?
 }
 
-fn wait_with_deadline(guard: &mut ChildGuard, timeout: Duration) -> Result<bool, AcquireError> {
+fn wait_with_deadline(
+    guard: &mut ChildGuard,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<bool, AcquireError> {
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel.is_cancelled() {
+            guard.interrupt();
+            return Err(AcquireError::Cancelled);
+        }
         let poll = match guard.child.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(Some(status)) => Poll::Exited(status.success()),

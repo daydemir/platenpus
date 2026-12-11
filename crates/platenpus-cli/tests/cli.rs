@@ -1640,3 +1640,57 @@ fn acquire_scans_through_sane_and_rejects_padded_and_malformed_requests() {
         "invalid_arguments",
     );
 }
+
+#[test]
+fn acquire_refuses_ir_and_conflicting_backend_arguments() {
+    let workspace = Workspace::new("acquire-invalid");
+    workspace.init();
+    let args = [
+        "acquire",
+        "--escl",
+        "http://127.0.0.1:1",
+        "--batch-id",
+        "batch_ir",
+        "--side",
+        "front",
+        "--dpi",
+        "300",
+        "--bit-depth",
+        "16",
+    ];
+    let mut ir = args.to_vec();
+    ir.push("--request-ir");
+    let refusal = workspace.fails_with(&ir, "unsupported_request");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .expect("message")
+            .contains("infrared")
+    );
+    let mut conflict = args.to_vec();
+    conflict.extend(["--sane-binary", "scanimage"]);
+    workspace.fails_with(&conflict, "invalid_arguments");
+
+    let helper = platenpus_fixtures::built_binary("virtual-sane");
+    let helper = helper.to_str().expect("helper");
+    workspace.fails_with(
+        &[
+            "acquire",
+            "--sane-device",
+            "virtual",
+            "--sane-binary",
+            helper,
+            "--batch-id",
+            "batch_ir",
+            "--side",
+            "front",
+            "--dpi",
+            "300",
+            "--bit-depth",
+            "16",
+            "--request-ir",
+        ],
+        "unsupported_request",
+    );
+    assert_eq!(status(&workspace.root).expect("status").capture_count, 0);
+}

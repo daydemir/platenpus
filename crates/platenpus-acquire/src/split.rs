@@ -20,10 +20,10 @@ pub struct SplitOptions {
 
 impl SplitOptions {
     pub const DEFAULT: Self = Self {
-        foreground_threshold: NonNegativeFinite::SPLIT_FOREGROUND_THRESHOLD,
+        foreground_threshold: NonNegativeFinite::ratio::<8, 1>(),
         min_component_area_px: 400,
-        min_fill_ratio: UnitInterval::SPLIT_MIN_FILL_RATIO,
-        min_border_contrast: NonNegativeFinite::SPLIT_BORDER_CONTRAST,
+        min_fill_ratio: UnitInterval::ratio::<78, 100>(),
+        min_border_contrast: NonNegativeFinite::ratio::<12, 1>(),
     };
 }
 

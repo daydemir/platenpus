@@ -14,13 +14,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<String>) -> Result<(), String> {
+fn run(mut args: Vec<String>) -> Result<(), String> {
     if args
         .iter()
         .any(|arg| arg.starts_with("--formatted-device-list"))
     {
         return writeln!(std::io::stdout(), "{DEVICE_LINES}")
             .map_err(|source| format!("stdout failed: {source}"));
+    }
+    let stall = args.iter().position(|arg| arg.starts_with("--stall-once="));
+    if let Some(index) = stall {
+        let arg = args.remove(index);
+        let path = arg
+            .strip_prefix("--stall-once=")
+            .ok_or("missing stall path")?;
+        stall_once(path)?;
     }
     let scan = parse_scan(&args)?;
     if let Some(pattern) = &scan.batch {
@@ -40,6 +48,24 @@ fn run(args: Vec<String>) -> Result<(), String> {
     lock.write_all(&bytes)
         .and_then(|()| lock.flush())
         .map_err(|source| format!("stdout failed: {source}"))
+}
+
+fn stall_once(path: &str) -> Result<(), String> {
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    loop {
+        file.write_all(b".")
+            .and_then(|()| file.flush())
+            .map_err(|error| error.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 struct ScanRequest {

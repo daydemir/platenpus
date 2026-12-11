@@ -1,3 +1,5 @@
+pub mod escl_support;
+
 use platenpus_contracts::{
     BatchId, CaptureRecord, PhysicalSide, ProducerVersion, RecordId, Sha256Digest, UtcTimestamp,
 };

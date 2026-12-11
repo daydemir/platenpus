@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::bitdepth;
 use crate::error::{AcquireError, ProtocolFault};
 use crate::process::{failure_detail, run_helper};
-use crate::{HardwareScan, backend, requested_dpi};
+use crate::{CancelToken, HardwareScan, backend, requested_dpi};
 
 const BACKEND_NAME: &str = "platenpus-sane";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -59,7 +59,13 @@ impl SaneAdapter {
     pub fn list_devices(&self) -> Result<Vec<SaneDevice>, AcquireError> {
         let mut arguments = vec!["--formatted-device-list=%d|%v|%m|%t%n".to_owned()];
         arguments.extend(self.arguments.iter().cloned());
-        let output = run_helper(&self.binary, &arguments, self.timeout, Transport::Sane)?;
+        let output = run_helper(
+            &self.binary,
+            &arguments,
+            self.timeout,
+            Transport::Sane,
+            &CancelToken::default(),
+        )?;
         if !output.success {
             return Err(AcquireError::helper_failed(failure_detail(&output)));
         }
@@ -77,6 +83,16 @@ impl SaneAdapter {
         device: &SaneDevice,
         settings: &RequestedSettings,
     ) -> Result<Vec<HardwareScan>, AcquireError> {
+        self.scan_with_cancel(device, settings, &CancelToken::default())
+    }
+
+    pub fn scan_with_cancel(
+        &self,
+        device: &SaneDevice,
+        settings: &RequestedSettings,
+        cancel: &CancelToken,
+    ) -> Result<Vec<HardwareScan>, AcquireError> {
+        cancel.check()?;
         if settings.request_ir {
             return Err(AcquireError::UnsupportedIr);
         }
@@ -111,7 +127,14 @@ impl SaneAdapter {
         } else {
             None
         };
-        let output = run_helper(&self.binary, &arguments, self.timeout, Transport::Sane)?;
+        let output = run_helper(
+            &self.binary,
+            &arguments,
+            self.timeout,
+            Transport::Sane,
+            cancel,
+        )?;
+        cancel.check()?;
         if !output.success {
             return Err(AcquireError::helper_failed(failure_detail(&output)));
         }
@@ -125,9 +148,10 @@ impl SaneAdapter {
         }
         let device = device.device()?;
         let backend = backend(BACKEND_NAME)?;
-        pages
+        let scans = pages
             .into_iter()
             .map(|bytes| {
+                cancel.check()?;
                 let inspection = bitdepth::inspect_bytes(&bytes)?;
                 HardwareScan::measured(
                     device.clone(),
@@ -138,7 +162,9 @@ impl SaneAdapter {
                     bytes,
                 )
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        cancel.check()?;
+        Ok(scans)
     }
 }
 

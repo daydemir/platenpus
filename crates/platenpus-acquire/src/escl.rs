@@ -5,13 +5,14 @@ use platenpus_contracts::{
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bitdepth;
 use crate::error::{AcquireError, EndpointFault, ProtocolFault};
-use crate::{HardwareScan, backend, requested_dpi};
+use crate::{CancelToken, HardwareScan, backend, requested_dpi};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKEND_NAME: &str = "platenpus-escl";
 
@@ -149,11 +150,27 @@ impl EsclColorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EsclDocumentFormat {
+    Tiff,
+    Png,
+}
+
+impl EsclDocumentFormat {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Tiff => "image/tiff",
+            Self::Png => "image/png",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCapabilities {
     pub source: MediaSource,
     pub resolutions_dpi: Vec<u32>,
     pub color_modes: Vec<EsclColorMode>,
+    pub document_formats: Vec<EsclDocumentFormat>,
     pub max_width_300ths: u32,
     pub max_height_300ths: u32,
 }
@@ -190,12 +207,20 @@ impl ScannerCapabilities {
 }
 
 pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities, AcquireError> {
+    probe_capabilities_with_cancel(endpoint, &CancelToken::default())
+}
+
+fn probe_capabilities_with_cancel(
+    endpoint: &EsclEndpoint,
+    cancel: &CancelToken,
+) -> Result<ScannerCapabilities, AcquireError> {
     let response = request(
         endpoint,
         "GET",
         &endpoint.path("/eSCL/ScannerCapabilities"),
         None,
         CONTROL_TIMEOUT,
+        cancel,
     )?;
     if response.status != 200 {
         return Err(AcquireError::protocol(ProtocolFault::CapabilitiesStatus(
@@ -209,7 +234,15 @@ pub fn scan_job(
     endpoint: &EsclEndpoint,
     settings: &RequestedSettings,
 ) -> Result<Vec<HardwareScan>, AcquireError> {
-    scan_job_with_timeout(endpoint, settings, SCAN_TIMEOUT)
+    scan_job_with_cancel(endpoint, settings, &CancelToken::default())
+}
+
+pub fn scan_job_with_cancel(
+    endpoint: &EsclEndpoint,
+    settings: &RequestedSettings,
+    cancel: &CancelToken,
+) -> Result<Vec<HardwareScan>, AcquireError> {
+    scan_job_with_timeout_and_cancel(endpoint, settings, SCAN_TIMEOUT, cancel)
 }
 
 pub fn scan_job_with_timeout(
@@ -217,6 +250,16 @@ pub fn scan_job_with_timeout(
     settings: &RequestedSettings,
     scan_timeout: Duration,
 ) -> Result<Vec<HardwareScan>, AcquireError> {
+    scan_job_with_timeout_and_cancel(endpoint, settings, scan_timeout, &CancelToken::default())
+}
+
+fn scan_job_with_timeout_and_cancel(
+    endpoint: &EsclEndpoint,
+    settings: &RequestedSettings,
+    scan_timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<Vec<HardwareScan>, AcquireError> {
+    cancel.check()?;
     if settings.request_ir {
         return Err(AcquireError::UnsupportedIr);
     }
@@ -228,7 +271,7 @@ pub fn scan_job_with_timeout(
             requested: settings.bit_depth_per_channel,
         });
     }
-    let capabilities = probe_capabilities(endpoint)?;
+    let capabilities = probe_capabilities_with_cancel(endpoint, cancel)?;
     let source_capabilities =
         capabilities
             .source(settings.media_source)
@@ -246,13 +289,20 @@ pub fn scan_job_with_timeout(
             supported: source_capabilities.resolutions_dpi.clone(),
         });
     }
-    let body = scan_settings(settings, dpi, mode, source_capabilities);
+    let format = source_capabilities
+        .document_formats
+        .first()
+        .copied()
+        .ok_or(AcquireError::UnsupportedDocumentFormat)?;
+    let body = scan_settings(settings, dpi, mode, format, source_capabilities);
+    cancel.check()?;
     let created = request(
         endpoint,
         "POST",
         &endpoint.path("/eSCL/ScanJobs"),
         Some(("text/xml", body.as_bytes())),
         CONTROL_TIMEOUT,
+        &CancelToken::default(),
     )?;
     if !matches!(created.status, 200 | 201) {
         return Err(AcquireError::protocol(ProtocolFault::ScanJobsStatus(
@@ -264,6 +314,7 @@ pub fn scan_job_with_timeout(
         .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingLocation))?;
     let job_path = job_path(endpoint, &location);
     let guard = EsclJobGuard::new(endpoint, job_path.clone());
+    cancel.check()?;
     let device = capabilities.device()?;
     let backend = backend(BACKEND_NAME)?;
     let mut scans = Vec::new();
@@ -274,6 +325,7 @@ pub fn scan_job_with_timeout(
             &format!("{job_path}/NextDocument"),
             None,
             scan_timeout,
+            cancel,
         )?;
         if document.status == 404 {
             break;
@@ -300,6 +352,7 @@ pub fn scan_job_with_timeout(
         }
     }
     drop(guard);
+    cancel.check()?;
     if scans.is_empty() {
         return Err(AcquireError::protocol(ProtocolFault::EmptyScan));
     }
@@ -341,6 +394,7 @@ impl Drop for EsclJobGuard<'_> {
             &self.location,
             None,
             CONTROL_TIMEOUT,
+            &CancelToken::default(),
         );
     }
 }
@@ -349,6 +403,7 @@ fn scan_settings(
     settings: &RequestedSettings,
     dpi: u32,
     mode: EsclColorMode,
+    format: EsclDocumentFormat,
     capabilities: &SourceCapabilities,
 ) -> String {
     let duplex = match settings.media_source {
@@ -367,7 +422,8 @@ fn scan_settings(
             "</pwg:ScanRegion></pwg:ScanRegions>",
             "<scan:Intent>Document</scan:Intent>",
             "<pwg:InputSource>{source}</pwg:InputSource>",
-            "<scan:DocumentFormatExt>image/tiff</scan:DocumentFormatExt>",
+            "<pwg:DocumentFormat>{format}</pwg:DocumentFormat>",
+            "<scan:DocumentFormatExt>{format}</scan:DocumentFormatExt>",
             "<scan:XResolution>{dpi}</scan:XResolution>",
             "<scan:YResolution>{dpi}</scan:YResolution>",
             "<scan:ColorMode>{mode}</scan:ColorMode>",
@@ -380,6 +436,7 @@ fn scan_settings(
         height = capabilities.max_height_300ths,
         source = escl_input_source(settings.media_source),
         mode = mode.token(),
+        format = format.token(),
         duplex = duplex,
     )
 }
@@ -406,50 +463,59 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError
     })
 }
 
-const SOURCE_BLOCKS: [(&str, MediaSource); 4] = [
-    ("PlatenInputCaps", MediaSource::Platen),
-    ("AdfSimplexInputCaps", MediaSource::AdfSimplex),
-    ("AdfDuplexInputCaps", MediaSource::AdfDuplex),
-    ("FilmInputCaps", MediaSource::TpuNegative),
+const SOURCE_BLOCKS: [(&str, &[MediaSource]); 4] = [
+    ("PlatenInputCaps", &[MediaSource::Platen]),
+    ("AdfSimplexInputCaps", &[MediaSource::AdfSimplex]),
+    ("AdfDuplexInputCaps", &[MediaSource::AdfDuplex]),
+    (
+        "FilmInputCaps",
+        &[MediaSource::TpuNegative, MediaSource::TpuPositive],
+    ),
 ];
 
 fn parse_sources(xml: &str) -> Result<Vec<SourceCapabilities>, AcquireError> {
     let mut sources = Vec::new();
-    for (tag, fallback) in SOURCE_BLOCKS {
+    for (tag, media_sources) in SOURCE_BLOCKS {
         for block in element_contents(xml, tag) {
-            let declared = first_text(block, &["InputSource"])
-                .and_then(|text| media_sources(text.trim()).first().copied());
-            let base = SourceCapabilities {
-                source: declared.unwrap_or(fallback),
-                resolutions_dpi: resolutions(block),
-                color_modes: color_modes(block),
-                max_width_300ths: dimension(
-                    block,
-                    &["MaxWidth", "MaxImageWidth"],
-                    ProtocolFault::MissingMaxWidth,
-                )?,
-                max_height_300ths: dimension(
-                    block,
-                    &["MaxHeight", "MaxImageHeight"],
-                    ProtocolFault::MissingMaxHeight,
-                )?,
-            };
-            match (declared.is_none(), tag) {
-                (true, "FilmInputCaps") => {
-                    for source in [MediaSource::TpuNegative, MediaSource::TpuPositive] {
-                        sources.push(SourceCapabilities {
-                            source,
-                            ..base.clone()
-                        });
-                    }
-                }
-                _ => sources.push(base),
+            let resolutions_dpi = resolutions(block);
+            let color_modes = color_modes(block);
+            let document_formats = document_formats(block);
+            let max_width_300ths = dimension(
+                block,
+                &["MaxWidth", "MaxImageWidth"],
+                ProtocolFault::MissingMaxWidth,
+            )?;
+            let max_height_300ths = dimension(
+                block,
+                &["MaxHeight", "MaxImageHeight"],
+                ProtocolFault::MissingMaxHeight,
+            )?;
+            for &source in media_sources {
+                sources.push(SourceCapabilities {
+                    source,
+                    resolutions_dpi: resolutions_dpi.clone(),
+                    color_modes: color_modes.clone(),
+                    document_formats: document_formats.clone(),
+                    max_width_300ths,
+                    max_height_300ths,
+                });
             }
         }
     }
     sources.sort_by_key(|caps| caps.source);
     sources.dedup_by_key(|caps| caps.source);
     Ok(sources)
+}
+
+fn document_formats(xml: &str) -> Vec<EsclDocumentFormat> {
+    let advertised = texts(xml, "DocumentFormat")
+        .into_iter()
+        .chain(texts(xml, "DocumentFormatExt"))
+        .collect::<Vec<_>>();
+    [EsclDocumentFormat::Tiff, EsclDocumentFormat::Png]
+        .into_iter()
+        .filter(|format| advertised.iter().any(|value| value == format.token()))
+        .collect()
 }
 
 fn resolutions(xml: &str) -> Vec<u32> {
@@ -480,16 +546,6 @@ fn dimension(xml: &str, tags: &[&str], fault: ProtocolFault) -> Result<u32, Acqu
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
         .ok_or_else(|| AcquireError::protocol(fault))
-}
-
-fn media_sources(token: &str) -> &'static [MediaSource] {
-    match token {
-        "Platen" => &[MediaSource::Platen],
-        "Feeder" | "ADFSimplex" => &[MediaSource::AdfSimplex],
-        "ADFDuplex" => &[MediaSource::AdfDuplex],
-        "Film" => &[MediaSource::TpuNegative, MediaSource::TpuPositive],
-        _ => &[],
-    }
 }
 
 fn texts(xml: &str, tag: &str) -> Vec<String> {
@@ -599,7 +655,9 @@ fn request(
     target: &str,
     body: Option<(&str, &[u8])>,
     timeout: Duration,
+    cancel: &CancelToken,
 ) -> Result<HttpResponse, AcquireError> {
+    cancel.check()?;
     let authority = endpoint.authority();
     let address = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
@@ -609,7 +667,7 @@ fn request(
     let mut stream = TcpStream::connect_timeout(&address, timeout)
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     stream
-        .set_read_timeout(Some(timeout))
+        .set_read_timeout(Some(timeout.min(CANCEL_POLL)))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     let content = body.map(|(_, bytes)| bytes);
@@ -631,9 +689,29 @@ fn request(
         .and_then(|()| stream.flush())
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|source| AcquireError::transport(authority.clone(), source))?;
+    let mut buffer = [0; 16 * 1024];
+    let started = Instant::now();
+    loop {
+        cancel.check()?;
+        if started.elapsed() >= timeout {
+            return Err(AcquireError::Timeout {
+                millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => raw.extend_from_slice(&buffer[..count]),
+            Err(source)
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(source) => return Err(AcquireError::transport(authority, source)),
+        }
+    }
+    cancel.check()?;
     parse_response(raw)
 }
 

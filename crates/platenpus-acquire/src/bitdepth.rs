@@ -1,4 +1,4 @@
-use image::ImageDecoder;
+use image::{ImageDecoder, ImageFormat};
 use platenpus_contracts::{
     BitDepth, ChannelOrder, ContainerBitDepth, DimensionsPx, ExifOrientation, PositiveFinite,
 };
@@ -16,6 +16,8 @@ pub struct MeasuredDpi {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImageInspection {
+    #[serde(skip)]
+    format: ImageFormat,
     dimensions: DimensionsPx,
     container_bit_depth: ContainerBitDepth,
     effective_bit_depth: BitDepth,
@@ -27,6 +29,10 @@ pub struct ImageInspection {
 }
 
 impl ImageInspection {
+    pub const fn format(&self) -> ImageFormat {
+        self.format
+    }
+
     pub const fn dimensions(&self) -> DimensionsPx {
         self.dimensions
     }
@@ -66,12 +72,12 @@ pub fn inspect_file(path: &Path) -> Result<ImageInspection, AcquireError> {
 }
 
 pub fn inspect_bytes(bytes: &[u8]) -> Result<ImageInspection, AcquireError> {
+    let format = image::guess_format(bytes)?;
     let mut decoder =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::guess_format(bytes)?)
-            .into_decoder()?;
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_decoder()?;
     let orientation = ExifOrientation::try_from(decoder.orientation()?.to_exif())?;
     let decoded = image::DynamicImage::from_decoder(decoder)?;
-    let mut inspection = inspect_dynamic(&decoded, orientation)?;
+    let mut inspection = inspect_dynamic(&decoded, orientation, format)?;
     inspection.dpi = image_dpi(bytes);
     Ok(inspection)
 }
@@ -85,14 +91,10 @@ fn image_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
 }
 
 fn measured_dpi(x: f64, y: f64) -> Option<MeasuredDpi> {
-    if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 {
-        Some(MeasuredDpi {
-            x: PositiveFinite::new(x).ok()?,
-            y: PositiveFinite::new(y).ok()?,
-        })
-    } else {
-        None
-    }
+    Some(MeasuredDpi {
+        x: PositiveFinite::new(x).ok()?,
+        y: PositiveFinite::new(y).ok()?,
+    })
 }
 
 fn png_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
@@ -131,13 +133,7 @@ fn tiff_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
             false => u16::from_be_bytes([value[0], value[1]]),
         })
     };
-    let read_u32 = |offset: usize| -> Option<u32> {
-        let value = bytes.get(offset..offset + 4)?;
-        Some(match little {
-            true => u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
-            false => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
-        })
-    };
+    let read_u32 = |offset| tiff_u32(bytes, offset, little);
     let ifd = read_u32(4)? as usize;
     let entries = read_u16(ifd)? as usize;
     let mut x_resolution = None;
@@ -163,16 +159,18 @@ fn tiff_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
     measured_dpi(x_resolution? * scale, y_resolution? * scale)
 }
 
+fn tiff_u32(bytes: &[u8], offset: usize, little: bool) -> Option<u32> {
+    let value = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(value)
+    } else {
+        u32::from_be_bytes(value)
+    })
+}
+
 fn rational(bytes: &[u8], offset: usize, little: bool) -> Option<f64> {
-    let read = |start: usize| -> Option<u32> {
-        let value = bytes.get(start..start + 4)?;
-        Some(match little {
-            true => u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
-            false => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
-        })
-    };
-    let numerator = read(offset)?;
-    let denominator = read(offset + 4)?;
+    let numerator = tiff_u32(bytes, offset, little)?;
+    let denominator = tiff_u32(bytes, offset.checked_add(4)?, little)?;
     match denominator {
         0 => None,
         _ => Some(f64::from(numerator) / f64::from(denominator)),
@@ -250,6 +248,7 @@ fn float_sample(value: f32) -> u16 {
 fn inspect_dynamic(
     decoded: &image::DynamicImage,
     orientation: ExifOrientation,
+    format: ImageFormat,
 ) -> Result<ImageInspection, AcquireError> {
     let (view, channel_order, has_alpha) = sample_view(decoded)?;
     let width = NonZeroU32::new(decoded.width()).ok_or(AcquireError::EmptyImage)?;
@@ -257,6 +256,7 @@ fn inspect_dynamic(
     let container = view.container();
     let (effective_bit_depth, padded_bit_depth, ambiguous_right_aligned) = quantized(view);
     Ok(ImageInspection {
+        format,
         dimensions: DimensionsPx {
             width,
             height,

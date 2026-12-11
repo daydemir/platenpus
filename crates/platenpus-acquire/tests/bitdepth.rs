@@ -82,7 +82,7 @@ fn dark_true_16_bit_samples_are_not_mistaken_for_eight_bit_data() {
     let bytes = png_with_dpi(&encode(&dark_16bit(), ImageFormat::Png), 300);
     assert_true16(&inspect_bytes(&bytes).expect("inspect"));
     assert!(
-        measured(bytes)
+        measured(bytes, BitDepth::Bit16)
             .expect("measured")
             .actual()
             .effective_bit_depth_verified
@@ -137,7 +137,7 @@ fn left_aligned_twelve_bit_samples_report_twelve_bits() {
     assert!(inspection.padded_bit_depth());
 }
 
-fn measured(bytes: Vec<u8>) -> Result<HardwareScan, AcquireError> {
+fn measured(bytes: Vec<u8>, requested_depth: BitDepth) -> Result<HardwareScan, AcquireError> {
     let inspection = inspect_bytes(&bytes)?;
     HardwareScan::measured(
         Device {
@@ -152,7 +152,7 @@ fn measured(bytes: Vec<u8>) -> Result<HardwareScan, AcquireError> {
         },
         &RequestedSettings {
             dpi: PositiveFinite::new(300.0)?,
-            bit_depth_per_channel: BitDepth::Bit16,
+            bit_depth_per_channel: requested_depth,
             media_source: MediaSource::Platen,
             request_ir: false,
             exposure_ev: None,
@@ -171,10 +171,12 @@ fn right_aligned_twelve_bit_samples_are_ambiguous() {
     assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
     assert!(!inspection.padded_bit_depth());
     assert!(inspection.is_ambiguous_right_aligned());
-    assert!(matches!(
-        measured(bytes),
-        Err(AcquireError::AmbiguousBitDepth)
-    ));
+    for depth in [BitDepth::Bit8, BitDepth::Bit12, BitDepth::Bit16] {
+        assert!(matches!(
+            measured(bytes.clone(), depth),
+            Err(AcquireError::AmbiguousBitDepth)
+        ));
+    }
 }
 
 #[test]

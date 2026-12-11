@@ -12,8 +12,8 @@ pub mod watch;
 pub use bitdepth::{ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
 pub use error::{AcquireError, AcquireErrorKind, EndpointFault, ProtocolFault};
 pub use escl::{
-    EsclColorMode, EsclEndpoint, ScannerCapabilities, SourceCapabilities, parse_capabilities,
-    probe_capabilities,
+    EsclColorMode, EsclDocumentFormat, EsclEndpoint, ScannerCapabilities, SourceCapabilities,
+    parse_capabilities, probe_capabilities,
 };
 pub use pair::{PairAssignment, PairOptions, PairReport, pair_captures};
 pub use sane::{SaneAdapter, SaneDevice};
@@ -26,13 +26,38 @@ pub use watch::{
 };
 
 use platenpus_contracts::{
-    ActualSettings, Backend, BatchId, BitDepth, Device, MediaSource, NonBlankText, PhysicalSide,
+    ActualSettings, Backend, BatchId, Device, MediaSource, NonBlankText, PhysicalSide,
     ProducerVersion, RecordId, RequestedSettings, Sha256Digest, TransferFunction,
 };
 use platenpus_core::{HardwareIngestRequest, SealedReceipt, ingest_hardware_capture};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), AcquireError> {
+        if self.is_cancelled() {
+            Err(AcquireError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareScan {
@@ -54,6 +79,9 @@ impl HardwareScan {
         inspection: ImageInspection,
         bytes: Vec<u8>,
     ) -> Result<Self, AcquireError> {
+        if inspection.is_ambiguous_right_aligned() {
+            return Err(AcquireError::AmbiguousBitDepth);
+        }
         if inspection.padded_bit_depth() {
             return Err(AcquireError::PaddedBitDepth {
                 container: inspection.container_bit_depth(),
@@ -61,9 +89,6 @@ impl HardwareScan {
             });
         }
         let requested_depth = requested.bit_depth_per_channel;
-        if requested_depth == BitDepth::Bit16 && inspection.is_ambiguous_right_aligned() {
-            return Err(AcquireError::AmbiguousBitDepth);
-        }
         if inspection.effective_bit_depth() < requested_depth {
             return Err(AcquireError::InsufficientBitDepth {
                 requested: requested_depth,
@@ -75,7 +100,7 @@ impl HardwareScan {
             dpi_x: dpi.x,
             dpi_y: dpi.y,
             bit_depth_per_channel: inspection.effective_bit_depth(),
-            effective_bit_depth_verified: !inspection.is_ambiguous_right_aligned(),
+            effective_bit_depth_verified: true,
             ir_verified_non_synthetic: false,
         };
         Ok(Self {
@@ -145,9 +170,17 @@ pub enum ScannerBackend {
 
 impl ScannerBackend {
     pub fn scan(&self, settings: &RequestedSettings) -> Result<Vec<HardwareScan>, AcquireError> {
+        self.scan_with_cancel(settings, &CancelToken::default())
+    }
+
+    pub fn scan_with_cancel(
+        &self,
+        settings: &RequestedSettings,
+        cancel: &CancelToken,
+    ) -> Result<Vec<HardwareScan>, AcquireError> {
         match self {
-            Self::Escl(endpoint) => escl::scan_job(endpoint, settings),
-            Self::Sane { adapter, device } => adapter.scan(device, settings),
+            Self::Escl(endpoint) => escl::scan_job_with_cancel(endpoint, settings, cancel),
+            Self::Sane { adapter, device } => adapter.scan_with_cancel(device, settings, cancel),
         }
     }
 }
@@ -169,6 +202,13 @@ pub fn acquire_and_archive(
     scans: Vec<HardwareScan>,
     intent: ArchiveIntent,
 ) -> Result<AcquireReport, AcquireError> {
+    if !scans.len().is_multiple_of(2)
+        && scans
+            .iter()
+            .any(|scan| scan.requested.media_source == MediaSource::AdfDuplex)
+    {
+        return Err(AcquireError::OddDuplexPageCount { pages: scans.len() });
+    }
     let mut receipts = Vec::with_capacity(scans.len());
     for (index, scan) in scans.into_iter().enumerate() {
         let side = match scan.requested.media_source {
@@ -179,10 +219,28 @@ pub fn acquire_and_archive(
             _ => intent.side,
         };
         let digest = Sha256Digest::from_bytes(Sha256::digest(&scan.bytes).into());
-        let capture_id = RecordId::new(format!("cap_{}", digest.hex()))?;
+        let mut hasher = Sha256::new();
+        let side_tag = match side {
+            PhysicalSide::Front => "front",
+            PhysicalSide::Back => "back",
+            PhysicalSide::DuplexFront => "duplex_front",
+            PhysicalSide::DuplexBack => "duplex_back",
+            PhysicalSide::FilmStrip => "film_strip",
+            PhysicalSide::Unknown => "unknown",
+        };
+        hasher.update(format!("{}\0{side_tag}\0{index}\0", intent.batch_id));
+        hasher.update(&scan.bytes);
+        let capture_digest = Sha256Digest::from_bytes(hasher.finalize().into());
+        let capture_id = RecordId::new(format!("cap_{}", capture_digest.hex()))?;
+        let extension = match scan.inspection.format() {
+            image::ImageFormat::Tiff => "tif",
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpg",
+            _ => return Err(AcquireError::UnsupportedDocumentFormat),
+        };
         let request = HardwareIngestRequest {
             bytes: scan.bytes,
-            original_filename: NonBlankText::new(format!("{}.tif", digest.hex()))?,
+            original_filename: NonBlankText::new(format!("{}.{extension}", digest.hex()))?,
             capture_id,
             batch_id: intent.batch_id.clone(),
             side,
