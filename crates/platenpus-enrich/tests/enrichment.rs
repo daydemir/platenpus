@@ -135,16 +135,21 @@ impl Archive {
     }
 }
 
+#[cfg(windows)]
+fn set_readonly(path: &std::path::Path, readonly: bool) {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(readonly);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
 impl Drop for Archive {
     fn drop(&mut self) {
         #[cfg(windows)]
         if let Ok(raw) = std::fs::read_dir(self.0.join("archive").join("raw")) {
             for file in raw.flatten() {
-                if let Ok(metadata) = file.metadata() {
-                    let mut permissions = metadata.permissions();
-                    permissions.set_readonly(false);
-                    let _ = std::fs::set_permissions(file.path(), permissions);
-                }
+                set_readonly(&file.path(), false);
             }
         }
         let _ = std::fs::remove_dir_all(&self.0);
