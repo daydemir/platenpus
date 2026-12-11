@@ -1,7 +1,7 @@
 use image::Rgb;
 use platenpus_contracts::{
-    AcquisitionKind, BoundsPx, CaptureRecord, Correlation, Finite, IrBailoutReason, IrRegistration,
-    RepairSafety, StockMedium, UnitInterval, UserOverrideKind,
+    BoundsPx, CaptureRecord, ChannelPlane, Correlation, Finite, IrBailoutReason, IrRegistration,
+    PlaneRole, RepairSafety, StockMedium, UnitInterval, UserOverrideKind,
 };
 
 use crate::{ColorError, Ir16Image, Rgb16Image, digest};
@@ -83,6 +83,22 @@ fn bailout(reason: IrBailoutReason) -> Result<IrRegistration, ColorError> {
     })
 }
 
+pub(crate) fn verified_ir(capture: &CaptureRecord) -> Option<&ChannelPlane> {
+    if capture.acquisition_kind.measures_hardware()
+        && capture
+            .actual_settings
+            .as_ref()
+            .is_some_and(|settings| settings.ir_verified_non_synthetic)
+    {
+        capture
+            .channel_planes
+            .iter()
+            .find(|plane| plane.role == PlaneRole::Ir)
+    } else {
+        None
+    }
+}
+
 fn policy(
     capture: &CaptureRecord,
     stock: StockMedium,
@@ -91,17 +107,7 @@ fn policy(
     if stock == StockMedium::PrintReflective {
         return Some(IrBailoutReason::NoIrPlaneOnReflectivePrint);
     }
-    if ir.is_none()
-        || capture.acquisition_kind == AcquisitionKind::FileIngest
-        || !capture
-            .actual_settings
-            .as_ref()
-            .is_some_and(|settings| settings.ir_verified_non_synthetic)
-        || !capture
-            .channel_planes
-            .iter()
-            .any(|plane| plane.role == platenpus_contracts::PlaneRole::Ir)
-    {
+    if ir.is_none() || verified_ir(capture).is_none() {
         return Some(IrBailoutReason::IrPlaneSynthetic);
     }
     if matches!(stock, StockMedium::SilverBw | StockMedium::Kodachrome) {

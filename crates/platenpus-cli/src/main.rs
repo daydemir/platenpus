@@ -6,11 +6,13 @@ use platenpus_acquire::{
     EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter, ScannerBackend, SplitOptions,
     WatchOptions, ingest_folder, inspect_file, pair_captures, split_capture, watch_folder,
 };
-use platenpus_color::{ColorError, FilmPhysicsInput, IrOptions, RenderRequest, render_item};
+use platenpus_color::{
+    ColorError, ColorErrorKind, FilmPhysicsInput, IrOptions, RenderRequest, render_item,
+};
 use platenpus_contracts::{
-    BatchId, BitDepth, BoundsPx, Finite, FlipModel, LogicalItemId, MediaSource, NonBlankText,
-    NonNegativeFinite, OpenUnitInterval, Operation, PhysicalSide, Polarity, PositiveFinite,
-    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, StockMedium, UnitInterval,
+    BatchId, BitDepth, BoundsPx, FlipModel, LogicalItemId, Matrix3x3, MediaSource, NonBlankText,
+    NonNegativeFinite, OpenUnitInterval, PhysicalSide, Polarity, PositiveFinite, ProducerVersion,
+    RecordId, RequestedSettings, Sha256Digest, StockMedium, TransferFunction, UnitInterval,
     WorkingSpace, relative_optical_density,
 };
 use platenpus_core::{
@@ -31,6 +33,7 @@ const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_
 enum ErrorKind {
     Core(platenpus_core::ErrorKind),
     Acquire(AcquireErrorKind),
+    Color(ColorErrorKind),
     Cli(CliErrorKind),
 }
 
@@ -39,7 +42,6 @@ enum ErrorKind {
 enum CliErrorKind {
     InvalidArguments,
     VerificationFailed,
-    ColorRestorationFailed,
 }
 
 #[derive(Parser)]
@@ -156,6 +158,10 @@ enum Command {
         stock: StockMedium,
         #[arg(long, value_enum)]
         polarity: Polarity,
+        #[arg(long, value_parser = input_transfer, value_name = "linear|srgb|gamma22", help = "Declare the transfer function of an unmeasured file ingest")]
+        input_transfer: Option<TransferFunction>,
+        #[arg(long, value_name = "M00,M01,M02,M10,M11,M12,M20,M21,M22", value_parser = crosstalk_matrix, allow_hyphen_values = true)]
+        crosstalk_3x3: Option<Matrix3x3>,
         #[arg(long, value_name = "R,G,B", value_parser = csv_array::<OpenUnitInterval, 3>, help = "Linear film base, otherwise estimated from the brightest percent of the item")]
         film_base_rgb: Option<[OpenUnitInterval; 3]>,
         #[arg(long, value_name = "R,G,B", value_parser = csv_array::<UnitInterval, 3>)]
@@ -293,30 +299,17 @@ fn master_destination(root: &Path, path: &Path) -> Result<PathBuf, CliError> {
     }
 }
 
-fn render_operations(
-    polarity: Polarity,
-    survival: Option<[UnitInterval; 3]>,
-) -> Result<Vec<Operation>, CoreError> {
-    let mut operations = vec![Operation::CrosstalkUnmix {
-        enabled: true,
-        model_or_algo_hash: NonBlankText::new("platenpus-color/density-matrix-v1")?,
-    }];
-    if polarity == Polarity::Negative {
-        operations.push(Operation::HdPrintCurve {
-            enabled: true,
-            toe: Finite::new(0.0)?,
-            shoulder: Finite::new(2.5)?,
-            model_or_algo_hash: NonBlankText::new("platenpus-color/smoothstep-v1")?,
-        });
+fn input_transfer(text: &str) -> Result<TransferFunction, String> {
+    match text {
+        "linear" => Ok(TransferFunction::Linear),
+        "srgb" => Ok(TransferFunction::Srgb),
+        "gamma22" => Ok(TransferFunction::Gamma22),
+        _ => Err("expected linear, srgb or gamma22".to_owned()),
     }
-    if let Some(survival_rgb) = survival {
-        operations.push(Operation::BeerLambertFade {
-            enabled: true,
-            survival_rgb,
-            model_or_algo_hash: NonBlankText::new("platenpus-color/beer-lambert-v1")?,
-        });
-    }
-    Ok(operations)
+}
+
+fn crosstalk_matrix(text: &str) -> Result<Matrix3x3, String> {
+    Matrix3x3::new(csv_array::<f64, 9>(text)?).map_err(|error| error.to_string())
 }
 
 fn attachment(text: &str) -> Result<Attachment, String> {
@@ -409,10 +402,9 @@ impl CliError {
                 };
                 ErrorOutput::new(kind, error.to_string())
             }
-            Self::Color(_) => ErrorOutput::new(
-                ErrorKind::Cli(CliErrorKind::ColorRestorationFailed),
-                self.to_string(),
-            ),
+            Self::Color(error) => {
+                ErrorOutput::new(ErrorKind::Color(error.kind()), error.to_string())
+            }
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKind::Cli(CliErrorKind::VerificationFailed),
                 self.to_string(),
@@ -554,6 +546,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             working_space,
             stock,
             polarity,
+            input_transfer,
+            crosstalk_3x3,
             film_base_rgb,
             fade_survival_rgb,
             enable_ir,
@@ -564,17 +558,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .as_deref()
                 .map(|path| master_destination(root, path))
                 .transpose()?;
+            let film_physics =
+                FilmPhysicsInput::from_parameters(polarity, stock, film_base_rgb, crosstalk_3x3)?;
+            let operations = film_physics.render_operations(fade_survival_rgb)?;
             let report = render_item(
                 root,
                 RenderRequest {
                     logical_item_id: item_id,
                     working_space,
-                    film_physics: FilmPhysicsInput::from_parameters(
-                        polarity,
-                        stock,
-                        film_base_rgb,
-                    )?,
-                    operations: render_operations(polarity, fade_survival_rgb)?,
+                    input_transfer,
+                    film_physics,
+                    operations,
                     user_protected_regions_px: protected_regions,
                     ir_options: enable_ir.then(IrOptions::default),
                 },

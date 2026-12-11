@@ -1756,6 +1756,8 @@ fn watch_folder_and_render_split_item_end_to_end() {
         "print_reflective",
         "--polarity",
         "positive",
+        "--input-transfer",
+        "srgb",
         "--film-base-rgb",
         "1,1,1",
         "--fade-survival-rgb",
@@ -1825,10 +1827,12 @@ fn watch_folder_and_render_split_item_end_to_end() {
             "print_reflective",
             "--polarity",
             "positive",
+            "--input-transfer",
+            "srgb",
             "--fade-survival-rgb",
             "1,0,1",
         ],
-        "color_restoration_failed",
+        "zero_survival",
     );
     assert_eq!(before, std::fs::read(workspace.ledger()).expect("ledger"));
     let _ = std::fs::remove_dir_all(folder);
@@ -1868,6 +1872,8 @@ fn render_file_ingest_with_non_ir_payload_bails_out_without_touching_it() {
         "c41",
         "--polarity",
         "positive",
+        "--input-transfer",
+        "srgb",
         "--enable-ir",
     ]);
     let registration = &report["record"]["ir_registration"];
@@ -1879,5 +1885,210 @@ fn render_file_ingest_with_non_ir_payload_bails_out_without_touching_it() {
     );
     assert!(report["record"]["output_artifacts"]["master_ir_tiff_sha256"].is_null());
     assert!(report["repair_safety"]["actual_changed_mask_sha256"].is_null());
+    workspace.assert_ok();
+}
+
+#[test]
+fn render_negative_file_requires_explicit_linear_transfer_and_applies_density_models() {
+    use platenpus_color::{Rgb16Image, physics::encode_master};
+    use platenpus_contracts::WorkingSpace;
+
+    let workspace = Workspace::new("negative-render");
+    workspace.init();
+    let negative = Rgb16Image::from_fn(10, 10, |x, y| {
+        let value = 10000 + (x * 1900 + y * 1300) as u16;
+        image::Rgb([value, value - 1500, value - 3000])
+    });
+    let bytes = encode_master(&negative, WorkingSpace::LinearSrgb).expect("encode TIFF");
+    let capture = workspace.ingest("negative.tiff", &bytes, "cap_negative");
+    assert!(capture["record"]["transfer_function"].is_null());
+    let digest = digest_of(&bytes);
+    let mut geometry = record_value(&geometry_record(
+        "geom_negative",
+        1,
+        "item_negative",
+        Fact::new("cap_negative", &digest),
+        None,
+    ));
+    geometry["item_kind"] = json!("film_frame");
+    geometry["front_region"]["output_dimensions_px"] = json!({"width": 10, "height": 10});
+    let geometry_path = workspace.record("geometry.json", &geometry);
+    workspace.value(&["append", "--record", &geometry_path]);
+    let before = std::fs::read(workspace.ledger()).expect("ledger");
+    let mut args = vec![
+        "render",
+        "--item-id",
+        "item_negative",
+        "--stock",
+        "c41",
+        "--polarity",
+        "negative",
+        "--film-base-rgb",
+        "0.9,0.8,0.7",
+        "--fade-survival-rgb",
+        "0.5,0.8,1",
+    ];
+    workspace.fails_with(&args, "nonlinear_negative");
+    for (declaration, error) in [
+        ("srgb", "nonlinear_negative"),
+        ("gamma22", "nonlinear_negative"),
+        ("unknown", "invalid_arguments"),
+    ] {
+        let mut invalid = args.clone();
+        invalid.extend(["--input-transfer", declaration]);
+        workspace.fails_with(&invalid, error);
+    }
+    assert_eq!(
+        before,
+        std::fs::read(workspace.ledger()).expect("unchanged ledger")
+    );
+    assert_eq!(workspace.staged_count(), 0);
+
+    let master = workspace.root.join("negative-master.tiff");
+    let mut default_args = args.clone();
+    default_args.extend([
+        "--input-transfer",
+        "linear",
+        "--master-out",
+        master.to_str().expect("master"),
+    ]);
+    let report = workspace.value(&default_args);
+    let expected_matrix = [1.08, -0.06, -0.02, -0.04, 1.07, -0.03, -0.02, -0.05, 1.07];
+    assert_eq!(
+        report["record"]["film_physics"]["crosstalk_3x3"],
+        json!(expected_matrix)
+    );
+    let operations = report["record"]["operations"]
+        .as_array()
+        .expect("operations");
+    assert_eq!(operations.len(), 3);
+    for name in ["crosstalk_unmix", "beer_lambert_fade", "hd_print_curve"] {
+        assert!(
+            operations
+                .iter()
+                .any(|op| op["op"] == name && op["enabled"] == true)
+        );
+    }
+    let master_bytes = std::fs::read(&master).expect("master bytes");
+    assert_eq!(
+        report["master_rgb_sha256"],
+        digest_of(&master_bytes).as_str()
+    );
+    let decoded = image::load_from_memory(&master_bytes)
+        .expect("master TIFF")
+        .into_rgb16();
+    for (source, actual) in negative.pixels().zip(decoded.pixels()) {
+        let density: [f64; 3] = std::array::from_fn(|ch| {
+            -(f64::from(source.0[ch]) / 65535.0 / [0.9, 0.8, 0.7][ch]).log10()
+        });
+        let expected: [u16; 3] = std::array::from_fn(|row| {
+            let unmixed: f64 = (0..3)
+                .map(|col| expected_matrix[row * 3 + col] * density[col])
+                .sum();
+            let position = (unmixed / [0.5, 0.8, 1.0][row] / 2.5).clamp(0., 1.);
+            (65535. * position * position * (3. - 2. * position)).round() as u16
+        });
+        assert_eq!(actual.0, expected);
+    }
+    let preview_bytes =
+        std::fs::read(report["preview_path"].as_str().expect("preview")).expect("preview bytes");
+    assert_eq!(
+        report["record"]["output_artifacts"]["preview_srgb_sha256"],
+        digest_of(&preview_bytes).as_str()
+    );
+    assert_eq!(
+        image::load_from_memory(&preview_bytes)
+            .expect("preview PNG")
+            .into_rgb8()
+            .dimensions(),
+        (10, 10)
+    );
+    args.extend([
+        "--input-transfer",
+        "linear",
+        "--crosstalk-3x3",
+        "1,0,0,0,1,0,0,0,1",
+    ]);
+    let identity = workspace.value(&args);
+    assert_eq!(
+        identity["record"]["film_physics"]["crosstalk_3x3"],
+        json!([1., 0., 0., 0., 1., 0., 0., 0., 1.])
+    );
+    assert_eq!(
+        identity["record"]["operations"]
+            .as_array()
+            .expect("operations")
+            .len(),
+        2
+    );
+    assert_ne!(identity["master_rgb_sha256"], report["master_rgb_sha256"]);
+
+    let mut custom = args.clone();
+    custom.pop();
+    custom.push("1.1,-0.1,0,0,1,0,0,0,1");
+    let overridden = workspace.value(&custom);
+    assert_eq!(
+        overridden["record"]["film_physics"]["crosstalk_3x3"],
+        json!([1.1, -0.1, 0., 0., 1., 0., 0., 0., 1.])
+    );
+    assert_eq!(
+        overridden["record"]["operations"][0]["op"],
+        "crosstalk_unmix"
+    );
+    workspace.assert_ok();
+}
+
+#[test]
+fn render_positive_file_requires_transfer_declaration_and_decodes_the_declared_curve() {
+    use platenpus_color::{Rgb16Image, physics::encode_master};
+    use platenpus_contracts::WorkingSpace;
+    let workspace = Workspace::new("positive-transfer");
+    workspace.init();
+    let source = Rgb16Image::from_pixel(10, 10, image::Rgb([32768; 3]));
+    let bytes = encode_master(&source, WorkingSpace::LinearSrgb).expect("encode TIFF");
+    workspace.ingest("positive.tiff", &bytes, "cap_positive");
+    let mut geometry = record_value(&geometry_record(
+        "geom_positive",
+        1,
+        "item_positive",
+        Fact::new("cap_positive", &digest_of(&bytes)),
+        None,
+    ));
+    geometry["front_region"]["output_dimensions_px"] = json!({"width": 10, "height": 10});
+    let path = workspace.record("geometry.json", &geometry);
+    workspace.value(&["append", "--record", &path]);
+    let args = [
+        "render",
+        "--item-id",
+        "item_positive",
+        "--polarity",
+        "positive",
+        "--stock",
+        "print_reflective",
+        "--film-base-rgb",
+        "1,1,1",
+    ];
+    let before = std::fs::read(workspace.ledger()).expect("ledger");
+    workspace.fails_with(&args, "unknown_transfer");
+    assert_eq!(
+        before,
+        std::fs::read(workspace.ledger()).expect("unchanged ledger")
+    );
+    for (transfer, value) in [("linear", 32768), ("srgb", 14028), ("gamma22", 14263)] {
+        let master = workspace.root.join(format!("{transfer}.tiff"));
+        let mut render = args.to_vec();
+        render.extend([
+            "--input-transfer",
+            transfer,
+            "--master-out",
+            master.to_str().expect("path"),
+        ]);
+        let report = workspace.value(&render);
+        assert_eq!(report["record"]["operations"], json!([]));
+        let actual = image::open(master).expect("TIFF").into_rgb16();
+        for sample in actual.as_raw() {
+            assert!(sample.abs_diff(value) <= 1, "{transfer}: {sample}");
+        }
+    }
     workspace.assert_ok();
 }

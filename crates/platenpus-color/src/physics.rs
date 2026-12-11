@@ -1,12 +1,18 @@
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 use moxcms::{ColorDateTime, ColorProfile, LocalizableString, ProfileText, ToneReprCurve};
 use platenpus_contracts::{
-    DensityFormula, FilmPhysics, Matrix3x3, OpenUnitInterval, Operation, Polarity, StockMedium,
-    UnitInterval, WorkingSpace, relative_optical_density,
+    DensityFormula, FilmPhysics, Finite, Matrix3x3, NonBlankText, OpenUnitInterval, Operation,
+    Polarity, StockMedium, UnitInterval, WorkingSpace, relative_optical_density,
 };
 use std::io::Cursor;
 
 use crate::{ColorError, Ir16Image, Rgb16Image};
+
+const IDENTITY: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+const C41_CROSSTALK: [f64; 9] = [1.08, -0.06, -0.02, -0.04, 1.07, -0.03, -0.02, -0.05, 1.07];
+const CROSSTALK_MODEL: &str = "platenpus-color/density-matrix-v1";
+const PRINT_MODEL: &str = "platenpus-color/smoothstep-v1";
+const FADE_MODEL: &str = "platenpus-color/beer-lambert-v1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilmPhysicsInput {
@@ -14,6 +20,7 @@ pub enum FilmPhysicsInput {
     Estimate {
         polarity: Polarity,
         stock_medium: StockMedium,
+        crosstalk_3x3: Matrix3x3,
     },
 }
 
@@ -28,16 +35,26 @@ impl FilmPhysicsInput {
         polarity: Polarity,
         stock_medium: StockMedium,
         base: Option<[OpenUnitInterval; 3]>,
+        crosstalk: Option<Matrix3x3>,
     ) -> Result<Self, ColorError> {
+        let crosstalk_3x3 = match crosstalk {
+            Some(matrix) => matrix,
+            None => Matrix3x3::new(match stock_medium {
+                StockMedium::C41 => C41_CROSSTALK,
+                _ => IDENTITY,
+            })?,
+        };
         match base {
             Some(base) => Ok(Self::Explicit(default_physics(
                 polarity,
                 stock_medium,
                 base,
+                crosstalk_3x3,
             )?)),
             None => Ok(Self::Estimate {
                 polarity,
                 stock_medium,
+                crosstalk_3x3,
             }),
         }
     }
@@ -48,8 +65,43 @@ impl FilmPhysicsInput {
             Self::Estimate {
                 polarity,
                 stock_medium,
-            } => default_physics(polarity, stock_medium, estimate_base(image)?),
+                crosstalk_3x3,
+            } => default_physics(polarity, stock_medium, estimate_base(image)?, crosstalk_3x3),
         }
+    }
+
+    pub fn render_operations(
+        &self,
+        survival: Option<[UnitInterval; 3]>,
+    ) -> Result<Vec<Operation>, ColorError> {
+        let matrix = match self {
+            Self::Explicit(physics) => physics.crosstalk_3x3,
+            Self::Estimate { crosstalk_3x3, .. } => *crosstalk_3x3,
+        };
+        let mut operations = Vec::new();
+        if <[f64; 9]>::from(matrix) != IDENTITY {
+            operations.push(Operation::CrosstalkUnmix {
+                enabled: true,
+                model_or_algo_hash: NonBlankText::new(CROSSTALK_MODEL)?,
+            });
+        }
+        if let Some(survival_rgb) = survival {
+            validate_survival(survival_rgb.map(UnitInterval::get))?;
+            operations.push(Operation::BeerLambertFade {
+                enabled: true,
+                survival_rgb,
+                model_or_algo_hash: NonBlankText::new(FADE_MODEL)?,
+            });
+        }
+        if self.polarity() == Polarity::Negative {
+            operations.push(Operation::HdPrintCurve {
+                enabled: true,
+                toe: Finite::new(0.0)?,
+                shoulder: Finite::new(2.5)?,
+                model_or_algo_hash: NonBlankText::new(PRINT_MODEL)?,
+            });
+        }
+        Ok(operations)
     }
 
     pub fn polarity(&self) -> Polarity {
@@ -64,6 +116,7 @@ fn default_physics(
     polarity: Polarity,
     stock_medium: StockMedium,
     film_base_tb: [OpenUnitInterval; 3],
+    crosstalk_3x3: Matrix3x3,
 ) -> Result<FilmPhysics, ColorError> {
     Ok(FilmPhysics {
         polarity,
@@ -71,7 +124,7 @@ fn default_physics(
         film_base_tb,
         density_formula: DensityFormula::RelativeToBase,
         noise_floor_epsilon: OpenUnitInterval::new(1.0 / 65535.0)?,
-        crosstalk_3x3: Matrix3x3::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?,
+        crosstalk_3x3,
     })
 }
 
@@ -120,10 +173,15 @@ pub fn unmix_density(density: [f64; 3], matrix: Matrix3x3) -> [f64; 3] {
 }
 
 pub fn hd_print_curve(density: f64, toe: f64, shoulder: f64) -> Result<f64, ColorError> {
+    validate_curve(toe, shoulder)?;
+    Ok(smoothstep(density, toe, shoulder))
+}
+
+fn validate_curve(toe: f64, shoulder: f64) -> Result<(), ColorError> {
     if !toe.is_finite() || !shoulder.is_finite() || toe < 0.0 || shoulder <= toe {
         return Err(ColorError::InvalidPrintCurve);
     }
-    Ok(smoothstep(density, toe, shoulder))
+    Ok(())
 }
 
 fn smoothstep(density: f64, toe: f64, shoulder: f64) -> f64 {
@@ -136,40 +194,54 @@ pub fn beer_lambert_recover(
     survival: [UnitInterval; 3],
 ) -> Result<[f64; 3], ColorError> {
     let survival = survival.map(UnitInterval::get);
-    if survival.contains(&0.0) {
+    validate_survival(survival)?;
+    Ok(recover_density(density, survival).map(transmittance))
+}
+
+fn validate_survival(survival: [f64; 3]) -> Result<(), ColorError> {
+    if survival.iter().any(|&value| value <= 0.0) {
         return Err(ColorError::ZeroSurvival);
     }
-    Ok(recover(density, survival))
+    Ok(())
 }
 
-fn recover(density: [f64; 3], survival: [f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|channel| {
-        10f64
-            .powf(-density[channel] / survival[channel])
-            .clamp(0.0, 1.0)
-    })
+fn recover_density(density: [f64; 3], survival: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|channel| density[channel] / survival[channel])
 }
 
-#[derive(Default)]
+fn transmittance(density: f64) -> f64 {
+    10f64.powf(-density).clamp(0.0, 1.0)
+}
+
+enum ToneModel {
+    Positive,
+    Negative { toe: f64, shoulder: f64 },
+}
+
 struct EnabledOperations {
     unmix: bool,
-    curve: Option<(f64, f64)>,
+    tone: ToneModel,
     fade: Option<[f64; 3]>,
 }
 
 impl EnabledOperations {
-    fn parse(operations: &[Operation]) -> Result<Self, ColorError> {
-        let mut result = Self::default();
+    fn parse(operations: &[Operation], polarity: Polarity) -> Result<Self, ColorError> {
+        let mut unmix = false;
+        let mut tone = match polarity {
+            Polarity::Positive => Some(ToneModel::Positive),
+            Polarity::Negative => None,
+        };
+        let mut fade = None;
         for operation in operations {
             match operation {
                 Operation::IccTransform { enabled: true, .. } => {
                     return Err(ColorError::UnsupportedIccTransform);
                 }
                 Operation::CrosstalkUnmix { enabled: true, .. } => {
-                    if result.unmix {
+                    if unmix {
                         return Err(ColorError::DuplicateOperation);
                     }
-                    result.unmix = true;
+                    unmix = true;
                 }
                 Operation::HdPrintCurve {
                     enabled: true,
@@ -177,8 +249,17 @@ impl EnabledOperations {
                     shoulder,
                     ..
                 } => {
-                    hd_print_curve(0.0, toe.get(), shoulder.get())?;
-                    if result.curve.replace((toe.get(), shoulder.get())).is_some() {
+                    if polarity == Polarity::Positive {
+                        return Err(ColorError::UnsupportedPrintCurve);
+                    }
+                    validate_curve(toe.get(), shoulder.get())?;
+                    if tone
+                        .replace(ToneModel::Negative {
+                            toe: toe.get(),
+                            shoulder: shoulder.get(),
+                        })
+                        .is_some()
+                    {
                         return Err(ColorError::DuplicateOperation);
                     }
                 }
@@ -187,19 +268,20 @@ impl EnabledOperations {
                     survival_rgb,
                     ..
                 } => {
-                    beer_lambert_recover([0.0; 3], *survival_rgb)?;
-                    if result
-                        .fade
-                        .replace(survival_rgb.map(UnitInterval::get))
-                        .is_some()
-                    {
+                    let survival = survival_rgb.map(UnitInterval::get);
+                    validate_survival(survival)?;
+                    if fade.replace(survival).is_some() {
                         return Err(ColorError::DuplicateOperation);
                     }
                 }
                 _ => {}
             }
         }
-        Ok(result)
+        Ok(Self {
+            unmix,
+            tone: tone.ok_or(ColorError::MissingPrintCurve)?,
+            fade,
+        })
     }
 
     fn restore(
@@ -210,22 +292,16 @@ impl EnabledOperations {
         if self.unmix {
             density = unmix_density(density, physics.crosstalk_3x3);
         }
+        if let Some(survival) = self.fade {
+            density = recover_density(density, survival);
+        }
         if !density.iter().all(|value| value.is_finite()) {
             return Err(platenpus_contracts::ContractError::InvalidFinite.into());
         }
-        let linear = match physics.polarity {
-            Polarity::Positive => recover(density, self.fade.unwrap_or([1.0; 3])),
-            Polarity::Negative => {
-                let positive = density.map(|value| match self.curve {
-                    Some((toe, shoulder)) => smoothstep(value, toe, shoulder),
-                    None => 1.0 - 10f64.powf(-value.max(0.0)),
-                });
-                match self.fade {
-                    Some(survival) => std::array::from_fn(|channel| {
-                        positive[channel].powf(1.0 / survival[channel])
-                    }),
-                    None => positive,
-                }
+        let linear = match self.tone {
+            ToneModel::Positive => density.map(transmittance),
+            ToneModel::Negative { toe, shoulder } => {
+                density.map(|value| smoothstep(value, toe, shoulder))
             }
         };
         Ok(linear.map(quantize_16))
@@ -241,7 +317,7 @@ pub fn restore_rgb(
     physics: &FilmPhysics,
     operations: &[Operation],
 ) -> Result<Rgb16Image, ColorError> {
-    let enabled = EnabledOperations::parse(operations)?;
+    let enabled = EnabledOperations::parse(operations, physics.polarity)?;
     let mut restored = image.clone();
     for pixel in restored.pixels_mut() {
         *pixel = Rgb(enabled.restore(density_rgb(pixel.0, physics)?, physics)?);
@@ -307,20 +383,34 @@ fn fixed_profile_date(mut profile: ColorProfile) -> ColorProfile {
     profile
 }
 
-pub fn preview_rgb(image: &Rgb16Image, space: WorkingSpace) -> RgbImage {
-    let matrix = linear_profile(space)
-        .transform_matrix(&ColorProfile::new_srgb())
+fn primaries_matrix(source: WorkingSpace, destination: WorkingSpace) -> [f64; 9] {
+    if source == destination {
+        return IDENTITY;
+    }
+    let matrix = linear_profile(source)
+        .transform_matrix(&linear_profile(destination))
         .v;
+    std::array::from_fn(|i| matrix[i / 3][i % 3])
+}
+
+fn transform_pixel(pixel: [u16; 3], matrix: [f64; 9]) -> [f64; 3] {
+    multiply(matrix, pixel.map(|sample| f64::from(sample) / 65535.0))
+}
+
+pub fn convert_working_space(mut image: Rgb16Image, destination: WorkingSpace) -> Rgb16Image {
+    if destination != WorkingSpace::LinearSrgb {
+        let matrix = primaries_matrix(WorkingSpace::LinearSrgb, destination);
+        for pixel in image.pixels_mut() {
+            *pixel = Rgb(transform_pixel(pixel.0, matrix).map(quantize_16));
+        }
+    }
+    image
+}
+
+pub fn preview_rgb(image: &Rgb16Image, space: WorkingSpace) -> RgbImage {
+    let matrix = primaries_matrix(space, WorkingSpace::LinearSrgb);
     RgbImage::from_fn(image.width(), image.height(), |x, y| {
-        let linear = image
-            .get_pixel(x, y)
-            .0
-            .map(|sample| f64::from(sample) / 65535.0);
-        let srgb: [f64; 3] = if space == WorkingSpace::LinearSrgb {
-            linear
-        } else {
-            std::array::from_fn(|row| (0..3).map(|col| matrix[row][col] * linear[col]).sum())
-        };
+        let srgb = transform_pixel(image.get_pixel(x, y).0, matrix);
         Rgb(srgb.map(|value| (srgb_oetf(value) * 255.0).round() as u8))
     })
 }

@@ -1,16 +1,15 @@
 use image::{DynamicImage, ImageBuffer, Pixel};
 use platenpus_contracts::{
-    AcquisitionKind, BoundsPx, CoordinateSpace, FrontRegion, ImmutableOriginalRef, IrRegistration,
-    ItemGeometryRecord, LogicalItemId, NonBlankText, Operation, OutputArtifacts, PlaneRole,
-    Polarity, ProducerVersion, RecordId, RelativeAssetPath, RenderRepairRecord, RepairSafety,
-    Revision, Sha256Digest, TransferFunction, WorkingSpace,
+    AcquisitionKind, BoundsPx, CaptureRecord, CoordinateSpace, FrontRegion, ImmutableOriginalRef,
+    IrRegistration, ItemGeometryRecord, LogicalItemId, NonBlankText, Operation, OutputArtifacts,
+    PlaneRole, Polarity, ProducerVersion, RecordId, RelativeAssetPath, RenderRepairRecord,
+    RepairSafety, Revision, Sha256Digest, TransferFunction, WorkingSpace,
 };
 use platenpus_core::{
-    Attachment, CoreError, LedgerRecord, SealedReceipt, SidecarDir, append, capture_asset, entries,
+    Attachment, LedgerRecord, SealedReceipt, SidecarDir, append, capture_asset, entries,
     read_capture_plane,
 };
 use serde::Serialize;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::{ColorError, FilmPhysicsInput, Ir16Image, IrOptions, Rgb16Image, digest, ir, physics};
@@ -21,6 +20,7 @@ const PRODUCER: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERS
 pub struct RenderRequest {
     pub logical_item_id: LogicalItemId,
     pub working_space: WorkingSpace,
+    pub input_transfer: Option<TransferFunction>,
     pub film_physics: FilmPhysicsInput,
     pub operations: Vec<Operation>,
     pub user_protected_regions_px: Vec<BoundsPx>,
@@ -161,49 +161,54 @@ impl CanonicalMapping {
     }
 }
 
+fn input_transfer(
+    capture: &CaptureRecord,
+    declaration: Option<TransferFunction>,
+) -> Result<Option<TransferFunction>, ColorError> {
+    if let Some(declared) = declaration {
+        if capture.acquisition_kind != AcquisitionKind::FileIngest
+            || !matches!(
+                capture.transfer_function,
+                None | Some(TransferFunction::Unknown)
+            )
+            || declared == TransferFunction::Unknown
+        {
+            return Err(ColorError::InvalidInputTransfer);
+        }
+        Ok(Some(declared))
+    } else {
+        Ok(capture.transfer_function)
+    }
+}
+
 fn decode_linear(
     bytes: &[u8],
     transfer: Option<TransferFunction>,
     polarity: Polarity,
 ) -> Result<Rgb16Image, ColorError> {
-    let decoded = image::load_from_memory(bytes)?;
-    let eight_bit =
-        decoded.color().bits_per_pixel() / u16::from(decoded.color().channel_count()) <= 8;
-    let transfer = match transfer {
-        Some(TransferFunction::Linear) => TransferFunction::Linear,
-        Some(TransferFunction::Gamma22) => TransferFunction::Gamma22,
-        Some(TransferFunction::Srgb) => TransferFunction::Srgb,
-        _ if eight_bit => TransferFunction::Srgb,
-        _ => TransferFunction::Linear,
+    let decode: Option<fn(f64) -> f64> = match (polarity, transfer) {
+        (_, Some(TransferFunction::Linear)) => None,
+        (Polarity::Negative, _) => return Err(ColorError::NonlinearNegative),
+        (Polarity::Positive, Some(TransferFunction::Srgb)) => Some(physics::srgb_eotf),
+        (Polarity::Positive, Some(TransferFunction::Gamma22)) => Some(|encoded| encoded.powf(2.2)),
+        (Polarity::Positive, None | Some(TransferFunction::Unknown)) => {
+            return Err(ColorError::UnknownTransfer);
+        }
     };
-    if polarity == Polarity::Negative && transfer != TransferFunction::Linear {
-        return Err(ColorError::NonlinearNegative);
-    }
-    let mut rgb = decoded.into_rgb16();
-    if transfer != TransferFunction::Linear {
+    let mut rgb = image::load_from_memory(bytes)?.into_rgb16();
+    if let Some(decode) = decode {
         for sample in rgb.as_mut() {
-            let encoded = f64::from(*sample) / 65535.0;
-            let linear = match transfer {
-                TransferFunction::Srgb => physics::srgb_eotf(encoded),
-                TransferFunction::Gamma22 => encoded.powf(2.2),
-                _ => encoded,
-            };
-            *sample = physics::quantize_16(linear);
+            *sample = physics::quantize_16(decode(f64::from(*sample) / 65535.0));
         }
     }
     Ok(rgb)
 }
 
-fn decode_ir(bytes: &[u8], verified: bool) -> Result<Option<Ir16Image>, ColorError> {
-    let decoded = match image::load_from_memory(bytes) {
-        Ok(decoded) => decoded,
-        Err(error) if verified => return Err(error.into()),
-        Err(_) => return Ok(None),
-    };
+fn decode_ir(bytes: &[u8]) -> Result<Ir16Image, ColorError> {
+    let decoded = image::load_from_memory(bytes)?;
     match decoded {
-        DynamicImage::ImageLuma16(image) => Ok(Some(image)),
-        DynamicImage::ImageLuma8(image) => Ok(Some(DynamicImage::ImageLuma8(image).into_luma16())),
-        _ if !verified => Ok(None),
+        DynamicImage::ImageLuma16(image) => Ok(image),
+        DynamicImage::ImageLuma8(_) => Ok(decoded.into_luma16()),
         _ => Err(ColorError::InvalidIrPlane),
     }
 }
@@ -218,7 +223,7 @@ pub fn render_item(root: &Path, request: RenderRequest) -> Result<RenderReport, 
     let capture = capture_asset(root, &region.capture.capture_id)?;
     let source = decode_linear(
         &capture.bytes,
-        capture.record.transfer_function,
+        input_transfer(&capture.record, request.input_transfer)?,
         request.film_physics.polarity(),
     )?;
     let raw_rgb = mapping.warp(&source)?;
@@ -228,29 +233,18 @@ pub fn render_item(root: &Path, request: RenderRequest) -> Result<RenderReport, 
         .channel_planes
         .iter()
         .find(|plane| plane.role == PlaneRole::Ir);
-    let verified = capture.record.acquisition_kind != AcquisitionKind::FileIngest
-        && capture
-            .record
-            .actual_settings
-            .as_ref()
-            .is_some_and(|settings| settings.ir_verified_non_synthetic);
-    let raw_ir = ir_plane
+    let raw_ir = ir::verified_ir(&capture.record)
         .map(|plane| {
             let bytes = read_capture_plane(root, plane)?;
-            let decoded = decode_ir(&bytes, verified)?;
-            match decoded {
-                Some(image) if image.dimensions() == source.dimensions() => {
-                    Ok(Some(mapping.warp(&image)?))
-                }
-                Some(_) if verified => Err(ColorError::InvalidDimensions),
-                _ => Ok(None),
+            let decoded = decode_ir(&bytes)?;
+            if decoded.dimensions() != source.dimensions() {
+                return Err(ColorError::InvalidDimensions);
             }
+            mapping.warp(&decoded)
         })
-        .transpose()?
-        .flatten();
+        .transpose()?;
     drop(source);
     let restored = physics::restore_rgb(&raw_rgb, &film_physics, &request.operations)?;
-    ir::validate_protected(&restored, &request.user_protected_regions_px)?;
     let (master, ir_registration, repair_safety) = match request.ir_options {
         Some(options) => {
             let result = ir::repair_ir(
@@ -264,12 +258,16 @@ pub fn render_item(root: &Path, request: RenderRequest) -> Result<RenderReport, 
             )?;
             (result.image, Some(result.registration), result.safety)
         }
-        None => (
-            restored,
-            None,
-            ir::safety(&request.user_protected_regions_px, None)?,
-        ),
+        None => {
+            ir::validate_protected(&restored, &request.user_protected_regions_px)?;
+            (
+                restored,
+                None,
+                ir::safety(&request.user_protected_regions_px, None)?,
+            )
+        }
     };
+    let master = physics::convert_working_space(master, request.working_space);
     let master_rgb_tiff = physics::encode_master(&master, request.working_space)?;
     let master_ir_tiff = raw_ir.map(physics::encode_ir_master).transpose()?;
     let preview = physics::encode_preview(&master, request.working_space)?;
@@ -308,17 +306,10 @@ pub fn render_item(root: &Path, request: RenderRequest) -> Result<RenderReport, 
         preview_path: Some(relative.clone()),
     };
     record.validate()?;
-    let mut file = tempfile::NamedTempFile::new()
-        .map_err(|source| CoreError::io(std::env::temp_dir(), source))?;
-    let path = file.path().to_owned();
-    file.write_all(&preview)
-        .map_err(|source| CoreError::io(&path, source))?;
-    file.flush()
-        .map_err(|source| CoreError::io(&path, source))?;
     let receipt = append(
         root,
         LedgerRecord::Render(Box::new(record.clone())),
-        &[Attachment::new(SidecarDir::Preview, path)],
+        &[Attachment::from_bytes(SidecarDir::Preview, preview)],
     )?;
     Ok(RenderReport {
         receipt,

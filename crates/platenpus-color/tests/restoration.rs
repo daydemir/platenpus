@@ -1,6 +1,6 @@
 use image::{DynamicImage, ImageDecoder, Luma, Rgb};
 use platenpus_color::{
-    ColorError, FilmPhysicsInput, Ir16Image, IrOptions, RenderRequest, Rgb16Image,
+    ColorError, ColorErrorKind, FilmPhysicsInput, Ir16Image, IrOptions, RenderRequest, Rgb16Image,
     physics::{
         beer_lambert_recover, density_rgb, encode_ir_master, encode_master, hd_print_curve,
         preview_rgb, restore_rgb, srgb_oetf, unmix_density,
@@ -9,7 +9,7 @@ use platenpus_color::{
 };
 use platenpus_contracts::*;
 use platenpus_core::{
-    HardwareIngestRequest, HardwareIrPlane, LedgerRecord, append, capture_asset,
+    HardwareIngestRequest, HardwareIrPlane, LedgerRecord, append, capture_asset, geometry_heads,
     ingest_hardware_capture, init, verify,
 };
 use platenpus_fixtures::{digest_of, hardware_capture};
@@ -44,15 +44,21 @@ fn scan(row: i32, col: i32) -> (Rgb16Image, Ir16Image) {
         };
         Rgb([value, value - 200, value + 200])
     });
+    let mut noise = 0x9e3779b9u32;
     let ir = Ir16Image::from_fn(WIDTH, HEIGHT, |x, y| {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        let variation = (noise % 4001) as i32 - 2000;
         let sx = i64::from(x) - i64::from(col);
         let sy = i64::from(y) - i64::from(row);
         let sample = if sx < 0 || sy < 0 || sx >= i64::from(WIDTH) || sy >= i64::from(HEIGHT) {
-            45000
+            (55000 + variation) as u16
         } else if DUST.contains(&(sx as u32, sy as u32)) {
             500
         } else {
-            texture(sx as u32, sy as u32)
+            let ghost = (i32::from(texture(sx as u32, sy as u32)) - 48000) / 20;
+            (55000 + variation + ghost) as u16
         };
         Luma([sample])
     });
@@ -99,14 +105,12 @@ fn outside_mask_identity() {
     assert!(result.registration.applied);
     assert_eq!(result.registration.row_drift_px.get(), 2.0);
     assert_eq!(result.registration.col_drift_px.get(), -3.0);
-    assert!(
-        result
-            .registration
-            .ghost_correlation
-            .expect("correlation")
-            .get()
-            > 0.95
-    );
+    let correlation = result
+        .registration
+        .ghost_correlation
+        .expect("correlation")
+        .get();
+    assert!((0.15..0.35).contains(&correlation), "{correlation}");
     let index = |(x, y): (u32, u32)| (y * WIDTH + x) as usize;
     assert_eq!(result.candidate_mask[index(DUST[0])], 1);
     assert_eq!(result.candidate_mask[index(DUST[1])], 1);
@@ -234,7 +238,12 @@ fn unvalidated_ir_disabled() {
     }
 }
 
-fn archive_scan(root: &Path, rgb: &Rgb16Image, ir: &Ir16Image) -> LogicalItemId {
+fn archive_scan(
+    root: &Path,
+    rgb: &Rgb16Image,
+    ir: &Ir16Image,
+    transfer_function: TransferFunction,
+) -> LogicalItemId {
     init(root).expect("init");
     let template = measured_capture();
     let capture_id = RecordId::new("cap_render").expect("capture");
@@ -262,7 +271,7 @@ fn archive_scan(root: &Path, rgb: &Rgb16Image, ir: &Ir16Image) -> LogicalItemId 
             },
             effective_bit_depth: BitDepth::Bit16,
             container_bit_depth: ContainerBitDepth::Bit16,
-            transfer_function: TransferFunction::Linear,
+            transfer_function,
             channel_order: ChannelOrder::Rgb,
         },
     )
@@ -331,10 +340,11 @@ fn archive_scan(root: &Path, rgb: &Rgb16Image, ir: &Ir16Image) -> LogicalItemId 
 fn deterministic_render() {
     let root = tempfile::tempdir().expect("root");
     let (rgb, ir) = scan(0, 0);
-    let item = archive_scan(root.path(), &rgb, &ir);
+    let item = archive_scan(root.path(), &rgb, &ir, TransferFunction::Linear);
     let request = RenderRequest {
         logical_item_id: item,
         working_space: WorkingSpace::LinearSrgb,
+        input_transfer: None,
         film_physics: stock_physics(Polarity::Positive, StockMedium::C41, [1.; 3]).into(),
         operations: vec![],
         user_protected_regions_px: vec![BoundsPx::new([53, 40, 56, 43]).expect("bounds")],
@@ -480,33 +490,441 @@ fn srgb_preview_uses_the_iec_curve_and_working_space_primaries() {
     assert_eq!(srgb_oetf(0.0), 0.0);
     assert!((srgb_oetf(0.0031308) - 0.040449936).abs() < 1e-10);
     assert!((srgb_oetf(0.5) - 0.7353569830524495).abs() < 1e-12);
-    let master = Rgb16Image::from_fn(2, 1, |x, _| {
-        Rgb(if x == 0 {
-            [32768; 3]
-        } else {
-            [32768, 16384, 8192]
+    let root = tempfile::tempdir().expect("root");
+    let master = Rgb16Image::from_fn(WIDTH, HEIGHT, |x, y| {
+        Rgb(match x % 8 {
+            0 | 2 => [32768; 3],
+            1 => [32768, 16384, 8192],
+            3 => [65535, 1, 1],
+            4 => [1, 65535, 1],
+            5 => [1, 1, 65535],
+            6 => [1, 150, 300],
+            _ => [((u64::from(y) * 65535 / u64::from(HEIGHT - 1)) as u16).max(1); 3],
         })
     });
-    let srgb = preview_rgb(&master, WorkingSpace::LinearSrgb);
-    assert_eq!(srgb.get_pixel(0, 0).0, [188; 3]);
-    for space in [
-        WorkingSpace::LinearAdobeRgb,
-        WorkingSpace::LinearDisplayP3,
-        WorkingSpace::LinearProphotoRgb,
+    let ir = Ir16Image::from_pixel(WIDTH, HEIGHT, Luma([55000]));
+    let item = archive_scan(root.path(), &master, &ir, TransferFunction::Linear);
+    let cropped = image::imageops::crop_imm(&master, 1, 1, WIDTH - 2, HEIGHT - 2).to_image();
+    let srgb = preview_rgb(&cropped, WorkingSpace::LinearSrgb);
+    assert_eq!(srgb.get_pixel(1, 0).0, [188; 3]);
+    for (space, profile) in [
+        (WorkingSpace::LinearSrgb, moxcms::ColorProfile::new_srgb()),
+        (
+            WorkingSpace::LinearAdobeRgb,
+            moxcms::ColorProfile::new_adobe_rgb(),
+        ),
+        (
+            WorkingSpace::LinearDisplayP3,
+            moxcms::ColorProfile::new_display_p3(),
+        ),
+        (
+            WorkingSpace::LinearProphotoRgb,
+            moxcms::ColorProfile::new_pro_photo_rgb(),
+        ),
     ] {
-        let preview = preview_rgb(&master, space);
-        assert_ne!(preview.get_pixel(1, 0), srgb.get_pixel(1, 0), "{space:?}");
-        for sample in preview.get_pixel(0, 0).0 {
-            assert!((i32::from(sample) - 188).abs() <= 1);
+        let report = render_item(
+            root.path(),
+            RenderRequest {
+                logical_item_id: item.clone(),
+                working_space: space,
+                input_transfer: None,
+                film_physics: stock_physics(Polarity::Positive, StockMedium::Unknown, [1.; 3])
+                    .into(),
+                operations: vec![],
+                user_protected_regions_px: vec![],
+                ir_options: None,
+            },
+        )
+        .expect("render");
+        let tiff = image::load_from_memory(&report.master_rgb_tiff)
+            .expect("TIFF")
+            .into_rgb16();
+        let matrix = moxcms::ColorProfile::new_srgb()
+            .transform_matrix(&profile)
+            .v;
+        for (source, actual) in cropped.pixels().zip(tiff.pixels()) {
+            let expected: [u16; 3] = std::array::from_fn(|row| {
+                let transformed: f64 = (0..3)
+                    .map(|col| matrix[row][col] * f64::from(source.0[col]))
+                    .sum();
+                transformed.clamp(0.0, 65535.0).round() as u16
+            });
+            assert_eq!(actual.0, expected, "{space:?}");
+        }
+        if space != WorkingSpace::LinearSrgb {
+            assert_ne!(tiff.get_pixel(0, 0), cropped.get_pixel(0, 0));
+        }
+        let preview =
+            image::load_from_memory(&std::fs::read(&report.preview_path).expect("preview bytes"))
+                .expect("preview")
+                .into_rgb8();
+        assert_eq!(preview.dimensions(), srgb.dimensions());
+        for (actual, expected) in preview.as_raw().iter().zip(srgb.as_raw()) {
+            assert!(
+                actual.abs_diff(*expected) <= 1,
+                "{space:?}: {actual} vs {expected}"
+            );
         }
     }
+    assert!(verify(root.path(), None).expect("verify").ok);
     let inferred =
-        FilmPhysicsInput::from_parameters(Polarity::Positive, StockMedium::Unknown, None)
+        FilmPhysicsInput::from_parameters(Polarity::Positive, StockMedium::Unknown, None, None)
             .expect("input")
             .resolve(&master)
             .expect("base");
+    assert_eq!(inferred.film_base_tb.map(OpenUnitInterval::get), [1.; 3]);
+}
+
+fn negative_physics() -> FilmPhysicsInput {
+    FilmPhysicsInput::from_parameters(
+        Polarity::Negative,
+        StockMedium::C41,
+        Some([1.0, 0.95, 0.9].map(|v| OpenUnitInterval::new(v).expect("base"))),
+        None,
+    )
+    .expect("C41")
+}
+
+fn request(item: LogicalItemId, polarity: Polarity) -> RenderRequest {
+    let film_physics = stock_physics(polarity, StockMedium::C41, [1.; 3]).into();
+    let operations = FilmPhysicsInput::render_operations(&film_physics, None).expect("operations");
+    RenderRequest {
+        logical_item_id: item,
+        working_space: WorkingSpace::LinearSrgb,
+        input_transfer: None,
+        film_physics,
+        operations,
+        user_protected_regions_px: vec![],
+        ir_options: None,
+    }
+}
+
+#[test]
+fn negative_render_unmixes_and_recovers_density_before_printing_and_ir_repair() {
+    let root = tempfile::tempdir().expect("root");
+    let (rgb, ir) = scan(2, -3);
+    let item = archive_scan(root.path(), &rgb, &ir, TransferFunction::Linear);
+    let film_physics = negative_physics();
+    let survival = [0.5, 0.8, 0.9].map(|v| UnitInterval::new(v).expect("survival"));
+    let operations = film_physics
+        .render_operations(Some(survival))
+        .expect("operations");
+    assert!(matches!(
+        operations.as_slice(),
+        [
+            Operation::CrosstalkUnmix { enabled: true, .. },
+            Operation::BeerLambertFade { enabled: true, .. },
+            Operation::HdPrintCurve { enabled: true, .. }
+        ]
+    ));
+    let mut request = RenderRequest {
+        film_physics,
+        operations,
+        user_protected_regions_px: vec![BoundsPx::new([53, 40, 56, 43]).expect("bounds")],
+        ..request(item, Polarity::Negative)
+    };
+    let baseline = render_item(root.path(), request.clone()).expect("baseline");
+    request.ir_options = Some(IrOptions::default());
+    let repaired = render_item(root.path(), request).expect("negative render");
+    let registration = repaired.ir_registration.as_ref().expect("registration");
+    assert!(registration.applied);
+    assert_eq!(registration.row_drift_px.get(), 2.);
+    assert_eq!(registration.col_drift_px.get(), -3.);
+    let physics = repaired.record.film_physics.as_ref().expect("physics");
+    assert_eq!(physics.polarity, Polarity::Negative);
+    let matrix = <[f64; 9]>::from(physics.crosstalk_3x3);
     assert_eq!(
-        inferred.film_base_tb.map(OpenUnitInterval::get),
-        [32768.0 / 65535.; 3]
+        matrix,
+        [1.08, -0.06, -0.02, -0.04, 1.07, -0.03, -0.02, -0.05, 1.07]
+    );
+    let before = image::load_from_memory(&baseline.master_rgb_tiff)
+        .expect("baseline TIFF")
+        .into_rgb16();
+    let after = image::load_from_memory(&repaired.master_rgb_tiff)
+        .expect("repaired TIFF")
+        .into_rgb16();
+    let mut candidate = vec![0; (before.width() * before.height()) as usize];
+    let mut changed = candidate.clone();
+    for (x, y, pixel) in before.enumerate_pixels() {
+        let sample = rgb.get_pixel(x + 1, y + 1).0;
+        let density: [f64; 3] = std::array::from_fn(|ch| {
+            -(f64::from(sample[ch]) / 65535. / [1.0, 0.95, 0.9][ch]).log10()
+        });
+        let expected: [u16; 3] = std::array::from_fn(|row| {
+            let unmixed: f64 = (0..3).map(|col| matrix[row * 3 + col] * density[col]).sum();
+            let position = (unmixed / survival[row].get() / 2.5).clamp(0.0, 1.0);
+            (65535. * position * position * (3.0 - 2.0 * position)).round() as u16
+        });
+        assert_eq!(pixel.0, expected);
+        let index = (y * before.width() + x) as usize;
+        if DUST.contains(&(x + 1, y + 1)) {
+            candidate[index] = 1;
+        }
+        if (x + 1, y + 1) == DUST[0] {
+            changed[index] = 1;
+            assert!(after.get_pixel(x, y).0[0] < pixel.0[0]);
+        } else {
+            assert_eq!(
+                after.get_pixel(x, y),
+                pixel,
+                "outside the effective mask: {x}, {y}"
+            );
+        }
+    }
+    assert_eq!(
+        repaired.repair_safety.candidate_mask_sha256,
+        Some(digest_of(&candidate))
+    );
+    assert_eq!(
+        repaired.repair_safety.actual_changed_mask_sha256,
+        Some(digest_of(&changed))
+    );
+    assert_eq!(
+        repaired.repair_safety.changed_fraction.get(),
+        1. / f64::from(before.width() * before.height())
+    );
+    assert_eq!(repaired.master_ir_tiff, baseline.master_ir_tiff);
+    assert!(verify(root.path(), None).expect("verify").ok);
+}
+
+#[test]
+fn stock_operations_only_enable_nonidentity_crosstalk() {
+    let identity = Matrix3x3::new([1., 0., 0., 0., 1., 0., 0., 0., 1.]).expect("identity");
+    let custom = Matrix3x3::new([1.1, -0.1, 0., 0., 1., 0., 0., 0., 1.]).expect("custom");
+    let image = Rgb16Image::from_pixel(1, 1, Rgb([50000; 3]));
+    for (stock, override_matrix, expected) in [
+        (StockMedium::C41, None, true),
+        (StockMedium::C41, Some(identity), false),
+        (StockMedium::E6, None, false),
+        (StockMedium::E6, Some(custom), true),
+    ] {
+        for base in [None, Some([OpenUnitInterval::new(1.).expect("base"); 3])] {
+            let input =
+                FilmPhysicsInput::from_parameters(Polarity::Positive, stock, base, override_matrix)
+                    .expect("input");
+            let operations = input.render_operations(None).expect("ops");
+            assert_eq!(operations.len(), usize::from(expected));
+            assert_eq!(
+                operations.first().is_some_and(|op| matches!(
+                    op,
+                    Operation::CrosstalkUnmix { enabled: true, .. }
+                )),
+                expected
+            );
+            let physics = input.resolve(&image).expect("resolved");
+            assert_eq!(physics.crosstalk_3x3 != identity, expected);
+            if let Some(matrix) = override_matrix {
+                assert_eq!(physics.crosstalk_3x3, matrix);
+            }
+        }
+    }
+}
+
+#[test]
+fn render_rejects_unmeasured_or_nonlinear_hardware_transfer() {
+    for transfer in [
+        TransferFunction::Unknown,
+        TransferFunction::Srgb,
+        TransferFunction::Gamma22,
+    ] {
+        let root = tempfile::tempdir().expect("root");
+        let (rgb, ir) = scan(0, 0);
+        let item = archive_scan(root.path(), &rgb, &ir, transfer);
+        let baseline = platenpus_core::entries(root.path()).expect("entries").len();
+        let negative = request(item.clone(), Polarity::Negative);
+        assert_eq!(
+            render_item(root.path(), negative.clone())
+                .expect_err("nonlinear negative")
+                .kind(),
+            ColorErrorKind::NonlinearNegative
+        );
+        let mut override_request = negative;
+        override_request.input_transfer = Some(TransferFunction::Linear);
+        assert_eq!(
+            render_item(root.path(), override_request)
+                .expect_err("override measured source")
+                .kind(),
+            ColorErrorKind::InvalidInputTransfer
+        );
+        if transfer == TransferFunction::Unknown {
+            assert_eq!(
+                render_item(root.path(), request(item.clone(), Polarity::Positive))
+                    .expect_err("unknown positive")
+                    .kind(),
+                ColorErrorKind::UnknownTransfer
+            );
+        }
+        assert_eq!(
+            platenpus_core::entries(root.path()).expect("entries").len(),
+            baseline
+        );
+        assert!(verify(root.path(), None).expect("verify").ok);
+    }
+}
+
+#[test]
+fn render_rejects_invalid_geometry_and_protection_without_sealing() {
+    let root = tempfile::tempdir().expect("root");
+    let (rgb, ir) = scan(0, 0);
+    let item = archive_scan(root.path(), &rgb, &ir, TransferFunction::Linear);
+    let mut bad = request(
+        LogicalItemId::new("absent").expect("item"),
+        Polarity::Positive,
+    );
+    assert_eq!(
+        render_item(root.path(), bad.clone())
+            .expect_err("missing geometry")
+            .kind(),
+        ColorErrorKind::MissingGeometry
+    );
+    bad.logical_item_id = item.clone();
+    bad.user_protected_regions_px =
+        vec![BoundsPx::new([0, 0, WIDTH, HEIGHT]).expect("outside canonical crop")];
+    for options in [None, Some(IrOptions::default())] {
+        bad.ir_options = options;
+        assert_eq!(
+            render_item(root.path(), bad.clone())
+                .expect_err("invalid region")
+                .kind(),
+            ColorErrorKind::InvalidProtectedRegion
+        );
+    }
+    bad.user_protected_regions_px.clear();
+    bad.ir_options = Some(IrOptions {
+        min_ghost_correlation: UnitInterval::ratio::<0, 1>(),
+    });
+    assert_eq!(
+        render_item(root.path(), bad)
+            .expect_err("invalid correlation")
+            .kind(),
+        ColorErrorKind::InvalidCorrelationFloor
+    );
+    assert_eq!(
+        platenpus_core::entries(root.path()).expect("entries").len(),
+        3
+    );
+    let mut geometry = geometry_heads(root.path(), &RecordId::new("cap_render").expect("capture"))
+        .expect("heads")
+        .remove(0);
+    geometry.supersedes = Some(geometry.id.clone());
+    geometry.id = RecordId::new("geo_render_r3").expect("id");
+    geometry.revision = Revision::new(3).expect("revision");
+    geometry
+        .front_region
+        .as_mut()
+        .expect("front")
+        .source_to_canonical_3x3 =
+        Matrix3x3::new([0., 0., 0., 0., 0., 0., 0., 0., 1.]).expect("singular matrix");
+    append(root.path(), LedgerRecord::Geometry(Box::new(geometry)), &[])
+        .expect("singular geometry");
+    assert_eq!(
+        render_item(root.path(), request(item, Polarity::Positive))
+            .expect_err("invalid geometry")
+            .kind(),
+        ColorErrorKind::InvalidGeometry
+    );
+    assert_eq!(
+        platenpus_core::entries(root.path()).expect("entries").len(),
+        4
+    );
+    assert!(verify(root.path(), None).expect("verify").ok);
+}
+
+#[test]
+fn invalid_operation_models_fail_before_processing_pixels() {
+    let image = Rgb16Image::new(0, 0);
+    let positive = stock_physics(Polarity::Positive, StockMedium::C41, [1.; 3]);
+    let negative = stock_physics(Polarity::Negative, StockMedium::C41, [1.; 3]);
+    let curve = |toe, shoulder, enabled| Operation::HdPrintCurve {
+        enabled,
+        toe: Finite::new(toe).expect("toe"),
+        shoulder: Finite::new(shoulder).expect("shoulder"),
+        model_or_algo_hash: NonBlankText::new("test").expect("algorithm"),
+    };
+    let fade = Operation::BeerLambertFade {
+        enabled: true,
+        survival_rgb: [UnitInterval::ratio::<1, 2>(); 3],
+        model_or_algo_hash: NonBlankText::new("test").expect("algorithm"),
+    };
+    let crosstalk = Operation::CrosstalkUnmix {
+        enabled: true,
+        model_or_algo_hash: NonBlankText::new("test").expect("algorithm"),
+    };
+    for (physics, operations, kind) in [
+        (&negative, vec![], ColorErrorKind::MissingPrintCurve),
+        (
+            &negative,
+            vec![curve(0., 2.5, false)],
+            ColorErrorKind::MissingPrintCurve,
+        ),
+        (
+            &positive,
+            vec![curve(0., 2.5, true)],
+            ColorErrorKind::UnsupportedPrintCurve,
+        ),
+        (
+            &positive,
+            vec![curve(1., 1., true)],
+            ColorErrorKind::UnsupportedPrintCurve,
+        ),
+        (
+            &negative,
+            vec![curve(1., 1., true)],
+            ColorErrorKind::InvalidPrintCurve,
+        ),
+        (
+            &negative,
+            vec![curve(2., 1., true)],
+            ColorErrorKind::InvalidPrintCurve,
+        ),
+        (
+            &negative,
+            vec![curve(-0.1, 1., true)],
+            ColorErrorKind::InvalidPrintCurve,
+        ),
+        (
+            &negative,
+            vec![curve(0., 2.5, true), curve(0., 2.5, true)],
+            ColorErrorKind::DuplicateOperation,
+        ),
+        (
+            &positive,
+            vec![fade.clone(), fade],
+            ColorErrorKind::DuplicateOperation,
+        ),
+        (
+            &positive,
+            vec![crosstalk.clone(), crosstalk],
+            ColorErrorKind::DuplicateOperation,
+        ),
+        (
+            &positive,
+            vec![Operation::IccTransform {
+                enabled: true,
+                intent: ColorimetricIntent::RelativeColorimetric,
+                model_or_algo_hash: NonBlankText::new("test").expect("algorithm"),
+            }],
+            ColorErrorKind::UnsupportedIccTransform,
+        ),
+        (
+            &positive,
+            vec![Operation::BeerLambertFade {
+                enabled: true,
+                survival_rgb: [UnitInterval::ratio::<0, 1>(); 3],
+                model_or_algo_hash: NonBlankText::new("test").expect("algorithm"),
+            }],
+            ColorErrorKind::ZeroSurvival,
+        ),
+    ] {
+        assert_eq!(
+            restore_rgb(&image, physics, &operations)
+                .expect_err("invalid operation model")
+                .kind(),
+            kind
+        );
+    }
+    assert_eq!(
+        restore_rgb(&image, &positive, &[curve(0., 2.5, false)]).expect("disabled curve"),
+        image
     );
 }

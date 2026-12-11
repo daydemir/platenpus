@@ -251,7 +251,13 @@ pub fn append(
     }
     let staged = attachments
         .iter()
-        .map(|attachment| fsx::stage(root, attachment.dir.asset_dir(), &attachment.path))
+        .map(|attachment| {
+            let directory = attachment.dir.asset_dir();
+            match &attachment.source {
+                AttachmentSource::File(path) => fsx::stage(root, directory, path),
+                AttachmentSource::Bytes(bytes) => fsx::stage_bytes(root, directory, bytes),
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let staged_refs = staged
         .iter()
@@ -914,16 +920,29 @@ impl SidecarDir {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub dir: SidecarDir,
-    pub path: PathBuf,
+    pub source: AttachmentSource,
 }
 
 impl Attachment {
     pub fn new(dir: SidecarDir, path: impl Into<PathBuf>) -> Self {
         Self {
             dir,
-            path: path.into(),
+            source: AttachmentSource::File(path.into()),
+        }
+    }
+
+    pub fn from_bytes(dir: SidecarDir, bytes: Vec<u8>) -> Self {
+        Self {
+            dir,
+            source: AttachmentSource::Bytes(bytes),
         }
     }
 }
