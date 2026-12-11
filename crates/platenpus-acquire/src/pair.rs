@@ -4,7 +4,7 @@ use platenpus_contracts::{
     FrontRegion, ItemGeometryRecord, ItemKind, LogicalItemId, NonBlankText, NonNegativeFinite,
     PointPx, ProducerVersion, RecordId, ReviewState, Revision, UnitInterval,
 };
-use platenpus_core::{LedgerRecord, SealedReceipt, append, capture_asset, geometry_heads};
+use platenpus_core::{LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads};
 use serde::Serialize;
 use std::path::Path;
 
@@ -67,7 +67,7 @@ pub fn pair_captures(
     let front_asset = capture_asset(root, front_capture_id)?;
     let back_asset = capture_asset(root, back_capture_id)?;
     let fronts = geometry_heads(root, front_capture_id)?;
-    if fronts.is_empty() {
+    if fronts.iter().all(|record| record.front_region.is_none()) {
         return Err(AcquireError::MissingGeometry {
             capture_id: front_capture_id.clone(),
         });
@@ -115,7 +115,7 @@ pub fn pair_captures(
         .collect::<Vec<_>>();
     let matched = assign(&costs);
     let mut used = vec![false; back_regions.len()];
-    let mut receipts = Vec::new();
+    let mut records = Vec::new();
     let mut assignments = Vec::new();
     for (row, (record, region)) in templates.iter().enumerate() {
         let mut back_association = BackAssociation {
@@ -190,28 +190,31 @@ pub fn pair_captures(
             cost: match_cost,
             confidence: back_association.pair_confidence,
         };
-        let revised = revised_record(record, region, back_association, producer_version)?;
-        receipts.push(append(
-            root,
-            LedgerRecord::Geometry(Box::new(revised)),
-            &[],
-        )?);
+        let revised = revised_record(record, back_association, producer_version)?;
+        records.push(LedgerRecord::Geometry(Box::new(revised)));
         assignments.push(assignment);
     }
+    let orphan_heads = geometry_heads(root, back_capture_id)?;
     let mut orphan_backs = Vec::new();
     for (index, candidate) in back_regions.iter().enumerate() {
         if used[index] {
             continue;
         }
-        let orphan = orphan_record(index, candidate, &back_capture, options, producer_version)?;
-        receipts.push(append(root, LedgerRecord::Geometry(Box::new(orphan)), &[])?);
+        let mut orphan = orphan_record(index, candidate, &back_capture, options, producer_version)?;
+        if let Some(previous) = orphan_heads
+            .iter()
+            .find(|head| head.logical_item_id == orphan.logical_item_id)
+        {
+            orphan = crate::supersede_geometry(orphan, previous)?;
+        }
+        records.push(LedgerRecord::Geometry(Box::new(orphan)));
         orphan_backs.push(index);
     }
     Ok(PairReport {
         flip_model: options.flip_model,
         assignments,
         orphan_backs,
-        receipts,
+        receipts: append_batch(root, records)?,
     })
 }
 
@@ -284,26 +287,14 @@ fn alternatives(
 
 fn revised_record(
     previous: &ItemGeometryRecord,
-    region: &FrontRegion,
     back_association: BackAssociation,
     producer_version: &ProducerVersion,
 ) -> Result<ItemGeometryRecord, AcquireError> {
-    let revision = Revision::new(previous.revision.get() + 1)?;
-    let record = ItemGeometryRecord {
-        schema_version: ItemGeometryRecord::SCHEMA,
-        id: RecordId::new(format!("{}-r{}", previous.id, revision.get()))?,
-        revision,
-        producer_version: producer_version.clone(),
-        logical_item_id: previous.logical_item_id.clone(),
-        item_kind: previous.item_kind,
-        sequence_index: previous.sequence_index,
-        supersedes: Some(previous.id.clone()),
-        front_region: Some(region.clone()),
-        back_association,
-        review_state: ReviewState::Suggested,
-    };
-    record.validate()?;
-    Ok(record)
+    let mut record = previous.clone();
+    record.producer_version = producer_version.clone();
+    record.back_association = back_association;
+    record.review_state = ReviewState::Suggested;
+    crate::supersede_geometry(record, previous)
 }
 
 fn orphan_record(
@@ -507,13 +498,13 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> Option<ContentStats> 
 fn pixel_inside(polygon: &[[f64; 2]], x: u32, y: u32) -> bool {
     let sample = f64::from(x) + 0.5;
     let vertical = f64::from(y) + 0.5;
-    (1..=2).all(|offset| {
-        point_in_polygon(polygon, sample, vertical)
-            && point_in_polygon(polygon, sample - f64::from(offset), vertical)
-            && point_in_polygon(polygon, sample + f64::from(offset), vertical)
-            && point_in_polygon(polygon, sample, vertical - f64::from(offset))
-            && point_in_polygon(polygon, sample, vertical + f64::from(offset))
-    })
+    point_in_polygon(polygon, sample, vertical)
+        && (1..=2).all(|offset| {
+            point_in_polygon(polygon, sample - f64::from(offset), vertical)
+                && point_in_polygon(polygon, sample + f64::from(offset), vertical)
+                && point_in_polygon(polygon, sample, vertical - f64::from(offset))
+                && point_in_polygon(polygon, sample, vertical + f64::from(offset))
+        })
 }
 
 fn luma(pixel: [u8; 3]) -> f64 {

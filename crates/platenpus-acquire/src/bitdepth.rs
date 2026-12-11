@@ -2,7 +2,7 @@ use image::{ImageDecoder, ImageFormat};
 use platenpus_contracts::{
     BitDepth, ChannelOrder, ContainerBitDepth, DimensionsPx, ExifOrientation, PositiveFinite,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::path::Path;
 
@@ -14,15 +14,21 @@ pub struct MeasuredDpi {
     pub y: PositiveFinite,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DepthVerdict {
+    Native { bits: BitDepth },
+    Padded { bits: BitDepth },
+    RightAligned { max_bits: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImageInspection {
     #[serde(skip)]
     format: ImageFormat,
     dimensions: DimensionsPx,
     container_bit_depth: ContainerBitDepth,
-    effective_bit_depth: BitDepth,
-    padded_bit_depth: bool,
-    ambiguous_right_aligned: bool,
+    depth_verdict: DepthVerdict,
     channel_order: ChannelOrder,
     has_alpha: bool,
     dpi: Option<MeasuredDpi>,
@@ -41,16 +47,8 @@ impl ImageInspection {
         self.container_bit_depth
     }
 
-    pub const fn effective_bit_depth(&self) -> BitDepth {
-        self.effective_bit_depth
-    }
-
-    pub const fn padded_bit_depth(&self) -> bool {
-        self.padded_bit_depth
-    }
-
-    pub const fn is_ambiguous_right_aligned(&self) -> bool {
-        self.ambiguous_right_aligned
+    pub const fn depth_verdict(&self) -> DepthVerdict {
+        self.depth_verdict
     }
 
     pub const fn channel_order(&self) -> ChannelOrder {
@@ -86,6 +84,7 @@ fn image_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
     match bytes {
         [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => png_dpi(bytes),
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff_dpi(bytes),
+        [0xff, 0xd8, ..] => jpeg_dpi(bytes),
         _ => None,
     }
 }
@@ -116,6 +115,37 @@ fn png_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
             };
         }
         cursor = end + 4;
+    }
+    None
+}
+
+fn jpeg_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
+    let mut rest = bytes.get(2..)?;
+    while let [0xff, ..] = rest {
+        rest = rest.get(1..)?;
+        while rest.first() == Some(&0xff) {
+            rest = rest.get(1..)?;
+        }
+        let marker = *rest.first()?;
+        rest = rest.get(1..)?;
+        match marker {
+            0xd9 | 0xda => return None,
+            0x01 | 0xd0..=0xd7 => continue,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+        let segment = rest.get(2..length)?;
+        if marker == 0xe0 && segment.starts_with(b"JFIF\0") {
+            let scale = match *segment.get(7)? {
+                1 => 1.0,
+                2 => 2.54,
+                _ => return None,
+            };
+            let x = u16::from_be_bytes(segment.get(8..10)?.try_into().ok()?);
+            let y = u16::from_be_bytes(segment.get(10..12)?.try_into().ok()?);
+            return measured_dpi(f64::from(x) * scale, f64::from(y) * scale);
+        }
+        rest = rest.get(length..)?;
     }
     None
 }
@@ -254,7 +284,7 @@ fn inspect_dynamic(
     let width = NonZeroU32::new(decoded.width()).ok_or(AcquireError::EmptyImage)?;
     let height = NonZeroU32::new(decoded.height()).ok_or(AcquireError::EmptyImage)?;
     let container = view.container();
-    let (effective_bit_depth, padded_bit_depth, ambiguous_right_aligned) = quantized(view);
+    let depth_verdict = quantized(view);
     Ok(ImageInspection {
         format,
         dimensions: DimensionsPx {
@@ -263,9 +293,7 @@ fn inspect_dynamic(
             exif_orientation: orientation,
         },
         container_bit_depth: container,
-        effective_bit_depth,
-        padded_bit_depth,
-        ambiguous_right_aligned,
+        depth_verdict,
         channel_order,
         has_alpha,
         dpi: None,
@@ -409,35 +437,42 @@ fn measure(view: SampleView<'_>) -> Measurements {
     measured
 }
 
-fn quantized(view: SampleView<'_>) -> (BitDepth, bool, bool) {
+fn quantized(view: SampleView<'_>) -> DepthVerdict {
     match view.container() {
         ContainerBitDepth::Bit16 => classify_sixteen(measure(view)),
         ContainerBitDepth::Bit32 => {
             let mut union = 0u16;
             view.for_each_color(|sample| union |= sample);
-            (
-                depth_for_bits(16 - union.trailing_zeros().min(16)),
-                false,
-                false,
-            )
+            DepthVerdict::Native {
+                bits: depth_for_bits(16 - union.trailing_zeros().min(16)),
+            }
         }
-        ContainerBitDepth::Bit1 | ContainerBitDepth::Bit8 => (BitDepth::Bit8, false, false),
+        ContainerBitDepth::Bit1 | ContainerBitDepth::Bit8 => DepthVerdict::Native {
+            bits: BitDepth::Bit8,
+        },
     }
 }
 
-fn classify_sixteen(measurements: Measurements) -> (BitDepth, bool, bool) {
-    if !measurements.distinct {
-        return (BitDepth::Bit16, false, false);
-    }
-    if measurements.max_sample <= u16::from(u8::MAX) {
-        return (BitDepth::Bit8, true, false);
-    }
-    for (index, (_, depth)) in PRECISIONS.iter().enumerate() {
-        if measurements.replicated[index] || measurements.aligned[index] {
-            return (*depth, true, false);
+fn classify_sixteen(measurements: Measurements) -> DepthVerdict {
+    if measurements.distinct {
+        if measurements.max_sample <= u16::from(u8::MAX) {
+            return DepthVerdict::Padded {
+                bits: BitDepth::Bit8,
+            };
+        }
+        for (index, (_, bits)) in PRECISIONS.iter().enumerate() {
+            if measurements.replicated[index] || measurements.aligned[index] {
+                return DepthVerdict::Padded { bits: *bits };
+            }
+        }
+        let max_bits = 16 - measurements.max_sample.leading_zeros();
+        if max_bits < 16 {
+            return DepthVerdict::RightAligned { max_bits };
         }
     }
-    (BitDepth::Bit16, false, measurements.max_sample < 4096)
+    DepthVerdict::Native {
+        bits: BitDepth::Bit16,
+    }
 }
 
 const fn depth_for_bits(bits: u32) -> BitDepth {

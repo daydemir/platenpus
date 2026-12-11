@@ -1373,8 +1373,10 @@ fn inspect_image_reports_measured_depth_as_json() {
     );
     let value = workspace.value(&["inspect-image", "--source", source.to_str().expect("path")]);
     assert_eq!(value["container_bit_depth"], 8);
-    assert_eq!(value["effective_bit_depth"], 8);
-    assert_eq!(value["padded_bit_depth"], false);
+    assert_eq!(
+        value["depth_verdict"],
+        serde_json::json!({"kind":"native","bits":8})
+    );
     assert_eq!(value["dimensions"]["width"], 400);
     assert_eq!(value["dimensions"]["height"], 300);
 }
@@ -1570,6 +1572,8 @@ fn acquire_scans_through_sane_and_rejects_padded_and_malformed_requests() {
         "300",
         "--bit-depth",
         "16",
+        "--timeout-secs",
+        "30",
     ]);
     let first = &scanned["receipts"][0]["record"];
     assert_eq!(first["acquisition_kind"], "direct_os");
@@ -1658,6 +1662,9 @@ fn acquire_refuses_ir_and_conflicting_backend_arguments() {
         "--bit-depth",
         "16",
     ];
+    let mut invalid_timeout = args.to_vec();
+    invalid_timeout.extend(["--timeout-secs", "0"]);
+    workspace.fails_with(&invalid_timeout, "invalid_arguments");
     let mut ir = args.to_vec();
     ir.push("--request-ir");
     let refusal = workspace.fails_with(&ir, "unsupported_request");
@@ -1671,8 +1678,8 @@ fn acquire_refuses_ir_and_conflicting_backend_arguments() {
     conflict.extend(["--sane-binary", "scanimage"]);
     workspace.fails_with(&conflict, "invalid_arguments");
 
-    let helper = platenpus_fixtures::built_binary("virtual-sane");
-    let helper = helper.to_str().expect("helper");
+    let missing = workspace.root.join("not-a-sane-helper");
+    let helper = missing.to_str().expect("helper");
     workspace.fails_with(
         &[
             "acquire",

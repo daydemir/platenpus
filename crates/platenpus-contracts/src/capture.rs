@@ -20,6 +20,19 @@ pub enum PhysicalSide {
     Unknown,
 }
 
+impl PhysicalSide {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Back => "back",
+            Self::DuplexFront => "duplex_front",
+            Self::DuplexBack => "duplex_back",
+            Self::FilmStrip => "film_strip",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcquisitionKind {

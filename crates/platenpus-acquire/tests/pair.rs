@@ -491,3 +491,61 @@ fn mirrored_pairing_scales_centroids_and_extents_when_scan_dimensions_differ() {
     assert!(report.orphan_backs.is_empty());
     assert!(verify(&root, None).expect("verify").ok);
 }
+
+#[test]
+fn re_pair_supersedes_front_and_orphan_heads_and_retains_backs() {
+    let (root, first) = run_pair(
+        "acquire-repair",
+        FlipModel::Duplex,
+        &front_prints(),
+        &back_prints(),
+    );
+    let front = RecordId::new("cap_front").expect("front");
+    let back = RecordId::new("cap_back").expect("back");
+    let second = pair_captures(
+        &root,
+        &front,
+        &back,
+        &PairOptions {
+            flip_model: FlipModel::SheetHorizontal,
+            ..PairOptions::default()
+        },
+        &ProducerVersion::new("test/2").expect("producer"),
+    )
+    .expect("repair");
+    assert_eq!(second.assignments.len(), 4);
+    assert_eq!(second.orphan_backs, first.orphan_backs);
+    assert_eq!(second.receipts.len(), 5);
+    for (old, new) in first.receipts.iter().zip(&second.receipts) {
+        let old: platenpus_contracts::ItemGeometryRecord =
+            serde_json::from_str(old.record_raw().get()).expect("old");
+        let new: platenpus_contracts::ItemGeometryRecord =
+            serde_json::from_str(new.record_raw().get()).expect("new");
+        assert_eq!(new.logical_item_id, old.logical_item_id);
+        assert_eq!(new.revision.get(), old.revision.get() + 1);
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.supersedes, Some(old.id));
+        assert_eq!(new.back_association.capture, old.back_association.capture);
+        assert_eq!(
+            new.back_association.flip_model_used,
+            FlipModel::SheetHorizontal
+        );
+    }
+    let covered = |report: &PairReport| {
+        report
+            .assignments
+            .iter()
+            .filter_map(|assignment| assignment.back_region_index)
+            .chain(report.orphan_backs.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(covered(&first), covered(&second));
+    assert_ne!(
+        first.assignments[0].back_region_index,
+        second.assignments[0].back_region_index
+    );
+    let summary = status(&root).expect("status");
+    assert_eq!(summary.preserved_blank_backs, 2);
+    assert_eq!(summary.geometry_revisions_by_item.len(), 5);
+    assert!(verify(&root, None).expect("verify").ok);
+}

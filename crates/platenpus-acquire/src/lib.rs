@@ -9,8 +9,8 @@ pub mod sane;
 pub mod split;
 pub mod watch;
 
-pub use bitdepth::{ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
-pub use error::{AcquireError, AcquireErrorKind, EndpointFault, ProtocolFault};
+pub use bitdepth::{DepthVerdict, ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
+pub use error::{AcquireError, AcquireErrorKind, EndpointFault, ErrorKind, ProtocolFault};
 pub use escl::{
     EsclColorMode, EsclDocumentFormat, EsclEndpoint, ScannerCapabilities, SourceCapabilities,
     parse_capabilities, probe_capabilities,
@@ -37,6 +37,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -79,27 +80,28 @@ impl HardwareScan {
         inspection: ImageInspection,
         bytes: Vec<u8>,
     ) -> Result<Self, AcquireError> {
-        if inspection.is_ambiguous_right_aligned() {
-            return Err(AcquireError::AmbiguousBitDepth);
-        }
-        if inspection.padded_bit_depth() {
-            return Err(AcquireError::PaddedBitDepth {
-                container: inspection.container_bit_depth(),
-                effective: inspection.effective_bit_depth(),
-            });
-        }
+        let effective = match inspection.depth_verdict() {
+            DepthVerdict::Native { bits } => bits,
+            DepthVerdict::Padded { bits } => {
+                return Err(AcquireError::PaddedBitDepth {
+                    container: inspection.container_bit_depth(),
+                    effective: bits,
+                });
+            }
+            DepthVerdict::RightAligned { .. } => return Err(AcquireError::AmbiguousBitDepth),
+        };
         let requested_depth = requested.bit_depth_per_channel;
-        if inspection.effective_bit_depth() < requested_depth {
+        if effective < requested_depth {
             return Err(AcquireError::InsufficientBitDepth {
                 requested: requested_depth,
-                effective: inspection.effective_bit_depth(),
+                effective,
             });
         }
         let dpi = inspection.dpi().ok_or(AcquireError::MissingMeasuredDpi)?;
         let actual = ActualSettings {
             dpi_x: dpi.x,
             dpi_y: dpi.y,
-            bit_depth_per_channel: inspection.effective_bit_depth(),
+            bit_depth_per_channel: effective,
             effective_bit_depth_verified: true,
             ir_verified_non_synthetic: false,
         };
@@ -169,20 +171,36 @@ pub enum ScannerBackend {
 }
 
 impl ScannerBackend {
-    pub fn scan(&self, settings: &RequestedSettings) -> Result<Vec<HardwareScan>, AcquireError> {
-        self.scan_with_cancel(settings, &CancelToken::default())
-    }
-
-    pub fn scan_with_cancel(
+    pub fn scan(
         &self,
         settings: &RequestedSettings,
+        timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<Vec<HardwareScan>, AcquireError> {
         match self {
-            Self::Escl(endpoint) => escl::scan_job_with_cancel(endpoint, settings, cancel),
-            Self::Sane { adapter, device } => adapter.scan_with_cancel(device, settings, cancel),
+            Self::Escl(endpoint) => escl::scan_job(endpoint, settings, timeout, cancel),
+            Self::Sane { adapter, device } => adapter
+                .clone()
+                .with_timeout(timeout)
+                .scan(device, settings, cancel),
         }
     }
+}
+
+pub(crate) fn supersede_geometry(
+    mut record: platenpus_contracts::ItemGeometryRecord,
+    previous: &platenpus_contracts::ItemGeometryRecord,
+) -> Result<platenpus_contracts::ItemGeometryRecord, AcquireError> {
+    let revision = previous
+        .revision
+        .get()
+        .checked_add(1)
+        .ok_or(platenpus_contracts::ContractError::InvalidRevision)?;
+    record.revision = platenpus_contracts::Revision::new(revision)?;
+    record.id = RecordId::new(format!("{}-r{revision}", previous.logical_item_id))?;
+    record.supersedes = Some(previous.id.clone());
+    record.validate()?;
+    Ok(record)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,15 +238,7 @@ pub fn acquire_and_archive(
         };
         let digest = Sha256Digest::from_bytes(Sha256::digest(&scan.bytes).into());
         let mut hasher = Sha256::new();
-        let side_tag = match side {
-            PhysicalSide::Front => "front",
-            PhysicalSide::Back => "back",
-            PhysicalSide::DuplexFront => "duplex_front",
-            PhysicalSide::DuplexBack => "duplex_back",
-            PhysicalSide::FilmStrip => "film_strip",
-            PhysicalSide::Unknown => "unknown",
-        };
-        hasher.update(format!("{}\0{side_tag}\0{index}\0", intent.batch_id));
+        hasher.update(format!("{}\0{}\0{index}\0", intent.batch_id, side.as_str()));
         hasher.update(&scan.bytes);
         let capture_digest = Sha256Digest::from_bytes(hasher.finalize().into());
         let capture_id = RecordId::new(format!("cap_{}", capture_digest.hex()))?;
@@ -248,9 +258,9 @@ pub fn acquire_and_archive(
             device: scan.device,
             backend: scan.backend,
             requested_settings: scan.requested,
+            effective_bit_depth: scan.actual.bit_depth_per_channel,
             actual_settings: scan.actual,
             dimensions_px: scan.inspection.dimensions(),
-            effective_bit_depth: scan.inspection.effective_bit_depth(),
             container_bit_depth: scan.inspection.container_bit_depth(),
             transfer_function: scan.transfer_function,
             channel_order: scan.inspection.channel_order(),

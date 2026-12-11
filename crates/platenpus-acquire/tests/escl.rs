@@ -1,9 +1,7 @@
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use platenpus_acquire::{
-    AcquireError, ArchiveIntent, CancelToken, EsclColorMode, EsclDocumentFormat, EsclEndpoint,
-    ProtocolFault,
-    escl::{scan_job, scan_job_with_cancel},
-    parse_capabilities, probe_capabilities,
+    AcquireError, ArchiveIntent, CancelToken, DepthVerdict, EsclColorMode, EsclDocumentFormat,
+    EsclEndpoint, ProtocolFault, escl::scan_job, parse_capabilities, probe_capabilities,
 };
 use platenpus_contracts::{
     BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
@@ -92,6 +90,13 @@ enum DocumentMode {
     True16Chunked,
     Padded16,
     TwelfthBit,
+    FourteenthBit,
+    BusyOnce,
+    Busy,
+    KeepAliveLength,
+    KeepAliveChunked,
+    OverflowChunk,
+    IncompleteChunk,
     MissingDpi,
     Truncated,
     Blank16,
@@ -193,17 +198,31 @@ impl Drop for VirtualEsclServer {
 fn documents(mode: DocumentMode, pages: usize) -> Vec<Vec<u8>> {
     (0..pages)
         .map(|page| match mode {
-            DocumentMode::True16Chunked => page_tiff(2000 + page as u16 * 500, true),
+            DocumentMode::True16Chunked
+            | DocumentMode::BusyOnce
+            | DocumentMode::Busy
+            | DocumentMode::KeepAliveLength
+            | DocumentMode::KeepAliveChunked => page_tiff(2000 + page as u16 * 500, true),
             DocumentMode::Padded16 => page_tiff(0, false),
-            DocumentMode::TwelfthBit => platenpus_fixtures::encode_tiff_rgb16(
-                &ImageBuffer::from_fn(128, 96, |x, y| {
-                    let value = ((x * 97 + y * 31 + page as u32 * 13) % 4096) as u16;
-                    Rgb([value, value, value])
-                }),
-                300,
-            ),
+            DocumentMode::TwelfthBit | DocumentMode::FourteenthBit => {
+                platenpus_fixtures::encode_tiff_rgb16(
+                    &ImageBuffer::from_fn(128, 96, |x, y| {
+                        let value = ((x * 97 + y * 31 + page as u32 * 13)
+                            % if mode == DocumentMode::TwelfthBit {
+                                4096
+                            } else {
+                                16384
+                            }) as u16;
+                        Rgb([value, value, value])
+                    }),
+                    300,
+                )
+            }
             DocumentMode::MissingDpi => encode_without_resolution(page as u32),
-            DocumentMode::Truncated | DocumentMode::StallOnce => page_tiff(2000, true),
+            DocumentMode::Truncated
+            | DocumentMode::StallOnce
+            | DocumentMode::OverflowChunk
+            | DocumentMode::IncompleteChunk => page_tiff(2000, true),
             DocumentMode::Blank16 => platenpus_fixtures::encode_tiff_rgb16(
                 &ImageBuffer::from_pixel(128, 96, Rgb([65535; 3])),
                 300,
@@ -281,6 +300,14 @@ fn serve(
             *served.lock().expect("served") = 0;
             response(201, &["Location: /eSCL/ScanJobs/1"], b"")
         }
+        ("GET", "/eSCL/ScanJobs/1/NextDocument")
+            if matches!(*mode, DocumentMode::BusyOnce | DocumentMode::Busy) =>
+        {
+            if *mode == DocumentMode::BusyOnce {
+                *mode = DocumentMode::True16Chunked;
+            }
+            response(503, &[], b"")
+        }
         ("GET", "/eSCL/ScanJobs/1/NextDocument") => {
             let index = {
                 let mut served = served.lock().expect("served");
@@ -295,8 +322,18 @@ fn serve(
             }
             match documents.get(index) {
                 Some(document) => match *mode {
-                    DocumentMode::True16Chunked => chunked_response(document),
+                    DocumentMode::True16Chunked | DocumentMode::KeepAliveChunked => {
+                        chunked_response(document)
+                    }
                     DocumentMode::Truncated => truncated_response(document),
+                    DocumentMode::OverflowChunk => format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        usize::MAX
+                    )
+                    .into_bytes(),
+                    DocumentMode::IncompleteChunk => {
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec()
+                    }
                     DocumentMode::Png => binary_response(document, "image/png"),
                     _ => binary_response(document, "image/tiff"),
                 },
@@ -307,6 +344,12 @@ fn serve(
         _ => text_response(404, b""),
     };
     let _ = stream.write_all(&response);
+    if matches!(
+        *mode,
+        DocumentMode::KeepAliveLength | DocumentMode::KeepAliveChunked
+    ) {
+        let _ = stream.read(&mut [0; 1]);
+    }
 }
 
 fn chunked_response(body: &[u8]) -> Vec<u8> {
@@ -351,13 +394,23 @@ fn platen(bit_depth: BitDepth) -> RequestedSettings {
 fn true_sixteen_bit_transfer_is_chunked_measured_and_cleaned_up() {
     let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    let mut scans = scan_job(&endpoint, &platen(BitDepth::Bit16)).expect("scan");
+    let mut scans = scan_job(
+        &endpoint,
+        &platen(BitDepth::Bit16),
+        Duration::from_secs(30),
+        &CancelToken::default(),
+    )
+    .expect("scan");
     assert_eq!(scans.len(), 1);
     let scan = scans.remove(0);
     assert_eq!(scan.device().transport, Transport::Escl);
     assert_eq!(scan.transfer_function(), TransferFunction::Unknown);
-    assert_eq!(scan.inspection().effective_bit_depth(), BitDepth::Bit16);
-    assert!(!scan.inspection().padded_bit_depth());
+    assert_eq!(
+        scan.inspection().depth_verdict(),
+        DepthVerdict::Native {
+            bits: BitDepth::Bit16
+        }
+    );
     assert_eq!(scan.actual().dpi_x.get(), 300.0);
     assert!(scan.actual().effective_bit_depth_verified);
     assert!(scan.bytes().len() > 1000);
@@ -369,7 +422,12 @@ fn padded_sixteen_bit_transfer_is_rejected_after_cleanup() {
     let server = VirtualEsclServer::start(DocumentMode::Padded16);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::PaddedBitDepth { .. })
     ));
     assert!(server.deleted_job());
@@ -381,7 +439,12 @@ fn right_aligned_twelve_bit_delivery_is_rejected_for_eight_and_sixteen_bits() {
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     for depth in [BitDepth::Bit8, BitDepth::Bit16] {
         assert!(matches!(
-            scan_job(&endpoint, &platen(depth)),
+            scan_job(
+                &endpoint,
+                &platen(depth),
+                Duration::from_secs(30),
+                &CancelToken::default()
+            ),
             Err(AcquireError::AmbiguousBitDepth)
         ));
     }
@@ -393,7 +456,12 @@ fn images_without_resolution_metadata_fail_instead_of_inventing_dpi() {
     let server = VirtualEsclServer::start(DocumentMode::MissingDpi);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::MissingMeasuredDpi)
     ));
 }
@@ -403,7 +471,12 @@ fn aborted_transfer_fails_and_still_deletes_the_job() {
     let server = VirtualEsclServer::start(DocumentMode::Truncated);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::Protocol { .. })
     ));
     assert!(server.deleted_job());
@@ -416,6 +489,8 @@ fn duplex_captures_ask_for_duplex_and_take_every_document() {
     let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit8, MediaSource::AdfDuplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
     )
     .expect("scan");
     assert_eq!(scans.len(), 2);
@@ -435,6 +510,8 @@ fn duplex_pages_archive_alternating_front_and_back_sides() {
     let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit16, MediaSource::AdfDuplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
     )
     .expect("scan");
     let root = sandbox("acquire-escl-duplex");
@@ -466,10 +543,12 @@ fn duplex_pages_archive_alternating_front_and_back_sides() {
 fn simplex_captures_never_ask_for_duplex_scanning() {
     let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, CAPABILITIES, 2);
     let endpoint = EsclEndpoint::parse(&format!("{}/eSCL/", server.url())).expect("endpoint");
-    assert!(probe_capabilities(&endpoint).is_ok());
+    assert!(probe_capabilities(&endpoint, &CancelToken::default()).is_ok());
     let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit8, MediaSource::AdfSimplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
     )
     .expect("scan");
     assert_eq!(scans.len(), 2);
@@ -485,6 +564,8 @@ fn unadvertised_media_sources_fail_before_a_job_is_created() {
         scan_job(
             &endpoint,
             &settings(BitDepth::Bit8, MediaSource::AdfSimplex, 300.0),
+            Duration::from_secs(30),
+            &CancelToken::default(),
         ),
         Err(AcquireError::UnsupportedMediaSource { .. })
     ));
@@ -498,7 +579,12 @@ fn infrared_requests_fail_before_the_scanner_is_contacted() {
     let mut request = platen(BitDepth::Bit16);
     request.request_ir = true;
     assert!(matches!(
-        scan_job(&endpoint, &request),
+        scan_job(
+            &endpoint,
+            &request,
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::UnsupportedIr)
     ));
     assert!(server.requests().is_empty());
@@ -510,7 +596,7 @@ fn unsupported_bit_depths_fail_before_the_scanner_is_contacted() {
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     for depth in [BitDepth::Bit10, BitDepth::Bit12, BitDepth::Bit14] {
         assert!(matches!(
-            scan_job(&endpoint, &platen(depth)),
+            scan_job(&endpoint, &platen(depth), Duration::from_secs(30), &CancelToken::default()),
             Err(AcquireError::UnsupportedBitDepth { requested }) if requested == depth
         ));
     }
@@ -525,6 +611,8 @@ fn resolutions_outside_the_advertised_set_are_rejected() {
         scan_job(
             &endpoint,
             &settings(BitDepth::Bit16, MediaSource::Platen, 600.0),
+            Duration::from_secs(30),
+            &CancelToken::default(),
         ),
         Err(AcquireError::UnsupportedResolution { dpi: 600, .. })
     ));
@@ -536,7 +624,12 @@ fn scanners_that_advertise_no_modes_support_nothing() {
         VirtualEsclServer::start_with(DocumentMode::True16Chunked, NO_MODES_CAPABILITIES, 1);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::UnsupportedColorMode { .. })
     ));
     assert!(!server.posted());
@@ -546,7 +639,8 @@ fn scanners_that_advertise_no_modes_support_nothing() {
 fn capabilities_are_parsed_per_source_into_typed_settings() {
     let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    let capabilities = probe_capabilities(&endpoint).expect("capabilities");
+    let capabilities =
+        probe_capabilities(&endpoint, &CancelToken::default()).expect("capabilities");
     let platen = capabilities
         .source(MediaSource::Platen)
         .expect("platen caps");
@@ -598,7 +692,12 @@ fn scanners_that_advertise_no_resolutions_support_nothing() {
         VirtualEsclServer::start_with(DocumentMode::True16Chunked, NO_RESOLUTIONS_CAPABILITIES, 1);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
-        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &CancelToken::default()
+        ),
         Err(AcquireError::UnsupportedResolution { .. })
     ));
     assert!(!server.posted());
@@ -629,7 +728,7 @@ fn document_formats_are_selected_per_source_in_preference_order() {
     );
     let server = VirtualEsclServer::start_with(DocumentMode::Png, &xml, 1);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    let caps = probe_capabilities(&endpoint).expect("caps");
+    let caps = probe_capabilities(&endpoint, &CancelToken::default()).expect("caps");
     assert_eq!(
         caps.source(MediaSource::Platen)
             .expect("platen")
@@ -642,7 +741,13 @@ fn document_formats_are_selected_per_source_in_preference_order() {
             .document_formats,
         [EsclDocumentFormat::Tiff]
     );
-    let scans = scan_job(&endpoint, &platen(BitDepth::Bit8)).expect("png scan");
+    let scans = scan_job(
+        &endpoint,
+        &platen(BitDepth::Bit8),
+        Duration::from_secs(30),
+        &CancelToken::default(),
+    )
+    .expect("png scan");
     assert_eq!(scans[0].inspection().format(), ImageFormat::Png);
     assert!(server.bodies().iter().any(|body| body.contains("<scan:DocumentFormatExt>image/png</scan:DocumentFormatExt>")));
     let root = sandbox("acquire-escl-png");
@@ -664,7 +769,13 @@ fn document_formats_are_selected_per_source_in_preference_order() {
     );
     let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, &xml, 1);
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    scan_job(&endpoint, &platen(BitDepth::Bit16)).expect("tiff scan");
+    scan_job(
+        &endpoint,
+        &platen(BitDepth::Bit16),
+        Duration::from_secs(30),
+        &CancelToken::default(),
+    )
+    .expect("tiff scan");
     assert!(
         server.bodies().iter().any(
             |body| body.contains("<scan:DocumentFormatExt>image/tiff</scan:DocumentFormatExt>")
@@ -682,7 +793,12 @@ fn absent_or_unsupported_document_formats_fail_before_creating_a_job() {
         let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, &xml, 1);
         let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
         assert!(matches!(
-            scan_job(&endpoint, &platen(BitDepth::Bit16)),
+            scan_job(
+                &endpoint,
+                &platen(BitDepth::Bit16),
+                Duration::from_secs(30),
+                &CancelToken::default()
+            ),
             Err(AcquireError::UnsupportedDocumentFormat)
         ));
         assert!(!server.posted());
@@ -718,6 +834,8 @@ fn identical_duplex_pages_have_distinct_stable_ids_across_sides_pages_and_batche
     let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit16, MediaSource::AdfDuplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
     )
     .expect("scan");
     assert!(
@@ -772,6 +890,8 @@ fn an_odd_duplex_scan_fails_before_archiving_any_page() {
     let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit16, MediaSource::AdfDuplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
     )
     .expect("scan");
     let root = sandbox("acquire-escl-odd-duplex");
@@ -795,7 +915,12 @@ fn cancelling_a_stalled_document_deletes_the_job_and_the_next_scan_succeeds() {
     let scan_token = token.clone();
     let scan_endpoint = endpoint.clone();
     let scan = thread::spawn(move || {
-        scan_job_with_cancel(&scan_endpoint, &platen(BitDepth::Bit16), &scan_token)
+        scan_job(
+            &scan_endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(30),
+            &scan_token,
+        )
     });
     let started = Instant::now();
     while !server
@@ -817,7 +942,13 @@ fn cancelling_a_stalled_document_deletes_the_job_and_the_next_scan_succeeds() {
     ));
     assert!(cancelled.elapsed() < Duration::from_secs(3));
     assert!(server.deleted_job());
-    let scans = scan_job(&endpoint, &platen(BitDepth::Bit16)).expect("recovery scan");
+    let scans = scan_job(
+        &endpoint,
+        &platen(BitDepth::Bit16),
+        Duration::from_secs(30),
+        &CancelToken::default(),
+    )
+    .expect("recovery scan");
     assert_eq!(scans.len(), 1);
     assert_eq!(
         server
@@ -827,4 +958,149 @@ fn cancelling_a_stalled_document_deletes_the_job_and_the_next_scan_succeeds() {
             .count(),
         2
     );
+}
+
+#[test]
+fn framed_responses_finish_without_waiting_for_tcp_eof() {
+    for mode in [
+        DocumentMode::KeepAliveLength,
+        DocumentMode::KeepAliveChunked,
+    ] {
+        let server = VirtualEsclServer::start(mode);
+        let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+        let scans = scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(2),
+            &CancelToken::default(),
+        )
+        .expect("scan");
+        assert_eq!(scans.len(), 1);
+        assert!(server.deleted_job());
+    }
+}
+
+#[test]
+fn busy_scanner_is_retried_until_a_document_is_ready() {
+    let server = VirtualEsclServer::start(DocumentMode::BusyOnce);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    let scans = scan_job(
+        &endpoint,
+        &platen(BitDepth::Bit16),
+        Duration::from_secs(2),
+        &CancelToken::default(),
+    )
+    .expect("scan");
+    assert_eq!(scans.len(), 1);
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.ends_with("/NextDocument"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn busy_scanner_deadline_returns_scanner_busy_and_deletes_job() {
+    let server = VirtualEsclServer::start(DocumentMode::Busy);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_millis(250),
+            &CancelToken::default()
+        ),
+        Err(AcquireError::Protocol {
+            fault: ProtocolFault::ScannerBusy
+        })
+    ));
+    assert!(server.deleted_job());
+}
+
+#[test]
+fn right_aligned_fourteen_bit_delivery_is_rejected() {
+    let server = VirtualEsclServer::start(DocumentMode::FourteenthBit);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(2),
+            &CancelToken::default()
+        ),
+        Err(AcquireError::AmbiguousBitDepth)
+    ));
+    assert!(server.deleted_job());
+}
+
+#[test]
+fn eight_bit_delivery_cannot_satisfy_a_sixteen_bit_request() {
+    let server = VirtualEsclServer::start(DocumentMode::Png);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(2),
+            &CancelToken::default()
+        ),
+        Err(AcquireError::InsufficientBitDepth {
+            requested: BitDepth::Bit16,
+            effective: BitDepth::Bit8
+        })
+    ));
+}
+
+#[test]
+fn malformed_or_incomplete_chunk_frames_fail_before_decoding() {
+    for mode in [DocumentMode::OverflowChunk, DocumentMode::IncompleteChunk] {
+        let server = VirtualEsclServer::start(mode);
+        let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+        assert!(matches!(
+            scan_job(
+                &endpoint,
+                &platen(BitDepth::Bit16),
+                Duration::from_secs(2),
+                &CancelToken::default()
+            ),
+            Err(AcquireError::Protocol {
+                fault: ProtocolFault::TruncatedChunk | ProtocolFault::UnterminatedChunk
+            })
+        ));
+        assert!(server.deleted_job());
+    }
+}
+
+#[test]
+fn busy_retry_respects_cancellation() {
+    let server = VirtualEsclServer::start(DocumentMode::Busy);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    let cancel = CancelToken::default();
+    let scan_token = cancel.clone();
+    let scan = thread::spawn(move || {
+        scan_job(
+            &endpoint,
+            &platen(BitDepth::Bit16),
+            Duration::from_secs(10),
+            &scan_token,
+        )
+    });
+    let started = Instant::now();
+    while !server
+        .requests()
+        .iter()
+        .any(|request| request.ends_with("/NextDocument"))
+    {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel.cancel();
+    assert!(matches!(
+        scan.join().expect("scan"),
+        Err(AcquireError::Cancelled)
+    ));
+    assert!(server.deleted_job());
 }

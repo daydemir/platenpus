@@ -121,7 +121,7 @@ fn wait_with_deadline(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<bool, AcquireError> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     loop {
         if cancel.is_cancelled() {
             guard.interrupt();
@@ -140,7 +140,7 @@ fn wait_with_deadline(
                 guard.child.take();
                 return Ok(success);
             }
-            Poll::Running if Instant::now() >= deadline => {
+            Poll::Running if started.elapsed() >= timeout => {
                 guard.interrupt();
                 return Err(AcquireError::Timeout {
                     millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),

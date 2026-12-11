@@ -33,10 +33,16 @@ pub enum ProtocolFault {
     MissingLocation,
     #[error("NextDocument failed with status {0}")]
     NextDocumentStatus(u16),
+    #[error("scanner remained busy until the scan deadline")]
+    ScannerBusy,
     #[error("endpoint did not resolve")]
     UnresolvedEndpoint,
     #[error("response headers are incomplete")]
     IncompleteHeaders,
+    #[error("invalid Content-Length")]
+    InvalidContentLength,
+    #[error("malformed SANE device line: {0}")]
+    MalformedDeviceLine(String),
     #[error("response has no status line")]
     MissingStatusLine,
     #[error("response status line is malformed")]
@@ -73,9 +79,13 @@ pub enum AcquireErrorKind {
     ImageDecode,
     TransportIo,
     HelperFailed,
-    Io,
-    Archive(platenpus_core::ErrorKind),
-    Contract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum ErrorKind {
+    Acquire(AcquireErrorKind),
+    Core(platenpus_core::ErrorKind),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,10 +191,9 @@ impl AcquireError {
         }
     }
 
-    pub const fn kind(&self) -> AcquireErrorKind {
-        match self {
-            Self::Io { .. } => AcquireErrorKind::Io,
-            Self::TransportIo { .. } => AcquireErrorKind::TransportIo,
+    pub const fn kind(&self) -> ErrorKind {
+        ErrorKind::Acquire(match self {
+            Self::Io { .. } | Self::TransportIo { .. } => AcquireErrorKind::TransportIo,
             Self::Decode(_) => AcquireErrorKind::ImageDecode,
             Self::EmptyImage | Self::UnsupportedPixelLayout => AcquireErrorKind::UnsupportedRequest,
             Self::PaddedBitDepth { .. } => AcquireErrorKind::PaddedBitDepth,
@@ -208,8 +217,8 @@ impl AcquireError {
             Self::OddDuplexPageCount { .. } => AcquireErrorKind::OddDuplexPageCount,
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
-            Self::Core(error) => AcquireErrorKind::Archive(error.kind()),
-            Self::Contract(_) => AcquireErrorKind::Contract,
-        }
+            Self::Core(error) => return ErrorKind::Core(error.kind()),
+            Self::Contract(_) => return ErrorKind::Core(platenpus_core::ErrorKind::Contract),
+        })
     }
 }

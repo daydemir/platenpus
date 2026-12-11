@@ -13,7 +13,7 @@ use crate::{CancelToken, HardwareScan, backend, requested_dpi};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
-const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_BUFFER_SIZE: usize = 16 * 1024;
 const BACKEND_NAME: &str = "platenpus-escl";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,11 +206,7 @@ impl ScannerCapabilities {
     }
 }
 
-pub fn probe_capabilities(endpoint: &EsclEndpoint) -> Result<ScannerCapabilities, AcquireError> {
-    probe_capabilities_with_cancel(endpoint, &CancelToken::default())
-}
-
-fn probe_capabilities_with_cancel(
+pub fn probe_capabilities(
     endpoint: &EsclEndpoint,
     cancel: &CancelToken,
 ) -> Result<ScannerCapabilities, AcquireError> {
@@ -233,29 +229,6 @@ fn probe_capabilities_with_cancel(
 pub fn scan_job(
     endpoint: &EsclEndpoint,
     settings: &RequestedSettings,
-) -> Result<Vec<HardwareScan>, AcquireError> {
-    scan_job_with_cancel(endpoint, settings, &CancelToken::default())
-}
-
-pub fn scan_job_with_cancel(
-    endpoint: &EsclEndpoint,
-    settings: &RequestedSettings,
-    cancel: &CancelToken,
-) -> Result<Vec<HardwareScan>, AcquireError> {
-    scan_job_with_timeout_and_cancel(endpoint, settings, SCAN_TIMEOUT, cancel)
-}
-
-pub fn scan_job_with_timeout(
-    endpoint: &EsclEndpoint,
-    settings: &RequestedSettings,
-    scan_timeout: Duration,
-) -> Result<Vec<HardwareScan>, AcquireError> {
-    scan_job_with_timeout_and_cancel(endpoint, settings, scan_timeout, &CancelToken::default())
-}
-
-fn scan_job_with_timeout_and_cancel(
-    endpoint: &EsclEndpoint,
-    settings: &RequestedSettings,
     scan_timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<Vec<HardwareScan>, AcquireError> {
@@ -271,7 +244,7 @@ fn scan_job_with_timeout_and_cancel(
             requested: settings.bit_depth_per_channel,
         });
     }
-    let capabilities = probe_capabilities_with_cancel(endpoint, cancel)?;
+    let capabilities = probe_capabilities(endpoint, cancel)?;
     let source_capabilities =
         capabilities
             .source(settings.media_source)
@@ -312,21 +285,16 @@ fn scan_job_with_timeout_and_cancel(
     let location = created
         .header("location")
         .ok_or_else(|| AcquireError::protocol(ProtocolFault::MissingLocation))?;
-    let job_path = job_path(endpoint, &location);
+    let job_path = job_path(endpoint, location);
     let guard = EsclJobGuard::new(endpoint, job_path.clone());
     cancel.check()?;
     let device = capabilities.device()?;
     let backend = backend(BACKEND_NAME)?;
     let mut scans = Vec::new();
+    let started = Instant::now();
+    let target = format!("{job_path}/NextDocument");
     loop {
-        let document = request(
-            endpoint,
-            "GET",
-            &format!("{job_path}/NextDocument"),
-            None,
-            scan_timeout,
-            cancel,
-        )?;
+        let document = next_document(endpoint, &target, started, scan_timeout, cancel)?;
         if document.status == 404 {
             break;
         }
@@ -357,6 +325,43 @@ fn scan_job_with_timeout_and_cancel(
         return Err(AcquireError::protocol(ProtocolFault::EmptyScan));
     }
     Ok(scans)
+}
+
+fn next_document(
+    endpoint: &EsclEndpoint,
+    target: &str,
+    started: Instant,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, AcquireError> {
+    let mut busy = false;
+    loop {
+        cancel.check()?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(if busy {
+                AcquireError::protocol(ProtocolFault::ScannerBusy)
+            } else {
+                timeout_error(timeout)
+            });
+        }
+        let result = request(endpoint, "GET", target, None, remaining, cancel);
+        cancel.check()?;
+        match result {
+            Ok(response) if response.status == 503 => {
+                busy = true;
+                std::thread::sleep(CANCEL_POLL.min(timeout.saturating_sub(started.elapsed())));
+            }
+            Err(error)
+                if busy
+                    && (matches!(error, AcquireError::Timeout { .. })
+                        || started.elapsed() >= timeout) =>
+            {
+                return Err(AcquireError::protocol(ProtocolFault::ScannerBusy));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn job_path(endpoint: &EsclEndpoint, location: &str) -> String {
@@ -641,11 +646,11 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn header(&self, name: &str) -> Option<String> {
+    fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone())
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -658,17 +663,26 @@ fn request(
     cancel: &CancelToken,
 ) -> Result<HttpResponse, AcquireError> {
     cancel.check()?;
+    let started = Instant::now();
     let authority = endpoint.authority();
     let address = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|source| AcquireError::transport(authority.clone(), source))?
         .next()
         .ok_or_else(|| AcquireError::protocol(ProtocolFault::UnresolvedEndpoint))?;
-    let mut stream = TcpStream::connect_timeout(&address, timeout)
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(timeout_error(timeout));
+    }
+    let mut stream = TcpStream::connect_timeout(&address, remaining)
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
+    cancel.check()?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(timeout_error(timeout));
+    }
     stream
-        .set_read_timeout(Some(timeout.min(CANCEL_POLL)))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .set_write_timeout(Some(remaining))
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
     let content = body.map(|(_, bytes)| bytes);
     let mut head =
@@ -688,40 +702,154 @@ fn request(
         })
         .and_then(|()| stream.flush())
         .map_err(|source| AcquireError::transport(authority.clone(), source))?;
-    let mut raw = Vec::new();
-    let mut buffer = [0; 16 * 1024];
-    let started = Instant::now();
-    loop {
-        cancel.check()?;
-        if started.elapsed() >= timeout {
-            return Err(AcquireError::Timeout {
-                millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            });
-        }
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => raw.extend_from_slice(&buffer[..count]),
-            Err(source)
-                if matches!(
-                    source.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(source) => return Err(AcquireError::transport(authority, source)),
-        }
+    ResponseReader {
+        stream,
+        authority,
+        started,
+        timeout,
+        cancel,
     }
-    cancel.check()?;
-    parse_response(raw)
+    .response()
 }
 
-fn parse_response(raw: Vec<u8>) -> Result<HttpResponse, AcquireError> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| AcquireError::protocol(ProtocolFault::IncompleteHeaders))?;
-    let header_text = String::from_utf8_lossy(&raw[..split]);
-    let body = raw[split + 4..].to_vec();
+fn timeout_error(timeout: Duration) -> AcquireError {
+    AcquireError::Timeout {
+        millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+struct ResponseReader<'a> {
+    stream: TcpStream,
+    authority: String,
+    started: Instant,
+    timeout: Duration,
+    cancel: &'a CancelToken,
+}
+
+impl ResponseReader<'_> {
+    fn read_more(&mut self, bytes: &mut Vec<u8>) -> Result<bool, AcquireError> {
+        let mut buffer = [0; READ_BUFFER_SIZE];
+        loop {
+            self.cancel.check()?;
+            let remaining = self.timeout.saturating_sub(self.started.elapsed());
+            if remaining.is_zero() {
+                return Err(timeout_error(self.timeout));
+            }
+            self.stream
+                .set_read_timeout(Some(remaining.min(CANCEL_POLL)))
+                .map_err(|source| AcquireError::transport(&self.authority, source))?;
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return Ok(false),
+                Ok(count) => {
+                    bytes.extend_from_slice(&buffer[..count]);
+                    return Ok(true);
+                }
+                Err(source)
+                    if matches!(
+                        source.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(source) => return Err(AcquireError::transport(&self.authority, source)),
+            }
+        }
+    }
+
+    fn response(mut self) -> Result<HttpResponse, AcquireError> {
+        let mut raw = Vec::new();
+        let split = loop {
+            if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break split;
+            }
+            if !self.read_more(&mut raw)? {
+                return Err(AcquireError::protocol(ProtocolFault::IncompleteHeaders));
+            }
+        };
+        let mut response = parse_headers(&raw[..split])?;
+        let mut body = raw.split_off(split + 4);
+        response.body = if response.header("transfer-encoding").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+        }) {
+            self.chunked(body)?
+        } else if let Some(length) = response.header("content-length") {
+            let expected = length
+                .parse::<usize>()
+                .map_err(|_| AcquireError::protocol(ProtocolFault::InvalidContentLength))?;
+            while body.len() < expected && self.read_more(&mut body)? {}
+            if body.len() < expected {
+                return Err(AcquireError::protocol(ProtocolFault::TruncatedBody {
+                    received: body.len(),
+                    expected,
+                }));
+            }
+            body.truncate(expected);
+            body
+        } else if matches!(response.status, 204 | 304) {
+            Vec::new()
+        } else {
+            while self.read_more(&mut body)? {}
+            body
+        };
+        self.cancel.check()?;
+        Ok(response)
+    }
+
+    fn chunked(&mut self, mut body: Vec<u8>) -> Result<Vec<u8>, AcquireError> {
+        let mut decoded = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let line_end = self.chunk_line(&mut body, cursor)?;
+            let header = std::str::from_utf8(&body[cursor..line_end])
+                .map_err(|_| AcquireError::protocol(ProtocolFault::NonUtf8Chunk))?;
+            let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| AcquireError::protocol(ProtocolFault::InvalidChunkSize))?;
+            cursor = line_end + 2;
+            if size == 0 {
+                loop {
+                    let end = self.chunk_line(&mut body, cursor)?;
+                    if end == cursor {
+                        return Ok(decoded);
+                    }
+                    cursor = end + 2;
+                }
+            }
+            let end = cursor
+                .checked_add(size)
+                .and_then(|end| end.checked_add(2))
+                .ok_or_else(|| AcquireError::protocol(ProtocolFault::TruncatedChunk))?;
+            while body.len() < end && self.read_more(&mut body)? {}
+            if body.len() < end || &body[end - 2..end] != b"\r\n" {
+                return Err(AcquireError::protocol(ProtocolFault::TruncatedChunk));
+            }
+            decoded.extend_from_slice(&body[cursor..end - 2]);
+            cursor = end;
+            if cursor >= READ_BUFFER_SIZE || cursor == body.len() {
+                body.drain(..cursor);
+                cursor = 0;
+            }
+        }
+    }
+
+    fn chunk_line(&mut self, body: &mut Vec<u8>, cursor: usize) -> Result<usize, AcquireError> {
+        loop {
+            if let Some(end) = body[cursor..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+            {
+                return Ok(cursor + end);
+            }
+            if !self.read_more(body)? {
+                return Err(AcquireError::protocol(ProtocolFault::UnterminatedChunk));
+            }
+        }
+    }
+}
+
+fn parse_headers(raw: &[u8]) -> Result<HttpResponse, AcquireError> {
+    let header_text = String::from_utf8_lossy(raw);
     let mut lines = header_text.split("\r\n");
     let status_line = lines
         .next()
@@ -736,75 +864,10 @@ fn parse_response(raw: Vec<u8>) -> Result<HttpResponse, AcquireError> {
             let (name, value) = line.split_once(':')?;
             Some((name.trim().to_owned(), value.trim().to_owned()))
         })
-        .collect::<Vec<_>>();
-    let chunked = headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-    });
-    let body = match chunked {
-        true => decode_chunked(&body)?,
-        false => body,
-    };
-    let body = match headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-    {
-        Some(expected) if !chunked && body.len() < expected => {
-            return Err(AcquireError::protocol(ProtocolFault::TruncatedBody {
-                received: body.len(),
-                expected,
-            }));
-        }
-        _ => body,
-    };
+        .collect();
     Ok(HttpResponse {
         status,
         headers,
-        body,
+        body: Vec::new(),
     })
-}
-
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AcquireError> {
-    let mut decoded = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let line_end = body[cursor..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| AcquireError::protocol(ProtocolFault::UnterminatedChunk))?;
-        let header = std::str::from_utf8(&body[cursor..cursor + line_end])
-            .map_err(|_| AcquireError::protocol(ProtocolFault::NonUtf8Chunk))?;
-        let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| AcquireError::protocol(ProtocolFault::InvalidChunkSize))?;
-        cursor += line_end + 2;
-        if size == 0 {
-            return Ok(decoded);
-        }
-        let next = cursor
-            .checked_add(size)
-            .and_then(|end| end.checked_add(2))
-            .ok_or_else(|| AcquireError::protocol(ProtocolFault::TruncatedChunk))?;
-        if next > body.len() {
-            return Err(AcquireError::protocol(ProtocolFault::TruncatedChunk));
-        }
-        decoded.extend_from_slice(&body[cursor..next - 2]);
-        cursor = next;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunk_sizes_must_fit_inside_the_received_body() {
-        let header = format!("{:x}\r\n", usize::MAX);
-        assert!(matches!(
-            decode_chunked(header.as_bytes()),
-            Err(AcquireError::Protocol {
-                fault: ProtocolFault::TruncatedChunk
-            })
-        ));
-    }
 }

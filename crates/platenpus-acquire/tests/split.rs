@@ -353,3 +353,44 @@ fn blank_print_regions_are_still_split() {
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].status, SplitStatus::Detected);
 }
+
+#[test]
+fn re_split_supersedes_existing_geometry_heads() {
+    let sheet = render_sheet(1400, 1000, &four_rotated_prints());
+    let (root, capture_id) = ingest_sheet("acquire-resplit", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let first = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    let second = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions {
+            foreground_threshold: platenpus_contracts::NonNegativeFinite::new(10.0)
+                .expect("threshold"),
+            ..SplitOptions::default()
+        },
+        &producer,
+    )
+    .expect("resplit");
+    assert_eq!(first.receipts.len(), 4);
+    assert_eq!(second.receipts.len(), first.receipts.len());
+    for (old, new) in first.receipts.iter().zip(&second.receipts) {
+        let old: platenpus_contracts::ItemGeometryRecord =
+            serde_json::from_str(old.record_raw().get()).expect("old");
+        let new: platenpus_contracts::ItemGeometryRecord =
+            serde_json::from_str(new.record_raw().get()).expect("new");
+        assert_eq!(new.revision.get(), 2);
+        assert_eq!(new.logical_item_id, old.logical_item_id);
+        assert_eq!(new.supersedes, Some(old.id.clone()));
+        assert_ne!(new.id, old.id);
+    }
+    assert_eq!(entries(&root).expect("entries").len(), 9);
+    assert!(verify(&root, None).expect("verify").ok);
+}

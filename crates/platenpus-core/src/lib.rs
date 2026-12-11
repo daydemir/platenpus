@@ -15,7 +15,8 @@ pub use fsx::hash_file;
 pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
     ArchiveSummary, Attachment, CaptureAsset, HardwareIngestRequest, IngestRequest, LedgerRepair,
-    RepairReceipt, SealedReceipt, SidecarDir, append, archived_digests, capture_asset, entries,
-    geometry_heads, ingest_file, ingest_hardware_capture, init, repair_manifest, status, verify,
+    RepairReceipt, SealedReceipt, SidecarDir, append, append_batch, archived_digests,
+    capture_asset, entries, geometry_heads, ingest_file, ingest_hardware_capture, init,
+    repair_manifest, status, verify,
 };
 pub use verify::{ArchiveIssue, IssueKind, VerificationIssue, VerificationReport};

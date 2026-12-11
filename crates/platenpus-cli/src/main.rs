@@ -2,9 +2,9 @@
 
 use clap::{ArgGroup, Parser, Subcommand, value_parser};
 use platenpus_acquire::{
-    AcquireError, AcquireErrorKind, ArchiveIntent, EsclEndpoint, FolderIngestRequest, PairOptions,
-    SaneAdapter, ScannerBackend, SplitOptions, WatchOptions, ingest_folder, inspect_file,
-    pair_captures, split_capture,
+    AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ErrorKind as AcquisitionErrorKind,
+    EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter, ScannerBackend, SplitOptions,
+    WatchOptions, ingest_folder, inspect_file, pair_captures, split_capture,
 };
 use platenpus_contracts::{
     BatchId, BitDepth, FlipModel, MediaSource, NonBlankText, NonNegativeFinite, OpenUnitInterval,
@@ -16,8 +16,10 @@ use platenpus_core::{
     ingest_file, init, repair_manifest, status, verify,
 };
 use serde::Serialize;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 const PRODUCER_VERSION: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
@@ -150,6 +152,8 @@ enum Command {
         media_source: MediaSource,
         #[arg(long)]
         request_ir: bool,
+        #[arg(long, default_value = "120")]
+        timeout_secs: NonZeroU64,
     },
     #[command(about = "Split a flatbed capture into item geometry records")]
     Split {
@@ -272,8 +276,17 @@ impl CliError {
                 message: error.to_string(),
                 detail: error.detail(),
             },
+            Self::Acquire(AcquireError::Contract(error)) => ErrorOutput {
+                error_kind: ErrorKind::Core(platenpus_core::ErrorKind::Contract),
+                message: error.to_string(),
+                detail: Some(ErrorDetail::Contract(error)),
+            },
             Self::Acquire(error) => {
-                ErrorOutput::new(ErrorKind::Acquire(error.kind()), error.to_string())
+                let kind = match error.kind() {
+                    AcquisitionErrorKind::Acquire(kind) => ErrorKind::Acquire(kind),
+                    AcquisitionErrorKind::Core(kind) => ErrorKind::Core(kind),
+                };
+                ErrorOutput::new(kind, error.to_string())
             }
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKind::Cli(CliErrorKind::VerificationFailed),
@@ -297,8 +310,12 @@ fn producer_version() -> Result<ProducerVersion, CliError> {
     Ok(ProducerVersion::new(PRODUCER_VERSION).map_err(CoreError::from)?)
 }
 
-fn sane_backend(binary: PathBuf, device_id: &str) -> Result<ScannerBackend, CliError> {
-    let adapter = SaneAdapter::new(binary);
+fn sane_backend(
+    binary: PathBuf,
+    device_id: &str,
+    timeout: Duration,
+) -> Result<ScannerBackend, CliError> {
+    let adapter = SaneAdapter::new(binary).with_timeout(timeout);
     let device = adapter
         .list_devices()?
         .into_iter()
@@ -395,7 +412,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
             bit_depth,
             media_source,
             request_ir,
+            timeout_secs,
         } => {
+            if request_ir {
+                return Err(AcquireError::UnsupportedIr.into());
+            }
+            let timeout = Duration::from_secs(timeout_secs.get());
             let settings = RequestedSettings {
                 dpi,
                 bit_depth_per_channel: bit_depth,
@@ -403,14 +425,16 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 request_ir,
                 exposure_ev: None,
             };
-            let backend = escl
-                .map(ScannerBackend::Escl)
-                .map(Ok)
-                .or_else(|| sane_device.map(|device| sane_backend(sane_binary, device.as_str())))
-                .ok_or_else(|| {
-                    CliError::InvalidArguments("select --escl or --sane-device".to_owned())
-                })??;
-            let scans = backend.scan(&settings)?;
+            let backend = match (escl, sane_device) {
+                (Some(endpoint), None) => ScannerBackend::Escl(endpoint),
+                (None, Some(device)) => sane_backend(sane_binary, device.as_str(), timeout)?,
+                _ => {
+                    return Err(CliError::InvalidArguments(
+                        "select --escl or --sane-device".to_owned(),
+                    ));
+                }
+            };
+            let scans = backend.scan(&settings, timeout, &CancelToken::default())?;
             emit(&platenpus_acquire::acquire_and_archive(
                 root,
                 scans,

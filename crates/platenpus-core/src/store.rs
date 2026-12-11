@@ -7,7 +7,7 @@ use platenpus_contracts::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use crate::ledger::{
@@ -266,6 +266,71 @@ pub fn append(
     admit(&record, logical)?;
     install_staged(staged)?;
     commit_locked(root, &audit.hashes, record)
+}
+
+enum BatchAdmission {
+    Settled(SealedReceipt),
+    New(LedgerRecord),
+}
+
+pub fn append_batch(
+    root: &Path,
+    records: Vec<LedgerRecord>,
+) -> Result<Vec<SealedReceipt>, CoreError> {
+    let (_lock, chain, audit, mut logical) = locked_and_checked(root)?;
+    let admissions = records
+        .into_iter()
+        .map(|record| {
+            record.validate().map_err(CoreError::Contract)?;
+            if let LedgerRecord::Capture(capture) = &record {
+                return Err(invariant(&capture.id, IssueKind::UnmeasuredCaptureAppend));
+            }
+            if let Some(receipt) = settled(root, &chain, &record)? {
+                return Ok(BatchAdmission::Settled(receipt));
+            }
+            check_assets(root, &record, &[])?;
+            fail_fast(logical.observe(&record))?;
+            Ok(BatchAdmission::New(record))
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    fail_fast(logical.final_issues())?;
+    let count = admissions
+        .iter()
+        .filter(|admission| matches!(admission, BatchAdmission::New(_)))
+        .count();
+    let batch_size = NonZeroUsize::new(count).filter(|size| size.get() > 1);
+    let mut remaining = count;
+    let mut hashes = audit.hashes;
+    let mut pending = Vec::new();
+    let receipts = admissions
+        .into_iter()
+        .map(|admission| match admission {
+            BatchAdmission::Settled(receipt) => Ok(receipt),
+            BatchAdmission::New(record) => {
+                remaining -= 1;
+                let previous = hashes.last().cloned();
+                let entry = match batch_size.filter(|_| remaining == 0) {
+                    Some(size) => LedgerEntry::seal_batch_tail(previous, record, size)?,
+                    None => LedgerEntry::seal(previous, record)?,
+                };
+                hashes.push(entry.entry_sha256().clone());
+                serde_json::to_writer(&mut pending, &entry)?;
+                pending.push(b'\n');
+                Ok(SealedReceipt::seal(hashes.len(), &entry))
+            }
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    if !pending.is_empty() {
+        let path = fsx::ledger_path(root);
+        let mut ledger = fsx::read_bytes(&path)?;
+        ledger.extend(pending);
+        fsx::write_atomic(&path, &ledger)?;
+        fsx::write_json_atomic(
+            &fsx::manifest_path(root),
+            &ArchiveManifest::from_hashes(&hashes),
+        )?;
+    }
+    Ok(receipts)
 }
 
 fn require_attached(record: &LedgerRecord, staged: &[AssetDigestRef]) -> Result<(), CoreError> {
@@ -682,13 +747,6 @@ pub fn geometry_heads(
         let LedgerRecord::Geometry(geometry) = record else {
             continue;
         };
-        let matches = geometry
-            .front_region
-            .as_ref()
-            .is_some_and(|region| &region.capture.capture_id == capture_id);
-        if !matches {
-            continue;
-        }
         let supersedes_head = heads
             .get(&geometry.logical_item_id)
             .is_none_or(|head| head.revision < geometry.revision);
@@ -696,7 +754,20 @@ pub fn geometry_heads(
             heads.insert(geometry.logical_item_id.clone(), geometry.as_ref().clone());
         }
     }
-    let mut ordered = heads.into_values().collect::<Vec<_>>();
+    let mut ordered = heads
+        .into_values()
+        .filter(|geometry| {
+            if let Some(region) = &geometry.front_region {
+                &region.capture.capture_id == capture_id
+            } else {
+                geometry
+                    .back_association
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| &capture.capture_id == capture_id)
+            }
+        })
+        .collect::<Vec<_>>();
     ordered.sort_by_key(|geometry| (geometry.sequence_index, geometry.logical_item_id.clone()));
     Ok(ordered)
 }

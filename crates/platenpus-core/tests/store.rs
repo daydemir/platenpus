@@ -3894,3 +3894,108 @@ fn a_causally_inverted_render_is_refused_and_reported() {
         SEEDED + 2
     );
 }
+
+#[test]
+fn batch_append_admits_all_records_before_publishing_any() {
+    let boxed = WorkedBox::seeded("batch-atomic");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let manifest = boxed.root.join("archive/manifest.json");
+    let before = (
+        std::fs::read(&ledger).expect("ledger"),
+        std::fs::read(&manifest).expect("manifest"),
+    );
+    let first = evaluation_record("eval_batch_a");
+    let second = evaluation_record("eval_batch_b");
+    let invalid = LedgerRecord::from_json(&geometry(
+        "geom_batch_bad",
+        1,
+        "item_batch_bad",
+        &digest("f"),
+    ))
+    .expect("record");
+    assert!(platenpus_core::append_batch(&boxed.root, vec![first.clone(), invalid]).is_err());
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), before.0);
+    assert_eq!(std::fs::read(&manifest).expect("manifest"), before.1);
+    let receipts = platenpus_core::append_batch(&boxed.root, vec![first.clone(), second.clone()])
+        .expect("batch");
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|receipt| receipt.sequence)
+            .collect::<Vec<_>>(),
+        [SEEDED + 1, SEEDED + 2]
+    );
+    let replay = platenpus_core::append_batch(&boxed.root, vec![first, second]).expect("replay");
+    assert_eq!(receipts, replay);
+    assert_eq!(entry_count(&boxed.root), SEEDED + 2);
+    assert!(boxed.report().ok);
+}
+
+#[test]
+fn a_complete_batch_is_one_repairable_manifest_commit() {
+    let boxed = WorkedBox::seeded("batch-recovery");
+    let prior = stored_manifest(&boxed.root);
+    let receipts = platenpus_core::append_batch(
+        &boxed.root,
+        vec![
+            evaluation_record("eval_batch_1"),
+            evaluation_record("eval_batch_2"),
+            evaluation_record("eval_batch_3"),
+        ],
+    )
+    .expect("batch");
+    let committed = stored_manifest(&boxed.root);
+    assert_eq!(committed.record_count, prior.record_count + 3);
+    write_manifest(
+        &boxed.root,
+        1,
+        Some(&receipts[0].entry_sha256),
+        receipts[0].sequence,
+    );
+    assert!(matches!(
+        boxed.repair(),
+        Err(CoreError::Archive(ArchiveIssue::ManifestMismatch { .. }))
+    ));
+    write_manifest(
+        &boxed.root,
+        1,
+        prior.head_entry_sha256.as_ref(),
+        prior.record_count,
+    );
+    assert_eq!(
+        boxed.report().archive_issues,
+        [ArchiveIssue::ManifestBehindLedger {
+            manifest_seq: prior.record_count,
+            ledger_seq: committed.record_count,
+        }]
+    );
+    assert_eq!(boxed.repair().expect("repair").manifest, committed);
+    assert!(boxed.report().ok);
+}
+
+#[test]
+fn the_batch_boundary_is_covered_by_the_ledger_hash() {
+    let boxed = WorkedBox::seeded("batch-boundary-hash");
+    platenpus_core::append_batch(
+        &boxed.root,
+        vec![
+            evaluation_record("eval_batch_1"),
+            evaluation_record("eval_batch_2"),
+        ],
+    )
+    .expect("batch");
+    let text = std::fs::read_to_string(boxed.ledger()).expect("ledger");
+    assert!(text.contains(r#""batch_record_count":2"#));
+    std::fs::write(
+        boxed.ledger(),
+        text.replace(r#""batch_record_count":2"#, r#""batch_record_count":3"#),
+    )
+    .expect("tamper");
+    assert!(
+        boxed
+            .report()
+            .archive_issues
+            .iter()
+            .any(|issue| matches!(issue, ArchiveIssue::ChainMismatch { .. }))
+    );
+}

@@ -4,7 +4,7 @@ use platenpus_contracts::{
     ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions,
     PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
 };
-use platenpus_core::{LedgerRecord, SealedReceipt, append, capture_asset};
+use platenpus_core::{LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads};
 use serde::Serialize;
 use std::path::Path;
 
@@ -90,18 +90,26 @@ pub fn split_capture(
         capture_id: capture_id.clone(),
         sha256: asset.digest.clone(),
     };
-    let mut receipts = Vec::new();
+    let heads = geometry_heads(root, capture_id)?;
+    let mut records = Vec::new();
     for (position, region) in regions.iter().enumerate() {
         if region.status != SplitStatus::Detected {
             continue;
         }
-        let record = geometry_record(position, region, &capture, producer_version)?;
-        receipts.push(append(root, LedgerRecord::Geometry(Box::new(record)), &[])?);
+        let mut record = geometry_record(position, region, &capture, producer_version)?;
+        if let Some(previous) = heads
+            .iter()
+            .find(|head| head.logical_item_id == record.logical_item_id)
+        {
+            record.back_association = previous.back_association.clone();
+            record = crate::supersede_geometry(record, previous)?;
+        }
+        records.push(LedgerRecord::Geometry(Box::new(record)));
     }
     Ok(SplitReport {
         capture_id: capture_id.clone(),
         regions,
-        receipts,
+        receipts: append_batch(root, records)?,
     })
 }
 
@@ -293,7 +301,8 @@ fn components(
 }
 
 fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandidate> {
-    let hull = convex_hull(component.boundary.clone());
+    let boundary_count = component.boundary.len() as f64;
+    let hull = convex_hull(component.boundary);
     let obb = min_area_rect(&hull)?;
     let area = f64::from(component.area);
     let obb_area = obb.width * obb.height;
@@ -301,7 +310,6 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         true => area / obb_area,
         false => 0.0,
     };
-    let boundary_count = component.boundary.len() as f64;
     let contrast = match boundary_count > 0.0 {
         true => component.boundary_distance / boundary_count,
         false => 0.0,

@@ -72,21 +72,13 @@ impl SaneAdapter {
         let text = String::from_utf8_lossy(&output.stdout);
         let mut devices = text
             .lines()
-            .filter_map(parse_device_line)
-            .collect::<Vec<_>>();
+            .map(parse_device_line)
+            .collect::<Result<Vec<_>, _>>()?;
         devices.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
         Ok(devices)
     }
 
     pub fn scan(
-        &self,
-        device: &SaneDevice,
-        settings: &RequestedSettings,
-    ) -> Result<Vec<HardwareScan>, AcquireError> {
-        self.scan_with_cancel(device, settings, &CancelToken::default())
-    }
-
-    pub fn scan_with_cancel(
         &self,
         device: &SaneDevice,
         settings: &RequestedSettings,
@@ -205,10 +197,50 @@ const fn sane_source(source: MediaSource) -> &'static str {
     }
 }
 
-fn parse_device_line(line: &str) -> Option<SaneDevice> {
-    let mut parts = line.split('|');
-    let id = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
-    let vendor = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
-    let model = NonBlankText::new(parts.next()?.trim().to_owned()).ok()?;
-    Some(SaneDevice { id, vendor, model })
+fn parse_device_line(line: &str) -> Result<SaneDevice, AcquireError> {
+    let fields = line.split('|').collect::<Vec<_>>();
+    let [id, vendor, model, device_type] = fields.as_slice() else {
+        return Err(AcquireError::protocol(ProtocolFault::MalformedDeviceLine(
+            line.to_owned(),
+        )));
+    };
+    let text = |value: &str| {
+        NonBlankText::new(value.trim()).map_err(|_| {
+            AcquireError::protocol(ProtocolFault::MalformedDeviceLine(line.to_owned()))
+        })
+    };
+    text(device_type)?;
+    Ok(SaneDevice {
+        id: text(id)?,
+        vendor: text(vendor)?,
+        model: text(model)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_device_lines_are_rejected() -> Result<(), AcquireError> {
+        for line in [
+            "",
+            "device|vendor|model",
+            "device||model|type",
+            "device|vendor|model|",
+            "device|vendor|model|type|extra",
+        ] {
+            assert!(matches!(
+                parse_device_line(line),
+                Err(AcquireError::Protocol {
+                    fault: ProtocolFault::MalformedDeviceLine(_)
+                })
+            ));
+        }
+        let parsed = parse_device_line("device|vendor|model|flatbed scanner")?;
+        assert_eq!(parsed.id.as_str(), "device");
+        assert_eq!(parsed.vendor.as_str(), "vendor");
+        assert_eq!(parsed.model.as_str(), "model");
+        Ok(())
+    }
 }

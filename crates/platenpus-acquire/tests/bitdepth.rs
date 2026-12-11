@@ -1,5 +1,5 @@
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbImage};
-use platenpus_acquire::{AcquireError, HardwareScan, ImageInspection, inspect_bytes};
+use platenpus_acquire::{AcquireError, DepthVerdict, HardwareScan, ImageInspection, inspect_bytes};
 use platenpus_contracts::{
     Backend, BitDepth, ChannelOrder, ContainerBitDepth, Device, ExifOrientation, MediaSource,
     NonBlankText, PositiveFinite, RequestedSettings, TransferFunction, Transport,
@@ -63,9 +63,12 @@ fn right_aligned_twelve_bit() -> DynamicImage {
 
 fn assert_true16(inspection: &ImageInspection) {
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
-    assert!(!inspection.padded_bit_depth());
-    assert!(!inspection.is_ambiguous_right_aligned());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Native {
+            bits: BitDepth::Bit16
+        }
+    );
     assert_eq!(inspection.channel_order(), ChannelOrder::Rgb);
 }
 
@@ -78,15 +81,16 @@ fn true_16_bit_png_and_tiff_keep_full_precision() {
 }
 
 #[test]
-fn dark_true_16_bit_samples_are_not_mistaken_for_eight_bit_data() {
+fn dark_samples_without_high_bits_are_ambiguous() {
     let bytes = png_with_dpi(&encode(&dark_16bit(), ImageFormat::Png), 300);
-    assert_true16(&inspect_bytes(&bytes).expect("inspect"));
-    assert!(
-        measured(bytes, BitDepth::Bit16)
-            .expect("measured")
-            .actual()
-            .effective_bit_depth_verified
+    assert_eq!(
+        inspect_bytes(&bytes).expect("inspect").depth_verdict(),
+        DepthVerdict::RightAligned { max_bits: 13 }
     );
+    assert!(matches!(
+        measured(bytes, BitDepth::Bit16),
+        Err(AcquireError::AmbiguousBitDepth)
+    ));
 }
 
 #[test]
@@ -94,16 +98,24 @@ fn eight_bit_samples_padded_into_sixteen_bit_are_rejected() {
     let bytes = encode(&high_byte_padded_sixteen(), ImageFormat::Png);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit8);
-    assert!(inspection.padded_bit_depth());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Padded {
+            bits: BitDepth::Bit8
+        }
+    );
 }
 
 #[test]
 fn left_shifted_samples_with_a_zero_low_byte_are_padded() {
     let bytes = encode(&low_byte_zero_sixteen(), ImageFormat::Png);
     let inspection = inspect_bytes(&bytes).expect("inspect");
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit8);
-    assert!(inspection.padded_bit_depth());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Padded {
+            bits: BitDepth::Bit8
+        }
+    );
 }
 
 #[test]
@@ -111,8 +123,12 @@ fn unshifted_eight_bit_samples_in_a_sixteen_bit_container_are_padded() {
     let bytes = encode(&unshifted_eight_in_sixteen(), ImageFormat::Png);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit8);
-    assert!(inspection.padded_bit_depth());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Padded {
+            bits: BitDepth::Bit8
+        }
+    );
 }
 
 #[test]
@@ -120,8 +136,12 @@ fn eight_bit_containers_are_reported_without_padding() {
     let bytes = encode(&eight_bit(), ImageFormat::Png);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit8);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit8);
-    assert!(!inspection.padded_bit_depth());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Native {
+            bits: BitDepth::Bit8
+        }
+    );
 }
 
 #[test]
@@ -133,8 +153,12 @@ fn left_aligned_twelve_bit_samples_report_twelve_bits() {
     let bytes = encode(&dynamic, ImageFormat::Png);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit12);
-    assert!(inspection.padded_bit_depth());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Padded {
+            bits: BitDepth::Bit12
+        }
+    );
 }
 
 fn measured(bytes: Vec<u8>, requested_depth: BitDepth) -> Result<HardwareScan, AcquireError> {
@@ -168,9 +192,10 @@ fn right_aligned_twelve_bit_samples_are_ambiguous() {
     let bytes = png_with_dpi(&encode(&right_aligned_twelve_bit(), ImageFormat::Png), 300);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
-    assert!(!inspection.padded_bit_depth());
-    assert!(inspection.is_ambiguous_right_aligned());
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::RightAligned { max_bits: 12 }
+    );
     for depth in [BitDepth::Bit8, BitDepth::Bit12, BitDepth::Bit16] {
         assert!(matches!(
             measured(bytes.clone(), depth),
@@ -194,8 +219,10 @@ fn replicated_samples_are_detected_at_each_precision() {
         }));
         let bytes = encode(&image, ImageFormat::Png);
         let inspection = inspect_bytes(&bytes).expect("inspect");
-        assert_eq!(inspection.effective_bit_depth(), depth);
-        assert!(inspection.padded_bit_depth());
+        assert_eq!(
+            inspection.depth_verdict(),
+            DepthVerdict::Padded { bits: depth }
+        );
     }
 }
 
@@ -221,7 +248,12 @@ fn alpha_is_measured_but_excluded_from_the_colour_sample_stream() {
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert!(inspection.has_alpha());
     assert_eq!(inspection.channel_order(), ChannelOrder::Rgb);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
+    assert_eq!(
+        inspection.depth_verdict(),
+        DepthVerdict::Native {
+            bits: BitDepth::Bit16
+        }
+    );
 }
 
 #[test]
@@ -277,4 +309,87 @@ fn tiff_without_resolution_unit_defaults_to_inches_and_reads_orientation() {
         inspection.dimensions().exif_orientation,
         ExifOrientation::Rotate90
     );
+}
+
+#[test]
+fn right_aligned_samples_at_each_precision_are_ambiguous() {
+    for max_bits in [10, 12, 13, 14, 15] {
+        let dynamic = DynamicImage::ImageLuma16(ImageBuffer::from_fn(1 << max_bits, 1, |x, _| {
+            image::Luma([x as u16])
+        }));
+        let bytes = png_with_dpi(&encode(&dynamic, ImageFormat::Png), 300);
+        assert_eq!(
+            inspect_bytes(&bytes).expect("inspect").depth_verdict(),
+            DepthVerdict::RightAligned { max_bits }
+        );
+        assert!(matches!(
+            measured(bytes, BitDepth::Bit16),
+            Err(AcquireError::AmbiguousBitDepth)
+        ));
+    }
+}
+
+#[test]
+fn native_eight_bit_samples_are_insufficient_for_sixteen_bit_requests() {
+    let bytes = png_with_dpi(&encode(&eight_bit(), ImageFormat::Png), 300);
+    assert!(matches!(
+        measured(bytes, BitDepth::Bit16),
+        Err(AcquireError::InsufficientBitDepth {
+            requested: BitDepth::Bit16,
+            effective: BitDepth::Bit8
+        })
+    ));
+}
+
+#[test]
+fn jpeg_jfif_densities_in_inches_and_centimeters_are_measured() {
+    for (unit, scale) in [(1, 1.0), (2, 2.54)] {
+        let jpeg = encode(&eight_bit(), ImageFormat::Jpeg);
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend([0xff, 0xe0, 0, 16]);
+        bytes.extend(b"JFIF\0");
+        bytes.extend([1, 2, unit]);
+        bytes.extend(100u16.to_be_bytes());
+        bytes.extend(200u16.to_be_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend(&jpeg[2..]);
+        let dpi = inspect_bytes(&bytes).expect("inspect").dpi().expect("dpi");
+        assert_eq!(dpi.x.get(), 100.0 * scale);
+        assert_eq!(dpi.y.get(), 200.0 * scale);
+    }
+}
+
+#[test]
+fn big_endian_tiff_centimeter_densities_are_measured() {
+    let image = ImageBuffer::from_pixel(4, 4, Rgb([40000u16, 41001, 51003]));
+    let mut bytes = platenpus_fixtures::encode_tiff_rgb16(&image, 100);
+    bytes[..2].copy_from_slice(b"MM");
+    bytes[2..4].reverse();
+    bytes[4..8].reverse();
+    bytes[8..10].reverse();
+    for (index, entry) in bytes[10..166].chunks_exact_mut(12).enumerate() {
+        let short = entry[2..4] == 3u16.to_le_bytes() && entry[4..8] == 1u32.to_le_bytes();
+        entry[..2].reverse();
+        entry[2..4].reverse();
+        entry[4..8].reverse();
+        if index == 12 {
+            entry[8..10].copy_from_slice(&3u16.to_be_bytes());
+        } else if short {
+            entry[8..10].reverse();
+        } else {
+            entry[8..12].reverse();
+        }
+    }
+    for word in bytes[170..176].chunks_exact_mut(2) {
+        word.reverse();
+    }
+    for word in bytes[176..192].chunks_exact_mut(4) {
+        word.reverse();
+    }
+    for word in bytes[192..].chunks_exact_mut(2) {
+        word.reverse();
+    }
+    let dpi = inspect_bytes(&bytes).expect("inspect").dpi().expect("dpi");
+    assert_eq!(dpi.x.get(), 254.0);
+    assert_eq!(dpi.y.get(), 254.0);
 }

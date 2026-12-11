@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use crate::error::UnreadableCause;
@@ -223,7 +224,11 @@ fn decode<T: DeserializeOwned>(text: &str) -> Result<T, CoreError> {
     serde_json::from_str(text).map_err(CoreError::Json)
 }
 
-fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -> Vec<u8> {
+fn chain_preimage(
+    prev_entry_sha256: &Option<Sha256Digest>,
+    record: &RawValue,
+    batch_record_count: Option<NonZeroUsize>,
+) -> Vec<u8> {
     let previous = prev_entry_sha256
         .as_ref()
         .map(Sha256Digest::as_str)
@@ -234,6 +239,9 @@ fn chain_preimage(prev_entry_sha256: &Option<Sha256Digest>, record: &RawValue) -
     buffer.extend_from_slice(previous.as_bytes());
     buffer.extend_from_slice(&(body.len() as u64).to_le_bytes());
     buffer.extend_from_slice(body.as_bytes());
+    if let Some(count) = batch_record_count {
+        buffer.extend_from_slice(&(count.get() as u64).to_le_bytes());
+    }
     buffer
 }
 
@@ -269,6 +277,8 @@ pub struct LedgerEntry {
     prev_entry_sha256: Option<Sha256Digest>,
     entry_sha256: Sha256Digest,
     record: JsonRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_record_count: Option<NonZeroUsize>,
 }
 
 impl LedgerEntry {
@@ -280,11 +290,36 @@ impl LedgerEntry {
     }
 
     pub fn seal_raw(prev_entry_sha256: Option<Sha256Digest>, record: Box<RawValue>) -> Self {
-        let entry_sha256 = fsx::hash_bytes(&chain_preimage(&prev_entry_sha256, &record));
+        Self::seal_raw_with_batch(prev_entry_sha256, record, None)
+    }
+
+    pub(crate) fn seal_batch_tail(
+        prev_entry_sha256: Option<Sha256Digest>,
+        record: LedgerRecord,
+        batch_record_count: NonZeroUsize,
+    ) -> Result<Self, CoreError> {
+        Ok(Self::seal_raw_with_batch(
+            prev_entry_sha256,
+            record.to_raw()?,
+            Some(batch_record_count),
+        ))
+    }
+
+    fn seal_raw_with_batch(
+        prev_entry_sha256: Option<Sha256Digest>,
+        record: Box<RawValue>,
+        batch_record_count: Option<NonZeroUsize>,
+    ) -> Self {
+        let entry_sha256 = fsx::hash_bytes(&chain_preimage(
+            &prev_entry_sha256,
+            &record,
+            batch_record_count,
+        ));
         Self {
             entry_sha256,
             prev_entry_sha256,
             record: JsonRecord::new(record),
+            batch_record_count,
         }
     }
 
@@ -304,6 +339,7 @@ impl LedgerEntry {
         fsx::hash_bytes(&chain_preimage(
             &self.prev_entry_sha256,
             self.record.as_raw(),
+            self.batch_record_count,
         )) == self.entry_sha256
     }
 }
@@ -340,12 +376,12 @@ impl ArchiveManifest {
         }
     }
 
-    pub fn relation(&self, hashes: &[Sha256Digest]) -> ManifestRelation {
+    pub fn relation(&self, hashes: &[Sha256Digest], commit_size: usize) -> ManifestRelation {
         let behind_by = hashes.len().saturating_sub(self.record_count);
-        if self.head_matches(self.record_count, hashes) {
+        if self.record_count <= hashes.len() && self.head_matches(self.record_count, hashes) {
             return match behind_by {
                 0 => ManifestRelation::Current,
-                1 => ManifestRelation::Behind,
+                count if count == commit_size => ManifestRelation::Behind,
                 _ => ManifestRelation::Mismatch,
             };
         }
@@ -549,6 +585,12 @@ impl Chain {
         hashes: &[Sha256Digest],
         damage: &[ArchiveIssue],
     ) -> Option<ArchiveIssue> {
+        let commit_size = self
+            .lines
+            .last()
+            .and_then(ChainLine::entry)
+            .and_then(|entry| entry.batch_record_count)
+            .map_or(1, NonZeroUsize::get);
         match &self.manifest {
             ManifestState::Missing => Some(ArchiveIssue::ManifestMissing),
             ManifestState::Unreadable(cause) => {
@@ -560,7 +602,7 @@ impl Chain {
                     expected: *expected,
                 })
             }
-            ManifestState::Parsed(manifest) => match manifest.relation(hashes) {
+            ManifestState::Parsed(manifest) => match manifest.relation(hashes, commit_size) {
                 ManifestRelation::Current => None,
                 ManifestRelation::Behind if self.is_linked(damage) => {
                     Some(ArchiveIssue::ManifestBehindLedger {
@@ -762,19 +804,19 @@ mod tests {
     fn a_manifest_is_only_ever_one_entry_behind() {
         let full = hashes(4);
         let at = |count: usize| ArchiveManifest::from_hashes(&full[..count]);
-        assert_eq!(at(4).relation(&full), ManifestRelation::Current);
-        assert_eq!(at(3).relation(&full), ManifestRelation::Behind);
+        assert_eq!(at(4).relation(&full, 1), ManifestRelation::Current);
+        assert_eq!(at(3).relation(&full, 1), ManifestRelation::Behind);
         for stale in [0, 1, 2] {
             assert_eq!(
-                at(stale).relation(&full),
+                at(stale).relation(&full, 1),
                 ManifestRelation::Mismatch,
                 "a {stale}-entry manifest is more than one behind"
             );
         }
         let mut foreign = full.clone();
         foreign[3] = Sha256Digest::from_hex(&"9".repeat(64)).expect("digest");
-        assert_eq!(at(4).relation(&foreign), ManifestRelation::Mismatch);
-        assert_eq!(at(3).relation(&foreign[..3]), ManifestRelation::Current);
+        assert_eq!(at(4).relation(&foreign, 1), ManifestRelation::Mismatch);
+        assert_eq!(at(3).relation(&foreign[..3], 1), ManifestRelation::Current);
     }
 
     #[test]
