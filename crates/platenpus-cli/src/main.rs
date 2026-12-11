@@ -7,9 +7,9 @@ use platenpus_acquire::{
     pair_captures, split_capture,
 };
 use platenpus_contracts::{
-    BatchId, BitDepth, FlipModel, MediaSource, NonNegativeFinite, OpenUnitInterval, PhysicalSide,
-    PositiveFinite, ProducerVersion, RecordId, RequestedSettings, Sha256Digest, UnitInterval,
-    relative_optical_density,
+    BatchId, BitDepth, FlipModel, MediaSource, NonBlankText, NonNegativeFinite, OpenUnitInterval,
+    PhysicalSide, PositiveFinite, ProducerVersion, RecordId, RequestedSettings, Sha256Digest,
+    UnitInterval, relative_optical_density,
 };
 use platenpus_core::{
     Attachment, CoreError, ErrorDetail, IngestRequest, LedgerRecord, SidecarDir, append, entries,
@@ -42,6 +42,7 @@ enum ErrorKind {
     CaptureNotFound,
     PaddedBitDepth,
     InsufficientBitDepth,
+    AmbiguousBitDepth,
     MissingMeasuredDpi,
     MissingGeometry,
     FlatFieldMismatch,
@@ -91,7 +92,8 @@ impl From<AcquireErrorKind> for ErrorKind {
             AcquireErrorKind::TransportIo => Self::TransportIo,
             AcquireErrorKind::HelperFailed => Self::HelperFailed,
             AcquireErrorKind::Io => Self::Io,
-            AcquireErrorKind::Core => Self::Archive,
+            AcquireErrorKind::Archive(kind) => Self::from(kind),
+            AcquireErrorKind::AmbiguousBitDepth => Self::AmbiguousBitDepth,
             AcquireErrorKind::Contract => Self::Contract,
         }
     }
@@ -191,7 +193,7 @@ enum Command {
         #[arg(long, value_name = "URL")]
         escl: Option<EsclEndpoint>,
         #[arg(long, value_name = "DEVICE")]
-        sane_device: Option<String>,
+        sane_device: Option<NonBlankText>,
         #[arg(long, value_name = "FILE", default_value = "scanimage")]
         sane_binary: PathBuf,
         #[arg(long, value_parser = value_parser!(BatchId))]
@@ -214,17 +216,17 @@ enum Command {
         #[arg(
             long,
             value_parser = value_parser!(NonNegativeFinite),
-            default_value = "8.0"
+            default_value_t = SplitOptions::DEFAULT.foreground_threshold
         )]
         foreground_threshold: NonNegativeFinite,
-        #[arg(long, default_value_t = SplitOptions::default().min_component_area_px)]
+        #[arg(long, default_value_t = SplitOptions::DEFAULT.min_component_area_px)]
         min_component_area_px: u32,
-        #[arg(long, value_parser = value_parser!(UnitInterval), default_value = "0.78")]
+        #[arg(long, value_parser = value_parser!(UnitInterval), default_value_t = SplitOptions::DEFAULT.min_fill_ratio)]
         min_fill_ratio: UnitInterval,
         #[arg(
             long,
             value_parser = value_parser!(NonNegativeFinite),
-            default_value = "12.0"
+            default_value_t = SplitOptions::DEFAULT.min_border_contrast
         )]
         min_border_contrast: NonNegativeFinite,
     },
@@ -239,13 +241,13 @@ enum Command {
         #[arg(
             long,
             value_parser = value_parser!(NonNegativeFinite),
-            default_value = "0.3"
+            default_value_t = PairOptions::DEFAULT.max_match_cost
         )]
         max_match_cost: NonNegativeFinite,
         #[arg(
             long,
             value_parser = value_parser!(NonNegativeFinite),
-            default_value = "0.03"
+            default_value_t = PairOptions::DEFAULT.ambiguity_margin
         )]
         ambiguity_margin: NonNegativeFinite,
     },
@@ -321,8 +323,8 @@ impl CliError {
                 message: error.to_string(),
                 detail: error.detail(),
             },
-            Self::Acquire(AcquireError::Core(error)) => ErrorOutput {
-                error_kind: ErrorKind::from(error.kind()),
+            Self::Acquire(acquire @ AcquireError::Core(error)) => ErrorOutput {
+                error_kind: ErrorKind::from(acquire.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
             },
@@ -361,22 +363,6 @@ fn sane_backend(binary: PathBuf, device_id: &str) -> Result<ScannerBackend, CliE
     Ok(ScannerBackend::Sane { adapter, device })
 }
 
-fn selected_backend(
-    escl: Option<EsclEndpoint>,
-    sane_device: Option<String>,
-    sane_binary: PathBuf,
-) -> Result<ScannerBackend, CliError> {
-    match escl {
-        Some(endpoint) => Ok(ScannerBackend::Escl(endpoint)),
-        None => {
-            let device = sane_device.ok_or_else(|| {
-                CliError::InvalidArguments("select --escl or --sane-device".to_owned())
-            })?;
-            sane_backend(sane_binary, &device)
-        }
-    }
-}
-
 fn run(cli: Cli) -> Result<(), CliError> {
     let root = cli.root.as_path();
     match cli.command {
@@ -410,8 +396,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 capture_id,
                 batch_id,
                 side,
-                producer_version: ProducerVersion::new(PRODUCER_VERSION)
-                    .map_err(CoreError::from)?,
+                producer_version: producer_version()?,
             },
         )?),
         Command::Append { record, attach } => {
@@ -471,7 +456,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 request_ir: false,
                 exposure_ev: None,
             };
-            let backend = selected_backend(escl, sane_device, sane_binary)?;
+            let backend = escl
+                .map(ScannerBackend::Escl)
+                .map(Ok)
+                .or_else(|| sane_device.map(|device| sane_backend(sane_binary, device.as_str())))
+                .ok_or_else(|| {
+                    CliError::InvalidArguments("select --escl or --sane-device".to_owned())
+                })??;
             let scans = backend.scan(&settings)?;
             emit(&platenpus_acquire::acquire_and_archive(
                 root,
@@ -516,7 +507,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 flip_model,
                 max_match_cost,
                 ambiguity_margin,
-                ..PairOptions::default()
+                ..PairOptions::DEFAULT
             },
             &producer_version()?,
         )?),

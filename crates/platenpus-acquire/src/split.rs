@@ -18,14 +18,18 @@ pub struct SplitOptions {
     pub min_border_contrast: NonNegativeFinite,
 }
 
+impl SplitOptions {
+    pub const DEFAULT: Self = Self {
+        foreground_threshold: NonNegativeFinite::SPLIT_FOREGROUND_THRESHOLD,
+        min_component_area_px: 400,
+        min_fill_ratio: UnitInterval::SPLIT_MIN_FILL_RATIO,
+        min_border_contrast: NonNegativeFinite::SPLIT_BORDER_CONTRAST,
+    };
+}
+
 impl Default for SplitOptions {
     fn default() -> Self {
-        Self {
-            foreground_threshold: NonNegativeFinite::new(8.0).unwrap_or_default(),
-            min_component_area_px: 400,
-            min_fill_ratio: UnitInterval::new(0.78).unwrap_or_default(),
-            min_border_contrast: NonNegativeFinite::new(12.0).unwrap_or_default(),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -136,7 +140,7 @@ pub fn detect_regions(
             let pixel = image.get_pixel(x as u32, y as u32).0;
             let reference = match flat_field {
                 Some(flat) => flat.get_pixel(x as u32, y as u32).0,
-                None => [border[0] as u8, border[1] as u8, border[2] as u8],
+                None => border,
             };
             let value = colour_distance(pixel, reference);
             distance.push(value);
@@ -194,7 +198,7 @@ fn colour_distance(pixel: [u8; 3], reference: [u8; 3]) -> f64 {
     ((red * red + green * green + blue * blue) / 3.0).sqrt()
 }
 
-fn border_median(image: &RgbImage) -> [f64; 3] {
+fn border_median(image: &RgbImage) -> [u8; 3] {
     let width = image.width();
     let height = image.height();
     let mut channels: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -217,11 +221,7 @@ fn border_median(image: &RgbImage) -> [f64; 3] {
     }
     channels.map(|mut values| {
         values.sort_unstable();
-        let middle = values.len() / 2;
-        match values.is_empty() {
-            true => 0.0,
-            false => f64::from(values[middle]),
-        }
+        values[values.len() / 2]
     })
 }
 

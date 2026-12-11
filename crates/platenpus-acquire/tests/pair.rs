@@ -95,6 +95,15 @@ fn run_pair(
     front: &[Print],
     back: &[Print],
 ) -> (PathBuf, PairReport) {
+    run_pair_with_back(label, flip_model, front, &render_sheet(1400, 1000, back))
+}
+
+fn run_pair_with_back(
+    label: &str,
+    flip_model: FlipModel,
+    front: &[Print],
+    back: &image::RgbImage,
+) -> (PathBuf, PairReport) {
     let root = sandbox(label);
     init(&root).expect("init");
     let producer = ProducerVersion::new("test/1").expect("producer");
@@ -106,12 +115,7 @@ fn run_pair(
         &front_capture,
         &render_sheet(1400, 1000, front),
     );
-    ingest(
-        &root,
-        "back.png",
-        &back_capture,
-        &render_sheet(1400, 1000, back),
-    );
+    ingest(&root, "back.png", &back_capture, back);
     split_capture(
         &root,
         &front_capture,
@@ -212,7 +216,6 @@ fn a_near_white_blank_back_is_paired_and_preserved() {
     let (root, report) = run_pair("acquire-pair-near-white", FlipModel::Duplex, &front, &back);
     assert_eq!(report.assignments.len(), 1);
     assert_eq!(report.assignments[0].status, BackStatus::PairedBlank);
-    assert_eq!(report.assignments[0].blank_measured, Some(true));
     assert_eq!(status(&root).expect("status").preserved_blank_backs, 1);
     let record = receipt_record(&report, 0);
     assert_eq!(record["back_association"]["status"], "paired_blank");
@@ -312,22 +315,15 @@ fn equidistant_backs_are_ambiguous_and_list_detected_regions() {
     assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
     assert_eq!(report.assignments[0].back_region_index, None);
     let record = receipt_record(&report, 0);
-    let reasons = record["back_association"]["candidate_alternatives"]
-        .as_array()
-        .expect("alternatives")
+    let geometry: platenpus_contracts::ItemGeometryRecord =
+        serde_json::from_value(record).expect("geometry");
+    let indices = geometry
+        .back_association
+        .candidate_alternatives
         .iter()
-        .map(|alternative| {
-            alternative["reason"]
-                .as_str()
-                .expect("reason")
-                .trim_start_matches("back region ")
-                .split(' ')
-                .next()
-                .expect("index")
-                .to_owned()
-        })
+        .map(|alt| alt.back_region_index)
         .collect::<Vec<_>>();
-    assert_eq!(reasons, ["1", "2"]);
+    assert_eq!(indices, [Some(1), Some(2)]);
 }
 
 #[test]
@@ -344,9 +340,9 @@ fn far_apart_captures_leave_a_front_unmatched_and_preserve_the_orphan_back() {
         angle_deg: 0.0,
         content: Content::Stripes { period: 10.0 },
     }];
-    let (root, report) = run_pair("acquire-pair-far", FlipModel::Duplex, &front, &back);
+    let (root, report) = run_pair("acquire-pair-far", FlipModel::Manual, &front, &back);
     assert_eq!(report.assignments.len(), 1);
-    assert_eq!(report.assignments[0].status, BackStatus::NoneCaptured);
+    assert_eq!(report.assignments[0].status, BackStatus::Unmatched);
     assert_eq!(report.orphan_backs, [0]);
     let orphan = receipt_record(&report, report.receipts.len() - 1);
     assert_eq!(orphan["item_kind"], "orphan_back");
@@ -383,4 +379,70 @@ fn pairing_without_front_geometry_fails_fast() {
         ),
         Err(platenpus_acquire::AcquireError::MissingGeometry { .. })
     ));
+}
+
+#[test]
+fn an_unsegmented_white_back_is_preserved_at_the_mirrored_polygon() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = image::RgbImage::from_pixel(1400, 1000, image::Rgb([255; 3]));
+    let (root, report) = run_pair_with_back(
+        "acquire-pair-white",
+        FlipModel::SheetHorizontal,
+        &front,
+        &back,
+    );
+    assert_eq!(report.assignments[0].status, BackStatus::PairedBlank);
+    assert_eq!(report.assignments[0].back_region_index, None);
+    assert!(report.orphan_backs.is_empty());
+    let geometry: platenpus_contracts::ItemGeometryRecord =
+        serde_json::from_value(receipt_record(&report, 0)).expect("geometry");
+    let polygon = geometry
+        .back_association
+        .polygon_px
+        .expect("projected polygon");
+    let front_polygon = geometry.front_region.expect("front region").polygon_px;
+    for (front_point, back_point) in front_polygon.iter().zip(polygon) {
+        let [fx, fy]: [f64; 2] = (*front_point).into();
+        let [bx, by]: [f64; 2] = back_point.into();
+        assert!((fx + bx - 1400.0).abs() < 0.01);
+        assert!((fy - by).abs() < 0.01);
+    }
+    assert_eq!(status(&root).expect("status").preserved_blank_backs, 1);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn unsegmented_nonblank_content_is_retained_as_a_projected_alternative() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = image::RgbImage::from_fn(1400, 1000, |x, y| {
+        image::Rgb([120 + ((x + y) % 2) as u8 * 8; 3])
+    });
+    let (root, report) = run_pair_with_back(
+        "acquire-pair-projected-content",
+        FlipModel::Duplex,
+        &front,
+        &back,
+    );
+    assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
+    assert!(report.orphan_backs.is_empty());
+    let geometry: platenpus_contracts::ItemGeometryRecord =
+        serde_json::from_value(receipt_record(&report, 0)).expect("geometry");
+    let alt = &geometry.back_association.candidate_alternatives[0];
+    assert_eq!(alt.capture_id.as_str(), "cap_back");
+    assert_eq!(alt.back_region_index, None);
+    assert_eq!(
+        alt.polygon_px.as_ref(),
+        Some(&geometry.front_region.expect("front").polygon_px)
+    );
+    assert!(verify(&root, None).expect("verify").ok);
 }

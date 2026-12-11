@@ -1,4 +1,4 @@
-use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId, Sha256Digest};
+use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
 use platenpus_core::{IngestRequest, SealedReceipt, archived_digests, hash_file, ingest_file};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -53,13 +53,13 @@ pub fn ingest_folder(
     request: &FolderIngestRequest,
     options: &WatchOptions,
 ) -> Result<FolderIngestReport, AcquireError> {
-    let existing = archived_digests(root)?;
-    let mut discovered = existing.clone();
+    let mut discovered = archived_digests(root)?;
     let mut report = FolderIngestReport {
         ingested: Vec::new(),
         skipped_existing: Vec::new(),
         rejected: Vec::new(),
     };
+    let mut candidates = Vec::new();
     for path in source_files(&request.folder)? {
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             report.rejected.push(FolderReject::InvalidName {
@@ -68,18 +68,35 @@ pub fn ingest_folder(
             continue;
         };
         let file_name = file_name.to_owned();
-        let candidate = match stable_candidate(&path, &file_name, options) {
-            Ok(candidate) => candidate,
-            Err(reject) => {
-                report.rejected.push(reject);
+        match snapshot(&path, &file_name) {
+            Ok(first) if first.0 == 0 => report.rejected.push(FolderReject::Empty { file_name }),
+            Ok(first) => candidates.push((path, file_name, first)),
+            Err(reject) => report.rejected.push(reject),
+        }
+    }
+    if !candidates.is_empty() {
+        std::thread::sleep(options.stability_window);
+    }
+    let mut stable = Vec::new();
+    for (path, file_name, first) in candidates {
+        match snapshot(&path, &file_name) {
+            Ok(second) if first == second && second.2 => stable.push((path, file_name)),
+            Ok(_) => report.rejected.push(FolderReject::Unstable { file_name }),
+            Err(reject) => report.rejected.push(reject),
+        }
+    }
+    for (path, file_name) in stable {
+        let candidate = match hash_file(&path) {
+            Ok(digest) => digest,
+            Err(error) => {
+                report.rejected.push(FolderReject::Unreadable {
+                    file_name,
+                    detail: error.to_string(),
+                });
                 continue;
             }
         };
-        if existing.contains(&candidate) {
-            report.skipped_existing.push(file_name);
-            continue;
-        }
-        if !discovered.insert(candidate.clone()) {
+        if discovered.contains(&candidate) {
             report.skipped_existing.push(file_name);
             continue;
         }
@@ -103,6 +120,7 @@ pub fn ingest_folder(
                 producer_version: request.producer_version.clone(),
             },
         )?;
+        discovered.insert(candidate);
         report.ingested.push(receipt);
     }
     Ok(report)
@@ -130,47 +148,21 @@ fn source_files(folder: &Path) -> Result<Vec<PathBuf>, AcquireError> {
             paths.push(path);
         }
     }
-    paths.sort_by_key(|path| file_sort_key(path));
+    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
     Ok(paths)
 }
 
-fn file_sort_key(path: &Path) -> String {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .unwrap_or_default()
-}
+type Snapshot = (u64, std::time::SystemTime, bool);
 
-fn stable_candidate(
-    path: &Path,
-    file_name: &str,
-    options: &WatchOptions,
-) -> Result<Sha256Digest, FolderReject> {
-    let first = metadata(path, file_name)?;
-    if first.len() == 0 {
-        return Err(FolderReject::Empty {
-            file_name: file_name.to_owned(),
-        });
-    }
-    std::thread::sleep(options.stability_window);
-    let second = metadata(path, file_name)?;
-    if second.len() != first.len()
-        || second.modified().ok() != first.modified().ok()
-        || !second.is_file()
-    {
-        return Err(FolderReject::Unstable {
-            file_name: file_name.to_owned(),
-        });
-    }
-    hash_file(path).map_err(|source| FolderReject::Unreadable {
+fn snapshot(path: &Path, file_name: &str) -> Result<Snapshot, FolderReject> {
+    let unreadable = |source: std::io::Error| FolderReject::Unreadable {
         file_name: file_name.to_owned(),
         detail: source.to_string(),
-    })
-}
-
-fn metadata(path: &Path, file_name: &str) -> Result<std::fs::Metadata, FolderReject> {
-    std::fs::metadata(path).map_err(|source| FolderReject::Unreadable {
-        file_name: file_name.to_owned(),
-        detail: source.to_string(),
-    })
+    };
+    let metadata = std::fs::metadata(path).map_err(unreadable)?;
+    Ok((
+        metadata.len(),
+        metadata.modified().map_err(unreadable)?,
+        metadata.is_file(),
+    ))
 }

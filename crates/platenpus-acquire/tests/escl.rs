@@ -1,7 +1,7 @@
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use platenpus_acquire::{
-    AcquireError, ArchiveIntent, EsclColorMode, EsclEndpoint, escl::scan_job, parse_capabilities,
-    probe_capabilities,
+    AcquireError, ArchiveIntent, EsclColorMode, EsclEndpoint, ProtocolFault, escl::scan_job,
+    parse_capabilities, probe_capabilities,
 };
 use platenpus_contracts::{
     BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
@@ -114,6 +114,19 @@ const NO_MODES_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
       <scan:MaxWidth>1200</scan:MaxWidth>
       <scan:MaxHeight>1600</scan:MaxHeight>
       <scan:InputSource>Platen</scan:InputSource>
+    </scan:PlatenInputCaps>
+  </scan:Platen>
+</scan:ScannerCapabilities>"#;
+
+const NO_RESOLUTIONS_CAPABILITIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+  <pwg:MakeAndModel>Platenpus Virtual 9000</pwg:MakeAndModel>
+  <scan:Platen>
+    <scan:PlatenInputCaps>
+      <scan:MaxWidth>1200</scan:MaxWidth>
+      <scan:MaxHeight>1600</scan:MaxHeight>
+      <scan:InputSource>Platen</scan:InputSource>
+      <scan:ColorMode>RGB48</scan:ColorMode>
     </scan:PlatenInputCaps>
   </scan:Platen>
 </scan:ScannerCapabilities>"#;
@@ -459,10 +472,7 @@ fn right_aligned_twelve_bit_delivery_cannot_satisfy_sixteen_bits() {
     let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
     assert!(matches!(
         scan_job(&endpoint, &platen(BitDepth::Bit16)),
-        Err(AcquireError::InsufficientBitDepth {
-            requested: BitDepth::Bit16,
-            effective: BitDepth::Bit12,
-        })
+        Err(AcquireError::AmbiguousBitDepth)
     ));
     assert!(server.deleted_job());
 }
@@ -543,13 +553,16 @@ fn duplex_pages_archive_alternating_front_and_back_sides() {
 
 #[test]
 fn simplex_captures_never_ask_for_duplex_scanning() {
-    let server = VirtualEsclServer::start(DocumentMode::True16Chunked);
-    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
-    scan_job(
+    let server = VirtualEsclServer::start_with(DocumentMode::True16Chunked, CAPABILITIES, 2);
+    let endpoint = EsclEndpoint::parse(&format!("{}/eSCL/", server.url())).expect("endpoint");
+    assert!(probe_capabilities(&endpoint).is_ok());
+    let scans = scan_job(
         &endpoint,
         &settings(BitDepth::Bit8, MediaSource::AdfSimplex, 300.0),
     )
     .expect("scan");
+    assert_eq!(scans.len(), 2);
+    assert_ne!(scans[0].bytes(), scans[1].bytes());
     assert!(server.bodies().iter().all(|body| !body.contains("Duplex")));
 }
 
@@ -608,13 +621,14 @@ fn resolutions_outside_the_advertised_set_are_rejected() {
 
 #[test]
 fn scanners_that_advertise_no_modes_support_nothing() {
-    let capabilities = parse_capabilities(NO_MODES_CAPABILITIES).expect("capabilities");
-    let source = capabilities
-        .source(MediaSource::Platen)
-        .expect("platen caps");
-    assert!(source.color_modes.is_empty());
-    assert!(source.resolutions_dpi.is_empty());
-    assert!(!source.color_modes.contains(&EsclColorMode::Rgb24));
+    let server =
+        VirtualEsclServer::start_with(DocumentMode::True16Chunked, NO_MODES_CAPABILITIES, 1);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        Err(AcquireError::UnsupportedColorMode { .. })
+    ));
+    assert!(!server.posted());
 }
 
 #[test]
@@ -664,4 +678,32 @@ fn endpoints_reject_non_http_schemes() {
         EsclEndpoint::parse("https://scanner.local"),
         Err(AcquireError::MalformedEndpoint { .. })
     ));
+}
+
+#[test]
+fn scanners_that_advertise_no_resolutions_support_nothing() {
+    let server =
+        VirtualEsclServer::start_with(DocumentMode::True16Chunked, NO_RESOLUTIONS_CAPABILITIES, 1);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    assert!(matches!(
+        scan_job(&endpoint, &platen(BitDepth::Bit16)),
+        Err(AcquireError::UnsupportedResolution { .. })
+    ));
+    assert!(!server.posted());
+}
+
+#[test]
+fn dimensions_must_be_present_and_positive() {
+    for (tag, expected) in [
+        ("MaxWidth", ProtocolFault::MissingMaxWidth),
+        ("MaxHeight", ProtocolFault::MissingMaxHeight),
+    ] {
+        let xml = PLATEN_CAPABILITIES
+            .replace(&format!("<scan:{tag}>"), &format!("<scan:Omitted{tag}>"))
+            .replace(&format!("</scan:{tag}>"), &format!("</scan:Omitted{tag}>"));
+        let error = parse_capabilities(&xml).expect_err("missing dimension");
+        assert!(
+            matches!(error, AcquireError::Protocol { fault } if std::mem::discriminant(&fault) == std::mem::discriminant(&expected))
+        );
+    }
 }

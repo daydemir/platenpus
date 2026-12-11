@@ -59,6 +59,7 @@ pub enum ProtocolFault {
 pub enum AcquireErrorKind {
     PaddedBitDepth,
     InsufficientBitDepth,
+    AmbiguousBitDepth,
     MissingMeasuredDpi,
     BackendUnavailable,
     ScannerTimeout,
@@ -70,7 +71,7 @@ pub enum AcquireErrorKind {
     TransportIo,
     HelperFailed,
     Io,
-    Core,
+    Archive(platenpus_core::ErrorKind),
     Contract,
 }
 
@@ -102,6 +103,8 @@ pub enum AcquireError {
         requested: BitDepth,
         effective: BitDepth,
     },
+    #[error("right-aligned samples cannot establish sixteen-bit precision")]
+    AmbiguousBitDepth,
     #[error("image omitted measured DPI metadata")]
     MissingMeasuredDpi,
     #[error("scanner cannot carry {requested:?} samples")]
@@ -177,6 +180,7 @@ impl AcquireError {
             Self::EmptyImage | Self::UnsupportedPixelLayout => AcquireErrorKind::UnsupportedRequest,
             Self::PaddedBitDepth { .. } => AcquireErrorKind::PaddedBitDepth,
             Self::InsufficientBitDepth { .. } => AcquireErrorKind::InsufficientBitDepth,
+            Self::AmbiguousBitDepth => AcquireErrorKind::AmbiguousBitDepth,
             Self::MissingMeasuredDpi => AcquireErrorKind::MissingMeasuredDpi,
             Self::UnsupportedBitDepth { .. }
             | Self::UnsupportedMediaSource { .. }
@@ -192,7 +196,7 @@ impl AcquireError {
             Self::Timeout { .. } => AcquireErrorKind::ScannerTimeout,
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
-            Self::Core(_) => AcquireErrorKind::Core,
+            Self::Core(error) => AcquireErrorKind::Archive(error.kind()),
             Self::Contract(_) => AcquireErrorKind::Contract,
         }
     }

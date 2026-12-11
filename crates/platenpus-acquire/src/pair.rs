@@ -21,16 +21,20 @@ pub struct PairOptions {
     pub blank_edge_threshold: NonNegativeFinite,
 }
 
+impl PairOptions {
+    pub const DEFAULT: Self = Self {
+        flip_model: FlipModel::Duplex,
+        split: SplitOptions::DEFAULT,
+        max_match_cost: NonNegativeFinite::PAIR_MAX_MATCH_COST,
+        ambiguity_margin: NonNegativeFinite::PAIR_AMBIGUITY_MARGIN,
+        blank_std_threshold: NonNegativeFinite::PAIR_BLANK_STD_THRESHOLD,
+        blank_edge_threshold: NonNegativeFinite::PAIR_BLANK_EDGE_THRESHOLD,
+    };
+}
+
 impl Default for PairOptions {
     fn default() -> Self {
-        Self {
-            flip_model: FlipModel::Duplex,
-            split: SplitOptions::default(),
-            max_match_cost: NonNegativeFinite::new(0.3).unwrap_or_default(),
-            ambiguity_margin: NonNegativeFinite::new(0.03).unwrap_or_default(),
-            blank_std_threshold: NonNegativeFinite::new(4.0).unwrap_or_default(),
-            blank_edge_threshold: NonNegativeFinite::new(3.0).unwrap_or_default(),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -43,7 +47,6 @@ pub struct PairAssignment {
     pub back_region_index: Option<usize>,
     pub cost: Option<f64>,
     pub confidence: Option<UnitInterval>,
-    pub blank_measured: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -110,81 +113,88 @@ pub fn pair_captures(
     let mut receipts = Vec::new();
     let mut assignments = Vec::new();
     for (row, (record, region)) in templates.iter().enumerate() {
-        let (back_association, assignment) = match decide(row, &costs, &matched, options) {
+        let mut back_association = BackAssociation {
+            status: BackStatus::Unmatched,
+            capture: None,
+            polygon_px: None,
+            rotation_deg: None,
+            pair_confidence: None,
+            flip_model_used: options.flip_model,
+            candidate_alternatives: Vec::new(),
+        };
+        let mut region_index = None;
+        let mut match_cost = None;
+        match decide(row, &costs, &matched, options) {
             Decision::Matched { column, cost } => {
-                let region_index = detected[column].0;
-                let candidate = &back_regions[region_index];
-                let blank = is_blank(&back_image, candidate, options);
-                used[region_index] = true;
-                let status = match blank {
-                    true => BackStatus::PairedBlank,
-                    false => BackStatus::PairedAuto,
+                let index = detected[column].0;
+                let candidate = &back_regions[index];
+                used[index] = true;
+                region_index = Some(index);
+                match_cost = Some(cost);
+                back_association.status = if is_blank(&back_image, &candidate.polygon_px, options) {
+                    BackStatus::PairedBlank
+                } else {
+                    BackStatus::PairedAuto
                 };
-                let confidence = confidence(cost)?;
-                (
-                    BackAssociation {
-                        status,
-                        capture: Some(back_capture.clone()),
-                        polygon_px: Some(candidate.polygon_px.clone()),
-                        rotation_deg: Some(Finite::new(candidate.rotation_deg)?),
-                        pair_confidence: Some(confidence),
-                        flip_model_used: options.flip_model,
-                        candidate_alternatives: Vec::new(),
-                    },
-                    PairAssignment {
-                        logical_item_id: record.logical_item_id.clone(),
-                        superseded_id: record.id.clone(),
-                        superseded_revision: record.revision,
-                        status,
-                        back_region_index: Some(region_index),
-                        cost: Some(cost),
-                        confidence: Some(confidence),
-                        blank_measured: Some(blank),
-                    },
-                )
+                back_association.capture = Some(back_capture.clone());
+                back_association.polygon_px = Some(candidate.polygon_px.clone());
+                back_association.rotation_deg = Some(Finite::new(candidate.rotation_deg)?);
+                back_association.pair_confidence = Some(confidence(cost)?);
             }
-            Decision::Ambiguous { columns } => (
-                BackAssociation {
-                    status: BackStatus::Ambiguous,
-                    capture: None,
-                    polygon_px: None,
-                    rotation_deg: None,
-                    pair_confidence: None,
-                    flip_model_used: options.flip_model,
-                    candidate_alternatives: alternatives(&back_capture, &detected, &columns)?,
-                },
-                PairAssignment {
-                    logical_item_id: record.logical_item_id.clone(),
-                    superseded_id: record.id.clone(),
-                    superseded_revision: record.revision,
-                    status: BackStatus::Ambiguous,
-                    back_region_index: None,
-                    cost: None,
-                    confidence: None,
-                    blank_measured: None,
-                },
-            ),
-            Decision::NoCandidate => (
-                BackAssociation {
-                    status: BackStatus::NoneCaptured,
-                    capture: None,
-                    polygon_px: None,
-                    rotation_deg: None,
-                    pair_confidence: None,
-                    flip_model_used: options.flip_model,
-                    candidate_alternatives: Vec::new(),
-                },
-                PairAssignment {
-                    logical_item_id: record.logical_item_id.clone(),
-                    superseded_id: record.id.clone(),
-                    superseded_revision: record.revision,
-                    status: BackStatus::NoneCaptured,
-                    back_region_index: None,
-                    cost: None,
-                    confidence: None,
-                    blank_measured: None,
-                },
-            ),
+            Decision::Ambiguous { columns } => {
+                back_association.status = BackStatus::Ambiguous;
+                back_association.candidate_alternatives =
+                    alternatives(&back_capture, &detected, &columns)?;
+            }
+            Decision::NoCandidate
+                if matches!(
+                    options.flip_model,
+                    FlipModel::SheetHorizontal
+                        | FlipModel::SheetVertical
+                        | FlipModel::IndividualInPlace
+                        | FlipModel::Duplex
+                ) =>
+            {
+                let polygon = region
+                    .polygon_px
+                    .iter()
+                    .map(|point| {
+                        let [x, y] = mirror(
+                            options.flip_model,
+                            f64::from(front_image.width()),
+                            f64::from(front_image.height()),
+                            (*point).into(),
+                        );
+                        PointPx::try_from([
+                            x * f64::from(back_image.width()) / f64::from(front_image.width()),
+                            y * f64::from(back_image.height()) / f64::from(front_image.height()),
+                        ])
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if is_blank(&back_image, &polygon, options) {
+                    back_association.status = BackStatus::PairedBlank;
+                    back_association.capture = Some(back_capture.clone());
+                    back_association.polygon_px = Some(polygon);
+                } else {
+                    back_association.status = BackStatus::Ambiguous;
+                    back_association.candidate_alternatives.push(CandidateAlternative {
+                        capture_id: back_capture.capture_id.clone(),
+                        reason: NonBlankText::new("content in projected front region without segmented back candidate")?,
+                        back_region_index: None,
+                        polygon_px: Some(polygon),
+                    });
+                }
+            }
+            Decision::NoCandidate => {}
+        }
+        let assignment = PairAssignment {
+            logical_item_id: record.logical_item_id.clone(),
+            superseded_id: record.id.clone(),
+            superseded_revision: record.revision,
+            status: back_association.status,
+            back_region_index: region_index,
+            cost: match_cost,
+            confidence: back_association.pair_confidence,
         };
         let revised = revised_record(record, region, back_association, producer_version)?;
         receipts.push(append(
@@ -271,6 +281,8 @@ fn alternatives(
                     "back region {index} at ({:.1}, {:.1})",
                     region.centroid[0], region.centroid[1]
                 ))?,
+                back_region_index: Some(index),
+                polygon_px: Some(region.polygon_px.clone()),
             })
         })
         .collect()
@@ -405,10 +417,11 @@ fn mirror(model: FlipModel, width: f64, height: f64, point: [f64; 2]) -> [f64; 2
     }
 }
 
-fn is_blank(image: &RgbImage, candidate: &RegionCandidate, options: &PairOptions) -> bool {
-    let stats = content_stats(image, &candidate.polygon_px);
-    stats.std <= options.blank_std_threshold.get()
-        && stats.edge_energy <= options.blank_edge_threshold.get()
+fn is_blank(image: &RgbImage, polygon: &[PointPx], options: &PairOptions) -> bool {
+    content_stats(image, polygon).is_some_and(|stats| {
+        stats.std <= options.blank_std_threshold.get()
+            && stats.edge_energy <= options.blank_edge_threshold.get()
+    })
 }
 
 struct ContentStats {
@@ -416,16 +429,13 @@ struct ContentStats {
     edge_energy: f64,
 }
 
-fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
+fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> Option<ContentStats> {
     let points = polygon
         .iter()
         .map(|point| <[f64; 2]>::from(*point))
         .collect::<Vec<_>>();
     if points.len() < 3 {
-        return ContentStats {
-            std: 0.0,
-            edge_energy: 0.0,
-        };
+        return None;
     }
     let width = image.width();
     let height = image.height();
@@ -450,10 +460,7 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
         .fold(f64::NEG_INFINITY, f64::max) as u32)
         .min(height.saturating_sub(1));
     if max_x < min_x || max_y < min_y {
-        return ContentStats {
-            std: 0.0,
-            edge_energy: 0.0,
-        };
+        return None;
     }
     let columns = (max_x - min_x + 1) as usize;
     let rows = (max_y - min_y + 1) as usize;
@@ -490,20 +497,17 @@ fn content_stats(image: &RgbImage, polygon: &[PointPx]) -> ContentStats {
         }
     }
     if count == 0 {
-        return ContentStats {
-            std: 0.0,
-            edge_energy: 0.0,
-        };
+        return None;
     }
     let mean = sum / count as f64;
     let variance = (sum_squares / count as f64 - mean * mean).max(0.0);
-    ContentStats {
+    Some(ContentStats {
         std: variance.sqrt(),
         edge_energy: match edge_count {
             0 => 0.0,
             _ => edge_sum / edge_count as f64,
         },
-    }
+    })
 }
 
 fn pixel_inside(polygon: &[[f64; 2]], x: u32, y: u32) -> bool {

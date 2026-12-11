@@ -76,7 +76,7 @@ impl SaneAdapter {
         &self,
         device: &SaneDevice,
         settings: &RequestedSettings,
-    ) -> Result<HardwareScan, AcquireError> {
+    ) -> Result<Vec<HardwareScan>, AcquireError> {
         if settings.request_ir {
             return Err(AcquireError::UnsupportedIr);
         }
@@ -91,23 +91,76 @@ impl SaneAdapter {
             format!("--depth={depth}"),
         ];
         arguments.extend(self.arguments.iter().cloned());
+        let batch = if matches!(
+            settings.media_source,
+            MediaSource::AdfSimplex | MediaSource::AdfDuplex
+        ) {
+            let directory = tempfile::Builder::new()
+                .prefix("platenpus-sane-")
+                .tempdir()
+                .map_err(|source| AcquireError::io(std::env::temp_dir(), source))?;
+            let pattern = directory.path().join("p%04d.tif");
+            let pattern = pattern.to_str().ok_or_else(|| {
+                AcquireError::io(
+                    &pattern,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 batch path"),
+                )
+            })?;
+            arguments.push(format!("--batch={pattern}"));
+            Some(directory)
+        } else {
+            None
+        };
         let output = run_helper(&self.binary, &arguments, self.timeout, Transport::Sane)?;
         if !output.success {
             return Err(AcquireError::helper_failed(failure_detail(&output)));
         }
-        if output.stdout.is_empty() {
+        let pages = match &batch {
+            Some(directory) => read_batch(directory.path())?,
+            None if output.stdout.is_empty() => Vec::new(),
+            None => vec![output.stdout],
+        };
+        if pages.is_empty() {
             return Err(AcquireError::protocol(ProtocolFault::EmptyScan));
         }
-        let inspection = bitdepth::inspect_bytes(&output.stdout)?;
-        HardwareScan::measured(
-            device.device()?,
-            backend(BACKEND_NAME)?,
-            settings,
-            TransferFunction::Unknown,
-            inspection,
-            output.stdout,
-        )
+        let device = device.device()?;
+        let backend = backend(BACKEND_NAME)?;
+        pages
+            .into_iter()
+            .map(|bytes| {
+                let inspection = bitdepth::inspect_bytes(&bytes)?;
+                HardwareScan::measured(
+                    device.clone(),
+                    backend.clone(),
+                    settings,
+                    TransferFunction::Unknown,
+                    inspection,
+                    bytes,
+                )
+            })
+            .collect()
     }
+}
+
+fn read_batch(directory: &std::path::Path) -> Result<Vec<Vec<u8>>, AcquireError> {
+    let mut paths = Vec::new();
+    for entry in
+        std::fs::read_dir(directory).map_err(|source| AcquireError::io(directory, source))?
+    {
+        let entry = entry.map_err(|source| AcquireError::io(directory, source))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with('p') && name.ends_with(".tif"))
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| std::fs::read(&path).map_err(|source| AcquireError::io(path, source)))
+        .collect()
 }
 
 const fn sane_mode(bit_depth: BitDepth) -> &'static str {

@@ -23,7 +23,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
             .map_err(|source| format!("stdout failed: {source}"));
     }
     let scan = parse_scan(&args)?;
-    let bytes = render(&scan);
+    if let Some(pattern) = &scan.batch {
+        if !matches!(scan.source.as_str(), "ADF" | "ADF Duplex") || !pattern.contains("%04d") {
+            return Err("unsupported batch request".to_owned());
+        }
+        for page in 1..=2 {
+            let path = pattern.replace("%04d", &format!("{page:04}"));
+            std::fs::write(&path, render(&scan, page))
+                .map_err(|source| format!("batch write failed: {source}"))?;
+        }
+        return Ok(());
+    }
+    let bytes = render(&scan, 0);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     lock.write_all(&bytes)
@@ -37,11 +48,15 @@ struct ScanRequest {
     width: u32,
     height: u32,
     depth: u16,
+    source: String,
+    batch: Option<String>,
 }
 
 fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
     let mut device = String::new();
     let mut depth = 8u16;
+    let mut source = String::new();
+    let mut batch = None;
     let mut resolution = 300u32;
     let mut width = 300u32;
     let mut height = 200u32;
@@ -60,7 +75,14 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --resolution value {value}"))?;
             }
-            "--mode" | "--source" => {
+            "--source" => {
+                if value.is_empty() {
+                    return Err(format!("missing value for {name}"));
+                }
+                source = value.to_owned();
+            }
+            "--batch" => batch = Some(value.to_owned()),
+            "--mode" => {
                 if value.is_empty() {
                     return Err(format!("missing value for {name}"));
                 }
@@ -98,35 +120,39 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
         width,
         height,
         depth,
+        source,
+        batch,
     })
 }
 
-fn render(request: &ScanRequest) -> Vec<u8> {
+fn render(request: &ScanRequest, page: u32) -> Vec<u8> {
     match (request.depth, request.device.as_str()) {
         (16, "padded") => {
-            platenpus_fixtures::encode_tiff_rgb16(&render_padded(request), request.resolution)
+            platenpus_fixtures::encode_tiff_rgb16(&render_padded(request, page), request.resolution)
         }
-        (16, _) => platenpus_fixtures::encode_tiff_rgb16(&render_16(request), request.resolution),
-        _ => platenpus_fixtures::encode_tiff_rgb8(&render_8(request), request.resolution),
+        (16, _) => {
+            platenpus_fixtures::encode_tiff_rgb16(&render_16(request, page), request.resolution)
+        }
+        _ => platenpus_fixtures::encode_tiff_rgb8(&render_8(request, page), request.resolution),
     }
 }
 
-fn render_8(request: &ScanRequest) -> image::RgbImage {
+fn render_8(request: &ScanRequest, page: u32) -> image::RgbImage {
     image::RgbImage::from_fn(request.width, request.height, |x, y| {
         let inside = inside_rect(request, x, y);
         let value = match inside {
-            true => 20 + ((x * 7 + y * 3) % 160) as u8,
+            true => 20 + ((x * 7 + y * 3 + page * 11) % 160) as u8,
             false => 236 - ((x + y) % 12) as u8,
         };
         image::Rgb([value, value.saturating_sub(4), value.saturating_sub(8)])
     })
 }
 
-fn render_16(request: &ScanRequest) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
+fn render_16(request: &ScanRequest, page: u32) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
     image::ImageBuffer::from_fn(request.width, request.height, |x, y| {
         let inside = inside_rect(request, x, y);
         let value = match inside {
-            true => 900 + (((x * 131 + y * 977) % 30_000) as u16),
+            true => 900 + (((x * 131 + y * 977 + page * 163) % 30_000) as u16),
             false => 60_000 - (((x * 3 + y * 5) % 900) as u16),
         };
         let low = ((x * 257 + y * 131) % 256) as u16;
@@ -134,11 +160,14 @@ fn render_16(request: &ScanRequest) -> image::ImageBuffer<image::Rgb<u16>, Vec<u
     })
 }
 
-fn render_padded(request: &ScanRequest) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
+fn render_padded(
+    request: &ScanRequest,
+    page: u32,
+) -> image::ImageBuffer<image::Rgb<u16>, Vec<u16>> {
     image::ImageBuffer::from_fn(request.width, request.height, |x, y| {
         let inside = inside_rect(request, x, y);
         let level = match inside {
-            true => (x * 7 + y * 3) % 200 + 16,
+            true => (x * 7 + y * 3 + page * 11) % 200 + 16,
             false => 236 - ((x + y) % 12),
         };
         let value = (level as u16) * 257;

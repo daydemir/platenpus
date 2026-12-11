@@ -230,11 +230,15 @@ impl FrontRegion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAlternative {
     pub capture_id: RecordId,
     pub reason: NonBlankText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_region_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygon_px: Option<Vec<PointPx>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

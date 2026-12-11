@@ -26,7 +26,7 @@ pub use watch::{
 };
 
 use platenpus_contracts::{
-    ActualSettings, Backend, BatchId, Device, MediaSource, NonBlankText, PhysicalSide,
+    ActualSettings, Backend, BatchId, BitDepth, Device, MediaSource, NonBlankText, PhysicalSide,
     ProducerVersion, RecordId, RequestedSettings, Sha256Digest, TransferFunction,
 };
 use platenpus_core::{HardwareIngestRequest, SealedReceipt, ingest_hardware_capture};
@@ -61,6 +61,9 @@ impl HardwareScan {
             });
         }
         let requested_depth = requested.bit_depth_per_channel;
+        if requested_depth == BitDepth::Bit16 && inspection.is_ambiguous_right_aligned() {
+            return Err(AcquireError::AmbiguousBitDepth);
+        }
         if inspection.effective_bit_depth() < requested_depth {
             return Err(AcquireError::InsufficientBitDepth {
                 requested: requested_depth,
@@ -72,7 +75,7 @@ impl HardwareScan {
             dpi_x: dpi.x,
             dpi_y: dpi.y,
             bit_depth_per_channel: inspection.effective_bit_depth(),
-            effective_bit_depth_verified: true,
+            effective_bit_depth_verified: !inspection.is_ambiguous_right_aligned(),
             ir_verified_non_synthetic: false,
         };
         Ok(Self {
@@ -144,7 +147,7 @@ impl ScannerBackend {
     pub fn scan(&self, settings: &RequestedSettings) -> Result<Vec<HardwareScan>, AcquireError> {
         match self {
             Self::Escl(endpoint) => escl::scan_job(endpoint, settings),
-            Self::Sane { adapter, device } => Ok(vec![adapter.scan(device, settings)?]),
+            Self::Sane { adapter, device } => adapter.scan(device, settings),
         }
     }
 }

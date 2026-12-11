@@ -60,10 +60,11 @@ impl EsclEndpoint {
         if host.is_empty() {
             return Err(malformed(EndpointFault::MissingHost));
         }
+        let path = tail.trim_end_matches('/');
         Ok(Self {
             host: host.to_owned(),
             port: port.unwrap_or(80),
-            base_path: tail.trim_end_matches('/').to_owned(),
+            base_path: path.strip_suffix("/eSCL").unwrap_or(path).to_owned(),
         })
     }
 
@@ -235,17 +236,15 @@ pub fn scan_job_with_timeout(
                 media_source: settings.media_source,
             })?;
     let dpi = requested_dpi(settings)?;
-    if !source_capabilities.resolutions_dpi.is_empty()
-        && !source_capabilities.resolutions_dpi.contains(&dpi)
-    {
+    let mode = EsclColorMode::for_bit_depth(settings.bit_depth_per_channel);
+    if !source_capabilities.color_modes.contains(&mode) {
+        return Err(AcquireError::UnsupportedColorMode { mode });
+    }
+    if !source_capabilities.resolutions_dpi.contains(&dpi) {
         return Err(AcquireError::UnsupportedResolution {
             dpi,
             supported: source_capabilities.resolutions_dpi.clone(),
         });
-    }
-    let mode = EsclColorMode::for_bit_depth(settings.bit_depth_per_channel);
-    if !source_capabilities.color_modes.contains(&mode) {
-        return Err(AcquireError::UnsupportedColorMode { mode });
     }
     let body = scan_settings(settings, dpi, mode, source_capabilities);
     let created = request(
@@ -293,7 +292,10 @@ pub fn scan_job_with_timeout(
             inspection,
             document.body,
         )?);
-        if settings.media_source != MediaSource::AdfDuplex {
+        if !matches!(
+            settings.media_source,
+            MediaSource::AdfSimplex | MediaSource::AdfDuplex
+        ) {
             break;
         }
     }
@@ -374,8 +376,8 @@ fn scan_settings(
             "</scan:ScanSettings>"
         ),
         dpi = dpi,
-        width = capabilities.max_width_300ths.max(1),
-        height = capabilities.max_height_300ths.max(1),
+        width = capabilities.max_width_300ths,
+        height = capabilities.max_height_300ths,
         source = escl_input_source(settings.media_source),
         mode = mode.token(),
         duplex = duplex,
@@ -400,7 +402,7 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, AcquireError
     Ok(ScannerCapabilities {
         make_and_model,
         serial_number,
-        sources: parse_sources(xml),
+        sources: parse_sources(xml)?,
     })
 }
 
@@ -411,7 +413,7 @@ const SOURCE_BLOCKS: [(&str, MediaSource); 4] = [
     ("FilmInputCaps", MediaSource::TpuNegative),
 ];
 
-fn parse_sources(xml: &str) -> Vec<SourceCapabilities> {
+fn parse_sources(xml: &str) -> Result<Vec<SourceCapabilities>, AcquireError> {
     let mut sources = Vec::new();
     for (tag, fallback) in SOURCE_BLOCKS {
         for block in element_contents(xml, tag) {
@@ -421,8 +423,16 @@ fn parse_sources(xml: &str) -> Vec<SourceCapabilities> {
                 source: declared.unwrap_or(fallback),
                 resolutions_dpi: resolutions(block),
                 color_modes: color_modes(block),
-                max_width_300ths: dimension(block, &["MaxWidth", "MaxImageWidth"]),
-                max_height_300ths: dimension(block, &["MaxHeight", "MaxImageHeight"]),
+                max_width_300ths: dimension(
+                    block,
+                    &["MaxWidth", "MaxImageWidth"],
+                    ProtocolFault::MissingMaxWidth,
+                )?,
+                max_height_300ths: dimension(
+                    block,
+                    &["MaxHeight", "MaxImageHeight"],
+                    ProtocolFault::MissingMaxHeight,
+                )?,
             };
             match (declared.is_none(), tag) {
                 (true, "FilmInputCaps") => {
@@ -439,7 +449,7 @@ fn parse_sources(xml: &str) -> Vec<SourceCapabilities> {
     }
     sources.sort_by_key(|caps| caps.source);
     sources.dedup_by_key(|caps| caps.source);
-    sources
+    Ok(sources)
 }
 
 fn resolutions(xml: &str) -> Vec<u32> {
@@ -465,10 +475,11 @@ fn color_modes(xml: &str) -> Vec<EsclColorMode> {
     modes
 }
 
-fn dimension(xml: &str, tags: &[&str]) -> u32 {
+fn dimension(xml: &str, tags: &[&str], fault: ProtocolFault) -> Result<u32, AcquireError> {
     first_text(xml, tags)
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| AcquireError::protocol(fault))
 }
 
 fn media_sources(token: &str) -> &'static [MediaSource] {
@@ -678,7 +689,7 @@ fn parse_response(raw: Vec<u8>) -> Result<HttpResponse, AcquireError> {
 
 fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AcquireError> {
     let mut decoded = Vec::new();
-    let mut cursor = 0;
+    let mut cursor = 0usize;
     loop {
         let line_end = body[cursor..]
             .windows(2)
@@ -692,11 +703,30 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AcquireError> {
         if size == 0 {
             return Ok(decoded);
         }
-        let end = cursor + size;
-        if end + 2 > body.len() {
+        let next = cursor
+            .checked_add(size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| AcquireError::protocol(ProtocolFault::TruncatedChunk))?;
+        if next > body.len() {
             return Err(AcquireError::protocol(ProtocolFault::TruncatedChunk));
         }
-        decoded.extend_from_slice(&body[cursor..end]);
-        cursor = end + 2;
+        decoded.extend_from_slice(&body[cursor..next - 2]);
+        cursor = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_sizes_must_fit_inside_the_received_body() {
+        let header = format!("{:x}\r\n", usize::MAX);
+        assert!(matches!(
+            decode_chunked(header.as_bytes()),
+            Err(AcquireError::Protocol {
+                fault: ProtocolFault::TruncatedChunk
+            })
+        ));
     }
 }

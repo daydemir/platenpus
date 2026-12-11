@@ -5,7 +5,7 @@ use platenpus_contracts::{
     BatchId, BitDepth, MediaSource, PhysicalSide, PositiveFinite, ProducerVersion,
     RequestedSettings, Transport,
 };
-use platenpus_core::{init, status, verify};
+use platenpus_core::{LedgerRecord, entries, init, status, verify};
 use platenpus_fixtures::{built_binary, sandbox};
 use std::process::Command;
 use std::time::Duration;
@@ -46,9 +46,11 @@ fn virtual_sane_lists_devices_and_scans_true_sixteen_bit() {
     );
     let device = find_device(&adapter, "virtual");
     assert_eq!(device.model.as_str(), "Virtual Flatbed");
-    let scan = adapter
+    let scans = adapter
         .scan(&device, &settings(BitDepth::Bit16))
         .expect("scan");
+    assert_eq!(scans.len(), 1);
+    let scan = &scans[0];
     assert_eq!(scan.device().transport, Transport::Sane);
     assert_eq!(scan.inspection().effective_bit_depth(), BitDepth::Bit16);
     assert!(!scan.inspection().padded_bit_depth());
@@ -159,4 +161,45 @@ fn the_virtual_scanner_rejects_unknown_arguments() {
         .expect("run virtual-sane");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown argument --surprise"));
+}
+
+#[test]
+fn virtual_sane_adf_duplex_archives_both_sides_in_order() {
+    let root = sandbox("acquire-sane-duplex");
+    init(&root).expect("init");
+    let adapter = build_adapter();
+    let device = find_device(&adapter, "virtual");
+    let backend = ScannerBackend::Sane { adapter, device };
+    let mut request = settings(BitDepth::Bit16);
+    request.media_source = MediaSource::AdfSimplex;
+    let simplex = backend.scan(&request).expect("simplex scan");
+    assert_eq!(simplex.len(), 2);
+    assert_ne!(simplex[0].bytes(), simplex[1].bytes());
+    request.media_source = MediaSource::AdfDuplex;
+    let scans = backend.scan(&request).expect("duplex scan");
+    assert_eq!(scans.len(), 2);
+    assert_ne!(scans[0].bytes(), scans[1].bytes());
+    let report = acquire_and_archive(
+        &root,
+        scans,
+        ArchiveIntent {
+            batch_id: BatchId::new("batch_sane_duplex").expect("batch"),
+            side: PhysicalSide::Front,
+            producer_version: ProducerVersion::new("test/1").expect("producer"),
+        },
+    )
+    .expect("archive");
+    assert_eq!(report.receipts.len(), 2);
+    let sides = entries(&root)
+        .expect("entries")
+        .into_iter()
+        .filter_map(|entry| {
+            match LedgerRecord::from_json(entry.record_raw().get()).expect("record") {
+                LedgerRecord::Capture(capture) => Some(capture.physical_side),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sides, [PhysicalSide::DuplexFront, PhysicalSide::DuplexBack]);
+    assert!(verify(&root, None).expect("verify").ok);
 }

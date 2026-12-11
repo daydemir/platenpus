@@ -1,3 +1,4 @@
+use image::ImageDecoder;
 use platenpus_contracts::{
     BitDepth, ChannelOrder, ContainerBitDepth, DimensionsPx, ExifOrientation, PositiveFinite,
 };
@@ -19,6 +20,7 @@ pub struct ImageInspection {
     container_bit_depth: ContainerBitDepth,
     effective_bit_depth: BitDepth,
     padded_bit_depth: bool,
+    ambiguous_right_aligned: bool,
     channel_order: ChannelOrder,
     has_alpha: bool,
     dpi: Option<MeasuredDpi>,
@@ -41,6 +43,10 @@ impl ImageInspection {
         self.padded_bit_depth
     }
 
+    pub const fn is_ambiguous_right_aligned(&self) -> bool {
+        self.ambiguous_right_aligned
+    }
+
     pub const fn channel_order(&self) -> ChannelOrder {
         self.channel_order
     }
@@ -60,8 +66,12 @@ pub fn inspect_file(path: &Path) -> Result<ImageInspection, AcquireError> {
 }
 
 pub fn inspect_bytes(bytes: &[u8]) -> Result<ImageInspection, AcquireError> {
-    let decoded = image::load_from_memory(bytes)?;
-    let mut inspection = inspect_dynamic(&decoded)?;
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::guess_format(bytes)?)
+            .into_decoder()?;
+    let orientation = ExifOrientation::try_from(decoder.orientation()?.to_exif())?;
+    let decoded = image::DynamicImage::from_decoder(decoder)?;
+    let mut inspection = inspect_dynamic(&decoded, orientation)?;
     inspection.dpi = image_dpi(bytes);
     Ok(inspection)
 }
@@ -145,7 +155,7 @@ fn tiff_dpi(bytes: &[u8]) -> Option<MeasuredDpi> {
             _ => {}
         }
     }
-    let scale = match unit? {
+    let scale = match unit.unwrap_or(2) {
         2 => 1.0,
         3 => 2.54,
         _ => return None,
@@ -237,22 +247,25 @@ fn float_sample(value: f32) -> u16 {
     (clamped * 65535.0).round() as u16
 }
 
-fn inspect_dynamic(decoded: &image::DynamicImage) -> Result<ImageInspection, AcquireError> {
+fn inspect_dynamic(
+    decoded: &image::DynamicImage,
+    orientation: ExifOrientation,
+) -> Result<ImageInspection, AcquireError> {
     let (view, channel_order, has_alpha) = sample_view(decoded)?;
     let width = NonZeroU32::new(decoded.width()).ok_or(AcquireError::EmptyImage)?;
     let height = NonZeroU32::new(decoded.height()).ok_or(AcquireError::EmptyImage)?;
     let container = view.container();
-    let measurements = measure(view);
-    let (effective_bit_depth, padded_bit_depth) = quantized(measurements, container);
+    let (effective_bit_depth, padded_bit_depth, ambiguous_right_aligned) = quantized(view);
     Ok(ImageInspection {
         dimensions: DimensionsPx {
             width,
             height,
-            exif_orientation: ExifOrientation::Normal,
+            exif_orientation: orientation,
         },
         container_bit_depth: container,
         effective_bit_depth,
         padded_bit_depth,
+        ambiguous_right_aligned,
         channel_order,
         has_alpha,
         dpi: None,
@@ -357,74 +370,77 @@ fn sample_view(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+const PRECISIONS: [(u32, BitDepth); 4] = [
+    (8, BitDepth::Bit8),
+    (10, BitDepth::Bit10),
+    (12, BitDepth::Bit12),
+    (14, BitDepth::Bit14),
+];
+
 struct Measurements {
     distinct: bool,
-    all_multiples_of_257: bool,
-    all_low_byte_zero: bool,
-    union: u16,
-}
-
-impl Measurements {
-    fn within_eight_bits(self) -> bool {
-        self.union <= u8::MAX.into()
-    }
-
-    fn effective_bits(self) -> u16 {
-        16u16
-            .saturating_sub(self.union.leading_zeros() as u16)
-            .saturating_sub(self.union.trailing_zeros() as u16)
-    }
+    max_sample: u16,
+    replicated: [bool; 4],
+    aligned: [bool; 4],
 }
 
 fn measure(view: SampleView<'_>) -> Measurements {
-    let mut first: Option<u16> = None;
-    let mut distinct = false;
-    let mut all_multiples_of_257 = true;
-    let mut all_low_byte_zero = true;
-    let mut union = 0u16;
+    let mut first = None;
+    let mut measured = Measurements {
+        distinct: false,
+        max_sample: 0,
+        replicated: [true; 4],
+        aligned: [true; 4],
+    };
     view.for_each_color(|sample| {
-        union |= sample;
-        match first {
-            None => first = Some(sample),
-            Some(previous) if previous != sample => distinct = true,
-            Some(_) => {}
-        }
-        if sample % 257 != 0 {
-            all_multiples_of_257 = false;
-        }
-        if sample & 0x00FF != 0 {
-            all_low_byte_zero = false;
+        measured.max_sample = measured.max_sample.max(sample);
+        measured.distinct |= *first.get_or_insert(sample) != sample;
+        for (index, (bits, _)) in PRECISIONS.iter().enumerate() {
+            let shift = 16 - bits;
+            if measured.replicated[index] {
+                let top = sample >> shift;
+                measured.replicated[index] = sample == (top << shift) | (top >> (bits - shift));
+            }
+            if measured.aligned[index] {
+                measured.aligned[index] = sample & ((1u16 << shift) - 1) == 0;
+            }
         }
     });
-    Measurements {
-        distinct,
-        all_multiples_of_257,
-        all_low_byte_zero,
-        union,
+    measured
+}
+
+fn quantized(view: SampleView<'_>) -> (BitDepth, bool, bool) {
+    match view.container() {
+        ContainerBitDepth::Bit16 => classify_sixteen(measure(view)),
+        ContainerBitDepth::Bit32 => {
+            let mut union = 0u16;
+            view.for_each_color(|sample| union |= sample);
+            (
+                depth_for_bits(16 - union.trailing_zeros().min(16)),
+                false,
+                false,
+            )
+        }
+        ContainerBitDepth::Bit1 | ContainerBitDepth::Bit8 => (BitDepth::Bit8, false, false),
     }
 }
 
-fn quantized(measurements: Measurements, container: ContainerBitDepth) -> (BitDepth, bool) {
-    match container {
-        ContainerBitDepth::Bit16 => classify_sixteen(measurements),
-        ContainerBitDepth::Bit32 => (depth_for_bits(measurements.effective_bits()), false),
-        ContainerBitDepth::Bit1 | ContainerBitDepth::Bit8 => (BitDepth::Bit8, false),
+fn classify_sixteen(measurements: Measurements) -> (BitDepth, bool, bool) {
+    if !measurements.distinct {
+        return (BitDepth::Bit16, false, false);
     }
+    if measurements.max_sample <= u16::from(u8::MAX) {
+        return (BitDepth::Bit8, true, false);
+    }
+    for (index, (_, depth)) in PRECISIONS.iter().enumerate() {
+        if measurements.replicated[index] || measurements.aligned[index] {
+            return (*depth, true, false);
+        }
+    }
+    (BitDepth::Bit16, false, measurements.max_sample < 4096)
 }
 
-fn classify_sixteen(measurements: Measurements) -> (BitDepth, bool) {
-    let padded = !measurements.distinct
-        || measurements.all_multiples_of_257
-        || measurements.all_low_byte_zero
-        || measurements.within_eight_bits();
-    match padded {
-        true => (BitDepth::Bit8, true),
-        false => (depth_for_bits(measurements.effective_bits()), false),
-    }
-}
-
-const fn depth_for_bits(bits: u16) -> BitDepth {
+const fn depth_for_bits(bits: u32) -> BitDepth {
     match bits {
         0..=8 => BitDepth::Bit8,
         9..=10 => BitDepth::Bit10,

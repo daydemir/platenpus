@@ -23,6 +23,12 @@ macro_rules! bounded_f64_newtype {
             }
         }
 
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(formatter)
+            }
+        }
+
         impl TryFrom<f64> for $name {
             type Error = ContractError;
 
@@ -93,16 +99,17 @@ bounded_f64_newtype!(
     InvalidCorrelation
 );
 
-impl Default for UnitInterval {
-    fn default() -> Self {
-        Self(0.0)
-    }
+impl UnitInterval {
+    pub const SPLIT_MIN_FILL_RATIO: Self = Self(0.78);
 }
 
-impl Default for NonNegativeFinite {
-    fn default() -> Self {
-        Self(0.0)
-    }
+impl NonNegativeFinite {
+    pub const SPLIT_FOREGROUND_THRESHOLD: Self = Self(8.0);
+    pub const SPLIT_BORDER_CONTRAST: Self = Self(12.0);
+    pub const PAIR_MAX_MATCH_COST: Self = Self(0.3);
+    pub const PAIR_AMBIGUITY_MARGIN: Self = Self(0.03);
+    pub const PAIR_BLANK_STD_THRESHOLD: Self = Self(4.0);
+    pub const PAIR_BLANK_EDGE_THRESHOLD: Self = Self(3.0);
 }
 
 #[cfg(test)]

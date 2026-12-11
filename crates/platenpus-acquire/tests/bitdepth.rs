@@ -1,6 +1,9 @@
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbImage};
-use platenpus_acquire::{AcquireError, ImageInspection, inspect_bytes};
-use platenpus_contracts::{BitDepth, ChannelOrder, ContainerBitDepth};
+use platenpus_acquire::{AcquireError, HardwareScan, ImageInspection, inspect_bytes};
+use platenpus_contracts::{
+    Backend, BitDepth, ChannelOrder, ContainerBitDepth, Device, ExifOrientation, MediaSource,
+    NonBlankText, PositiveFinite, RequestedSettings, TransferFunction, Transport,
+};
 use platenpus_fixtures::png_with_dpi;
 
 fn encode(dynamic: &DynamicImage, format: ImageFormat) -> Vec<u8> {
@@ -18,7 +21,7 @@ fn true_16bit() -> DynamicImage {
 
 fn dark_16bit() -> DynamicImage {
     DynamicImage::ImageRgb16(ImageBuffer::from_fn(96, 64, |x, y| {
-        let value = 300 + ((x * 37 + y * 79) % 1500) as u16;
+        let value = 300 + ((x * 37 + y * 79) % 4700) as u16;
         Rgb([value, value + 1, value + 3])
     }))
 }
@@ -62,6 +65,7 @@ fn assert_true16(inspection: &ImageInspection) {
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
     assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
     assert!(!inspection.padded_bit_depth());
+    assert!(!inspection.is_ambiguous_right_aligned());
     assert_eq!(inspection.channel_order(), ChannelOrder::Rgb);
 }
 
@@ -75,11 +79,14 @@ fn true_16_bit_png_and_tiff_keep_full_precision() {
 
 #[test]
 fn dark_true_16_bit_samples_are_not_mistaken_for_eight_bit_data() {
-    let bytes = encode(&dark_16bit(), ImageFormat::Png);
-    let inspection = inspect_bytes(&bytes).expect("inspect");
-    assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit12);
-    assert!(!inspection.padded_bit_depth());
+    let bytes = png_with_dpi(&encode(&dark_16bit(), ImageFormat::Png), 300);
+    assert_true16(&inspect_bytes(&bytes).expect("inspect"));
+    assert!(
+        measured(bytes)
+            .expect("measured")
+            .actual()
+            .effective_bit_depth_verified
+    );
 }
 
 #[test]
@@ -127,16 +134,75 @@ fn left_aligned_twelve_bit_samples_report_twelve_bits() {
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
     assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit12);
-    assert!(!inspection.padded_bit_depth());
+    assert!(inspection.padded_bit_depth());
+}
+
+fn measured(bytes: Vec<u8>) -> Result<HardwareScan, AcquireError> {
+    let inspection = inspect_bytes(&bytes)?;
+    HardwareScan::measured(
+        Device {
+            manufacturer: NonBlankText::new("Test")?,
+            model: NonBlankText::new("Scanner")?,
+            transport: Transport::Sane,
+            serial_hash: None,
+        },
+        Backend {
+            name: NonBlankText::new("test")?,
+            version: NonBlankText::new("1")?,
+        },
+        &RequestedSettings {
+            dpi: PositiveFinite::new(300.0)?,
+            bit_depth_per_channel: BitDepth::Bit16,
+            media_source: MediaSource::Platen,
+            request_ir: false,
+            exposure_ev: None,
+        },
+        TransferFunction::Unknown,
+        inspection,
+        bytes,
+    )
 }
 
 #[test]
-fn right_aligned_twelve_bit_samples_report_twelve_bits() {
-    let bytes = encode(&right_aligned_twelve_bit(), ImageFormat::Png);
+fn right_aligned_twelve_bit_samples_are_ambiguous() {
+    let bytes = png_with_dpi(&encode(&right_aligned_twelve_bit(), ImageFormat::Png), 300);
     let inspection = inspect_bytes(&bytes).expect("inspect");
     assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit16);
-    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit12);
+    assert_eq!(inspection.effective_bit_depth(), BitDepth::Bit16);
     assert!(!inspection.padded_bit_depth());
+    assert!(inspection.is_ambiguous_right_aligned());
+    assert!(matches!(
+        measured(bytes),
+        Err(AcquireError::AmbiguousBitDepth)
+    ));
+}
+
+#[test]
+fn replicated_samples_are_detected_at_each_precision() {
+    for (bits, depth) in [
+        (8, BitDepth::Bit8),
+        (10, BitDepth::Bit10),
+        (12, BitDepth::Bit12),
+        (14, BitDepth::Bit14),
+    ] {
+        let image = DynamicImage::ImageRgb16(ImageBuffer::from_fn(64, 48, |x, y| {
+            let v = ((x * 97 + y * 31) % (1 << bits)) as u16;
+            let value = (v << (16 - bits)) | (v >> (2 * bits - 16));
+            Rgb([value; 3])
+        }));
+        let bytes = encode(&image, ImageFormat::Png);
+        let inspection = inspect_bytes(&bytes).expect("inspect");
+        assert_eq!(inspection.effective_bit_depth(), depth);
+        assert!(inspection.padded_bit_depth());
+    }
+}
+
+#[test]
+fn uniform_sixteen_bit_samples_are_not_classified_as_padded() {
+    for value in [0, 257, 4095, 65535] {
+        let image = DynamicImage::ImageRgb16(ImageBuffer::from_pixel(32, 32, Rgb([value; 3])));
+        assert_true16(&inspect_bytes(&encode(&image, ImageFormat::Png)).expect("inspect"));
+    }
 }
 
 #[test]
@@ -190,4 +256,23 @@ fn corrupt_bytes_fail_fast_instead_of_guessing() {
         inspect_bytes(b"not an image"),
         Err(AcquireError::Decode(_))
     ));
+}
+
+#[test]
+fn tiff_without_resolution_unit_defaults_to_inches_and_reads_orientation() {
+    let image = ImageBuffer::from_fn(32, 24, |x, y| Rgb([(x * 211 + y * 97) as u16; 3]));
+    let mut bytes = platenpus_fixtures::encode_tiff_rgb16(&image, 1200);
+    let last_entry = 10 + 12 * 12;
+    assert_eq!(&bytes[last_entry..last_entry + 2], &296u16.to_le_bytes());
+    bytes[last_entry..last_entry + 2].copy_from_slice(&274u16.to_le_bytes());
+    bytes[last_entry + 8..last_entry + 12].copy_from_slice(&6u32.to_le_bytes());
+    bytes[10 + 6 * 12..last_entry + 12].rotate_right(12);
+    let inspection = inspect_bytes(&bytes).expect("inspect");
+    let dpi = inspection.dpi().expect("dpi");
+    assert_eq!(dpi.x.get(), 1200.0);
+    assert_eq!(dpi.y.get(), 1200.0);
+    assert_eq!(
+        inspection.dimensions().exif_orientation,
+        ExifOrientation::Rotate90
+    );
 }
