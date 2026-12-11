@@ -100,6 +100,7 @@ enum DocumentMode {
     MissingDpi,
     Truncated,
     Blank16,
+    BlankDuplexBack,
     Png,
     StallOnce,
 }
@@ -223,16 +224,17 @@ fn documents(mode: DocumentMode, pages: usize) -> Vec<Vec<u8>> {
             | DocumentMode::StallOnce
             | DocumentMode::OverflowChunk
             | DocumentMode::IncompleteChunk => page_tiff(2000, true),
-            DocumentMode::Blank16 => platenpus_fixtures::encode_tiff_rgb16(
-                &ImageBuffer::from_pixel(128, 96, Rgb([65535; 3])),
-                300,
-            ),
+            DocumentMode::BlankDuplexBack if page.is_multiple_of(2) => page_tiff(2000, true),
+            DocumentMode::Blank16 | DocumentMode::BlankDuplexBack => {
+                platenpus_fixtures::encode_tiff_rgb16(
+                    &ImageBuffer::from_pixel(128, 96, Rgb([65535; 3])),
+                    300,
+                )
+            }
             DocumentMode::Png => platenpus_fixtures::png_with_dpi(
-                &platenpus_fixtures::encode_png(&image::RgbImage::from_pixel(
-                    128,
-                    96,
-                    Rgb([200; 3]),
-                )),
+                &platenpus_fixtures::encode_png(&image::RgbImage::from_fn(128, 96, |x, y| {
+                    Rgb([((x + y) % 256) as u8; 3])
+                })),
                 300,
             ),
         })
@@ -1103,4 +1105,43 @@ fn busy_retry_respects_cancellation() {
         Err(AcquireError::Cancelled)
     ));
     assert!(server.deleted_job());
+}
+
+#[test]
+fn duplex_blank_back_is_archived_without_claiming_verified_precision() {
+    let server = VirtualEsclServer::start_with(DocumentMode::BlankDuplexBack, CAPABILITIES, 2);
+    let endpoint = EsclEndpoint::parse(&server.url()).expect("endpoint");
+    let scans = scan_job(
+        &endpoint,
+        &settings(BitDepth::Bit16, MediaSource::AdfDuplex, 300.0),
+        Duration::from_secs(30),
+        &CancelToken::default(),
+    )
+    .expect("scan");
+    assert_eq!(scans.len(), 2);
+    assert!(scans[0].actual().effective_bit_depth_verified);
+    assert_eq!(
+        scans[1].inspection().depth_verdict(),
+        DepthVerdict::Indeterminate
+    );
+    assert!(!scans[1].actual().effective_bit_depth_verified);
+    let root = sandbox("acquire-escl-blank-duplex-back");
+    init(&root).expect("init");
+    let report =
+        platenpus_acquire::acquire_and_archive(&root, scans, archive_intent("batch_blank"))
+            .expect("archive");
+    let captures = report
+        .receipts
+        .iter()
+        .map(|receipt| {
+            serde_json::from_str::<platenpus_contracts::CaptureRecord>(receipt.record_raw().get())
+                .expect("capture")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(captures[0].physical_side, PhysicalSide::DuplexFront);
+    assert_eq!(captures[1].physical_side, PhysicalSide::DuplexBack);
+    let actual = captures[1].actual_settings.as_ref().expect("actual");
+    assert_eq!(actual.bit_depth_per_channel, BitDepth::Bit16);
+    assert!(!actual.effective_bit_depth_verified);
+    assert!(platenpus_core::verify(&root, None).expect("verify").ok);
 }

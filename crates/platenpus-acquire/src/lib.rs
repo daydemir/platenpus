@@ -23,15 +23,18 @@ pub use split::{
 };
 pub use watch::{
     FolderIngestReport, FolderIngestRequest, FolderReject, WatchOptions, ingest_folder,
+    watch_folder,
 };
 
 use platenpus_contracts::{
-    ActualSettings, Backend, BatchId, Device, MediaSource, NonBlankText, PhysicalSide,
-    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, TransferFunction,
+    ActualSettings, Backend, BatchId, BitDepth, ContainerBitDepth, Device, LogicalItemId,
+    MediaSource, NonBlankText, PhysicalSide, ProducerVersion, RecordId, RequestedSettings,
+    Sha256Digest, TransferFunction,
 };
 use platenpus_core::{HardwareIngestRequest, SealedReceipt, ingest_hardware_capture};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -80,8 +83,17 @@ impl HardwareScan {
         inspection: ImageInspection,
         bytes: Vec<u8>,
     ) -> Result<Self, AcquireError> {
-        let effective = match inspection.depth_verdict() {
-            DepthVerdict::Native { bits } => bits,
+        let requested_depth = requested.bit_depth_per_channel;
+        let (effective, verified) = match inspection.depth_verdict() {
+            DepthVerdict::Native { bits } => (bits, true),
+            DepthVerdict::Indeterminate => {
+                let capacity = match inspection.container_bit_depth() {
+                    ContainerBitDepth::Bit1 => BitDepth::Bit1,
+                    ContainerBitDepth::Bit8 => BitDepth::Bit8,
+                    ContainerBitDepth::Bit16 | ContainerBitDepth::Bit32 => BitDepth::Bit16,
+                };
+                (requested_depth.min(capacity), false)
+            }
             DepthVerdict::Padded { bits } => {
                 return Err(AcquireError::PaddedBitDepth {
                     container: inspection.container_bit_depth(),
@@ -90,8 +102,7 @@ impl HardwareScan {
             }
             DepthVerdict::RightAligned { .. } => return Err(AcquireError::AmbiguousBitDepth),
         };
-        let requested_depth = requested.bit_depth_per_channel;
-        if effective < requested_depth {
+        if verified && effective < requested_depth {
             return Err(AcquireError::InsufficientBitDepth {
                 requested: requested_depth,
                 effective,
@@ -102,7 +113,7 @@ impl HardwareScan {
             dpi_x: dpi.x,
             dpi_y: dpi.y,
             bit_depth_per_channel: effective,
-            effective_bit_depth_verified: true,
+            effective_bit_depth_verified: verified,
             ir_verified_non_synthetic: false,
         };
         Ok(Self {
@@ -196,11 +207,25 @@ pub(crate) fn supersede_geometry(
         .get()
         .checked_add(1)
         .ok_or(platenpus_contracts::ContractError::InvalidRevision)?;
+    record.logical_item_id = previous.logical_item_id.clone();
     record.revision = platenpus_contracts::Revision::new(revision)?;
     record.id = RecordId::new(format!("{}-r{revision}", previous.logical_item_id))?;
     record.supersedes = Some(previous.id.clone());
     record.validate()?;
     Ok(record)
+}
+
+pub(crate) fn fresh_item_id(
+    prefix: &str,
+    taken: &mut BTreeSet<LogicalItemId>,
+) -> Result<LogicalItemId, AcquireError> {
+    for index in 1..=usize::MAX {
+        let id = LogicalItemId::new(format!("{prefix}-{index}"))?;
+        if taken.insert(id.clone()) {
+            return Ok(id);
+        }
+    }
+    Err(platenpus_contracts::ContractError::InvalidRevision.into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

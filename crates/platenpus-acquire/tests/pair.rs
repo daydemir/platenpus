@@ -549,3 +549,72 @@ fn re_pair_supersedes_front_and_orphan_heads_and_retains_backs() {
     assert_eq!(summary.geometry_revisions_by_item.len(), 5);
     assert!(verify(&root, None).expect("verify").ok);
 }
+
+#[test]
+fn re_pair_retires_orphan_heads_that_become_paired_and_can_orphan_again() {
+    use platenpus_contracts::{ItemGeometryRecord, ItemKind, NonNegativeFinite};
+    use platenpus_core::geometry_heads;
+
+    let front = render_sheet(
+        600,
+        400,
+        &[Print {
+            center: [250.0, 200.0],
+            size: [180.0, 120.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let back = render_sheet(
+        600,
+        400,
+        &[Print {
+            center: [300.0, 200.0],
+            size: [180.0, 120.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let tight = PairOptions {
+        flip_model: FlipModel::Manual,
+        max_match_cost: NonNegativeFinite::new(0.001).expect("cost"),
+        ..PairOptions::default()
+    };
+    let (root, first) = run_pair_images("acquire-retire-orphan", &front, &back, &tight);
+    assert_eq!(first.orphan_backs, [0]);
+    let original: ItemGeometryRecord =
+        serde_json::from_value(receipt_record(&first, 1)).expect("orphan");
+    assert_eq!(original.item_kind, ItemKind::OrphanBack);
+
+    let front_id = RecordId::new("cap_front").expect("front");
+    let back_id = RecordId::new("cap_back").expect("back");
+    let producer = ProducerVersion::new("test/2").expect("producer");
+    let relaxed = PairOptions {
+        max_match_cost: NonNegativeFinite::new(0.3).expect("cost"),
+        ..tight.clone()
+    };
+    let second = pair_captures(&root, &front_id, &back_id, &relaxed, &producer).expect("repair");
+    assert_eq!(second.assignments[0].status, BackStatus::PairedAuto);
+    assert!(second.orphan_backs.is_empty());
+    assert!(geometry_heads(&root, &back_id).expect("heads").is_empty());
+    assert_eq!(second.receipts.len(), 2);
+    let retired: ItemGeometryRecord =
+        serde_json::from_value(receipt_record(&second, 1)).expect("retired");
+    assert_eq!(retired.logical_item_id, original.logical_item_id);
+    assert_eq!(retired.supersedes, Some(original.id));
+    assert_eq!(retired.revision.get(), original.revision.get() + 1);
+    assert_eq!(retired.back_association.status, BackStatus::NoneCaptured);
+    assert_eq!(retired.back_association.capture, None);
+    assert_eq!(retired.back_association.flip_model_used, FlipModel::None);
+    retired.validate().expect("valid retirement");
+    assert!(verify(&root, None).expect("verify").ok);
+
+    let repeat = pair_captures(&root, &front_id, &back_id, &relaxed, &producer).expect("repeat");
+    assert_eq!(repeat.receipts.len(), 1);
+    let third = pair_captures(&root, &front_id, &back_id, &tight, &producer).expect("orphan again");
+    assert_eq!(third.orphan_backs, [0]);
+    let active = geometry_heads(&root, &back_id).expect("heads");
+    assert_eq!(active.len(), 1);
+    assert_ne!(active[0].logical_item_id, original.logical_item_id);
+    assert!(verify(&root, None).expect("verify").ok);
+}

@@ -227,14 +227,6 @@ fn replicated_samples_are_detected_at_each_precision() {
 }
 
 #[test]
-fn uniform_sixteen_bit_samples_are_not_classified_as_padded() {
-    for value in [0, 257, 4095, 65535] {
-        let image = DynamicImage::ImageRgb16(ImageBuffer::from_pixel(32, 32, Rgb([value; 3])));
-        assert_true16(&inspect_bytes(&encode(&image, ImageFormat::Png)).expect("inspect"));
-    }
-}
-
-#[test]
 fn alpha_is_measured_but_excluded_from_the_colour_sample_stream() {
     let dynamic = DynamicImage::ImageRgba16(ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(
         32,
@@ -397,4 +389,55 @@ fn big_endian_tiff_centimeter_densities_are_measured() {
     let dpi = inspect_bytes(&bytes).expect("inspect").dpi().expect("dpi");
     assert_eq!(dpi.x.get(), 254.0);
     assert_eq!(dpi.y.get(), 254.0);
+}
+
+#[test]
+fn uniform_samples_are_indeterminate_and_never_verified() {
+    for value in [0, 257, 4095, 65535] {
+        let uniform = DynamicImage::ImageRgb16(ImageBuffer::from_pixel(32, 24, Rgb([value; 3])));
+        let bytes = png_with_dpi(&encode(&uniform, ImageFormat::Png), 300);
+        assert_eq!(
+            inspect_bytes(&bytes).expect("inspect").depth_verdict(),
+            DepthVerdict::Indeterminate
+        );
+        let scan = measured(bytes, BitDepth::Bit16).expect("scan");
+        assert_eq!(scan.actual().bit_depth_per_channel, BitDepth::Bit16);
+        assert!(!scan.actual().effective_bit_depth_verified);
+    }
+
+    let uniform = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 24, Rgb([255; 3])));
+    let bytes = png_with_dpi(&encode(&uniform, ImageFormat::Png), 300);
+    let scan = measured(bytes, BitDepth::Bit16).expect("scan");
+    assert_eq!(scan.actual().bit_depth_per_channel, BitDepth::Bit8);
+    assert!(!scan.actual().effective_bit_depth_verified);
+}
+
+#[test]
+fn floating_point_tiff_samples_use_the_same_precision_measurement_as_sixteen_bit() {
+    let padded = DynamicImage::ImageRgb32F(ImageBuffer::from_fn(256, 4, |x, y| {
+        let value = ((x + 7 * y) % 256) as f32 / 255.0;
+        Rgb([value; 3])
+    }));
+    let gradient = DynamicImage::ImageRgb32F(ImageBuffer::from_fn(256, 256, |x, y| {
+        let value = (x + y * 256) as f32 / 65535.0;
+        Rgb([value; 3])
+    }));
+    for (dynamic, expected) in [
+        (
+            padded,
+            DepthVerdict::Padded {
+                bits: BitDepth::Bit8,
+            },
+        ),
+        (
+            gradient,
+            DepthVerdict::Native {
+                bits: BitDepth::Bit16,
+            },
+        ),
+    ] {
+        let inspection = inspect_bytes(&encode(&dynamic, ImageFormat::Tiff)).expect("inspect");
+        assert_eq!(inspection.container_bit_depth(), ContainerBitDepth::Bit32);
+        assert_eq!(inspection.depth_verdict(), expected);
+    }
 }

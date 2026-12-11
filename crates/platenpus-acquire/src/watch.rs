@@ -2,10 +2,10 @@ use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
 use platenpus_core::{IngestRequest, SealedReceipt, archived_digests, hash_file, ingest_file};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::bitdepth;
 use crate::error::AcquireError;
+use crate::{CancelToken, bitdepth};
 
 const DEFAULT_STABILITY_WINDOW: Duration = Duration::from_millis(40);
 const SUPPORTED_EXTENSIONS: [&str; 5] = ["png", "tif", "tiff", "jpg", "jpeg"];
@@ -124,6 +124,27 @@ pub fn ingest_folder(
         report.ingested.push(receipt);
     }
     Ok(report)
+}
+
+pub fn watch_folder(
+    root: &Path,
+    request: &FolderIngestRequest,
+    options: &WatchOptions,
+    poll_interval: Duration,
+    cancel: &CancelToken,
+) -> Result<(), AcquireError> {
+    while !cancel.is_cancelled() {
+        ingest_folder(root, request, options)?;
+        let started = Instant::now();
+        while !cancel.is_cancelled() {
+            let remaining = poll_interval.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+    Ok(())
 }
 
 fn source_files(folder: &Path) -> Result<Vec<PathBuf>, AcquireError> {

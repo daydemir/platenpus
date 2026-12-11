@@ -78,6 +78,20 @@ impl SaneAdapter {
         Ok(devices)
     }
 
+    pub fn find_device(
+        &self,
+        id: &str,
+        settings: &RequestedSettings,
+    ) -> Result<Option<SaneDevice>, AcquireError> {
+        if settings.request_ir {
+            return Err(AcquireError::UnsupportedIr);
+        }
+        Ok(self
+            .list_devices()?
+            .into_iter()
+            .find(|device| device.id.as_str() == id))
+    }
+
     pub fn scan(
         &self,
         device: &SaneDevice,

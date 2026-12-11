@@ -314,15 +314,12 @@ fn sane_backend(
     binary: PathBuf,
     device_id: &str,
     timeout: Duration,
+    settings: &RequestedSettings,
 ) -> Result<ScannerBackend, CliError> {
     let adapter = SaneAdapter::new(binary).with_timeout(timeout);
-    let device = adapter
-        .list_devices()?
-        .into_iter()
-        .find(|device| device.id.as_str() == device_id)
-        .ok_or_else(|| {
-            CliError::InvalidArguments(format!("SANE device {device_id} is not available"))
-        })?;
+    let device = adapter.find_device(device_id, settings)?.ok_or_else(|| {
+        CliError::InvalidArguments(format!("SANE device {device_id} is not available"))
+    })?;
     Ok(ScannerBackend::Sane { adapter, device })
 }
 
@@ -414,9 +411,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
             request_ir,
             timeout_secs,
         } => {
-            if request_ir {
-                return Err(AcquireError::UnsupportedIr.into());
-            }
             let timeout = Duration::from_secs(timeout_secs.get());
             let settings = RequestedSettings {
                 dpi,
@@ -425,14 +419,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 request_ir,
                 exposure_ev: None,
             };
-            let backend = match (escl, sane_device) {
-                (Some(endpoint), None) => ScannerBackend::Escl(endpoint),
-                (None, Some(device)) => sane_backend(sane_binary, device.as_str(), timeout)?,
-                _ => {
-                    return Err(CliError::InvalidArguments(
-                        "select --escl or --sane-device".to_owned(),
-                    ));
-                }
+            let backend = if let Some(device) = sane_device {
+                sane_backend(sane_binary, device.as_str(), timeout, &settings)?
+            } else {
+                ScannerBackend::Escl(escl.ok_or_else(|| {
+                    CliError::InvalidArguments("select --escl or --sane-device".to_owned())
+                })?)
             };
             let scans = backend.scan(&settings, timeout, &CancelToken::default())?;
             emit(&platenpus_acquire::acquire_and_archive(

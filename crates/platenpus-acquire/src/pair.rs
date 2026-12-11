@@ -4,12 +4,16 @@ use platenpus_contracts::{
     FrontRegion, ItemGeometryRecord, ItemKind, LogicalItemId, NonBlankText, NonNegativeFinite,
     PointPx, ProducerVersion, RecordId, ReviewState, Revision, UnitInterval,
 };
-use platenpus_core::{LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads};
+use platenpus_core::{
+    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads, status,
+};
 use serde::Serialize;
 use std::path::Path;
 
 use crate::error::AcquireError;
-use crate::split::{RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions};
+use crate::split::{
+    RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions, unique_overlaps,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairOptions {
@@ -194,21 +198,58 @@ pub fn pair_captures(
         records.push(LedgerRecord::Geometry(Box::new(revised)));
         assignments.push(assignment);
     }
-    let orphan_heads = geometry_heads(root, back_capture_id)?;
+    let orphan_heads = geometry_heads(root, back_capture_id)?
+        .into_iter()
+        .filter(|head| head.item_kind == ItemKind::OrphanBack)
+        .collect::<Vec<_>>();
+    let prior = orphan_heads
+        .iter()
+        .map(|head| {
+            head.back_association
+                .polygon_px
+                .as_deref()
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let matches = unique_overlaps(
+        back_regions
+            .iter()
+            .map(|region| region.polygon_px.as_slice()),
+        &prior,
+    );
+    let mut retained = vec![false; orphan_heads.len()];
+    let mut taken = status(root)?.logical_item_ids.into_iter().collect();
     let mut orphan_backs = Vec::new();
-    for (index, candidate) in back_regions.iter().enumerate() {
+    for (index, (candidate, matched)) in back_regions.iter().zip(matches).enumerate() {
         if used[index] {
             continue;
         }
-        let mut orphan = orphan_record(index, candidate, &back_capture, options, producer_version)?;
-        if let Some(previous) = orphan_heads
-            .iter()
-            .find(|head| head.logical_item_id == orphan.logical_item_id)
-        {
-            orphan = crate::supersede_geometry(orphan, previous)?;
+        let logical_item_id = match matched {
+            Some(previous) => {
+                retained[previous] = true;
+                orphan_heads[previous].logical_item_id.clone()
+            }
+            None => crate::fresh_item_id(&format!("{}-orphan", back_capture_id), &mut taken)?,
+        };
+        let mut orphan = orphan_record(
+            index,
+            logical_item_id,
+            candidate,
+            &back_capture,
+            options,
+            producer_version,
+        )?;
+        if let Some(previous) = matched {
+            orphan = crate::supersede_geometry(orphan, &orphan_heads[previous])?;
         }
         records.push(LedgerRecord::Geometry(Box::new(orphan)));
         orphan_backs.push(index);
+    }
+    for (head, retained) in orphan_heads.iter().zip(retained) {
+        if !retained {
+            let retired = revised_record(head, BackAssociation::none_captured(), producer_version)?;
+            records.push(LedgerRecord::Geometry(Box::new(retired)));
+        }
     }
     Ok(PairReport {
         flip_model: options.flip_model,
@@ -299,6 +340,7 @@ fn revised_record(
 
 fn orphan_record(
     index: usize,
+    logical_item_id: LogicalItemId,
     candidate: &RegionCandidate,
     back_capture: &CaptureDigestRef,
     options: &PairOptions,
@@ -308,13 +350,12 @@ fn orphan_record(
         SplitStatus::Detected => BackStatus::Unmatched,
         SplitStatus::Ambiguous => BackStatus::Ambiguous,
     };
-    let identifier = format!("{}-orphan-{}", back_capture.capture_id, index + 1);
     let record = ItemGeometryRecord {
         schema_version: ItemGeometryRecord::SCHEMA,
-        id: RecordId::new(identifier.clone())?,
+        id: RecordId::new(format!("{logical_item_id}-r1"))?,
         revision: Revision::FIRST,
         producer_version: producer_version.clone(),
-        logical_item_id: LogicalItemId::new(identifier)?,
+        logical_item_id,
         item_kind: ItemKind::OrphanBack,
         sequence_index: index as u32 + 1,
         supersedes: None,

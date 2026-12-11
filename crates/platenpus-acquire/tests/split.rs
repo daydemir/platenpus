@@ -394,3 +394,136 @@ fn re_split_supersedes_existing_geometry_heads() {
     assert_eq!(entries(&root).expect("entries").len(), 9);
     assert!(verify(&root, None).expect("verify").ok);
 }
+
+#[test]
+fn re_split_keeps_back_associations_on_spatially_matching_prints() {
+    use platenpus_acquire::{PairOptions, pair_captures};
+    use platenpus_contracts::{BackStatus, ItemGeometryRecord};
+
+    let small = Print {
+        center: [100.0, 100.0],
+        size: [80.0, 60.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 5.0 },
+    };
+    let large = Print {
+        center: [350.0, 250.0],
+        size: [180.0, 120.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    };
+    let sheet = render_sheet(600, 400, &[small, large]);
+    let (root, capture_id) = ingest_sheet("acquire-resplit-spatial", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let options = SplitOptions {
+        min_component_area_px: 10_000,
+        ..SplitOptions::default()
+    };
+    let first = split_capture(&root, &capture_id, None, &options, &producer).expect("split");
+    assert_eq!(first.receipts.len(), 1);
+    let before: ItemGeometryRecord =
+        serde_json::from_str(first.receipts[0].record_raw().get()).expect("geometry");
+    assert_eq!(before.sequence_index, 0);
+
+    let back_id = RecordId::new("cap_back").expect("back ID");
+    let source = root.join("back.png");
+    write_png(&source, &render_sheet(600, 400, &[large]));
+    ingest_file(
+        &root,
+        IngestRequest {
+            source_path: source,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: back_id.clone(),
+            batch_id: BatchId::new("batch_split").expect("batch"),
+            side: PhysicalSide::Back,
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("back ingest");
+    let pairing = pair_captures(
+        &root,
+        &capture_id,
+        &back_id,
+        &PairOptions::default(),
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(pairing.assignments[0].status, BackStatus::PairedAuto);
+    let paired: ItemGeometryRecord =
+        serde_json::from_str(pairing.receipts[0].record_raw().get()).expect("paired");
+
+    let second = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("resplit");
+    assert_eq!(second.receipts.len(), 2);
+    let geometries = second
+        .receipts
+        .iter()
+        .map(|receipt| {
+            serde_json::from_str::<ItemGeometryRecord>(receipt.record_raw().get())
+                .expect("geometry")
+        })
+        .collect::<Vec<_>>();
+    let [new, matched] = geometries.as_slice() else {
+        panic!("expected two prints")
+    };
+    assert_eq!(new.sequence_index, 0);
+    assert_eq!(matched.sequence_index, 1);
+    assert_ne!(new.logical_item_id, paired.logical_item_id);
+    assert_eq!(new.revision.get(), 1);
+    assert_eq!(new.back_association.status, BackStatus::NoneCaptured);
+    assert_eq!(matched.logical_item_id, paired.logical_item_id);
+    assert_eq!(matched.front_region, paired.front_region);
+    assert_eq!(matched.back_association, paired.back_association);
+    assert_eq!(matched.supersedes, Some(paired.id));
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn ambiguous_regions_do_not_leave_sequence_index_gaps() {
+    let sheet = render_sheet(
+        600,
+        400,
+        &[
+            Print {
+                center: [100.0, 100.0],
+                size: [100.0, 80.0],
+                angle_deg: 0.0,
+                content: Content::Tone { level: 234.0 },
+            },
+            Print {
+                center: [350.0, 250.0],
+                size: [180.0, 120.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 10.0 },
+            },
+        ],
+    );
+    let (root, capture_id) = ingest_sheet("acquire-split-dense", &sheet);
+    let report = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &ProducerVersion::new("test/1").expect("producer"),
+    )
+    .expect("split");
+    assert_eq!(
+        report
+            .regions
+            .iter()
+            .map(|region| region.status)
+            .collect::<Vec<_>>(),
+        [SplitStatus::Ambiguous, SplitStatus::Detected]
+    );
+    assert_eq!(report.receipts.len(), 1);
+    let record: platenpus_contracts::ItemGeometryRecord =
+        serde_json::from_str(report.receipts[0].record_raw().get()).expect("geometry");
+    assert_eq!(record.sequence_index, 0);
+}

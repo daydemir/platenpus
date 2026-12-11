@@ -102,15 +102,15 @@ fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                     .map_err(|_| format!("invalid --resolution value {value}"))?;
             }
             "--source" => {
-                if value.is_empty() {
-                    return Err(format!("missing value for {name}"));
+                if !matches!(value, "Flatbed" | "ADF" | "ADF Duplex") {
+                    return Err(format!("unsupported {name} value {value}"));
                 }
                 source = value.to_owned();
             }
             "--batch" => batch = Some(value.to_owned()),
             "--mode" => {
-                if value.is_empty() {
-                    return Err(format!("missing value for {name}"));
+                if !matches!(value, "Color" | "Gray") {
+                    return Err(format!("unsupported {name} value {value}"));
                 }
             }
             "--depth" => {

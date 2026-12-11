@@ -261,3 +261,30 @@ fn cancelling_a_stalled_helper_reaps_it_and_the_next_scan_succeeds() {
         stopped
     );
 }
+
+#[test]
+fn unsupported_source_and_mode_tokens_propagate_helper_failure() {
+    let adapter = build_adapter();
+    let device = find_device(&adapter, "virtual");
+    for (argument, detail) in [
+        ("--source=flatbed", "unsupported --source value flatbed"),
+        ("--mode=color", "unsupported --mode value color"),
+    ] {
+        let adapter = adapter.clone().with_arguments([argument.to_owned()]);
+        assert!(matches!(
+            adapter.scan(&device, &settings(BitDepth::Bit16), &CancelToken::default()),
+            Err(AcquireError::HelperFailed { detail: message }) if message.contains(detail)
+        ));
+    }
+}
+
+#[test]
+fn infrared_discovery_is_refused_even_when_the_helper_does_not_exist() {
+    let adapter = SaneAdapter::new("/nonexistent/scanimage");
+    let mut request = settings(BitDepth::Bit16);
+    request.request_ir = true;
+    assert!(matches!(
+        adapter.find_device("virtual", &request),
+        Err(AcquireError::UnsupportedIr)
+    ));
+}

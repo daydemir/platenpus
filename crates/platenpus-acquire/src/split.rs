@@ -1,10 +1,12 @@
 use image::RgbImage;
 use platenpus_contracts::{
-    BackAssociation, BackStatus, CaptureDigestRef, CoordinateSpace, Finite, FlipModel, FrontRegion,
-    ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions,
-    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
+    BackAssociation, CaptureDigestRef, CoordinateSpace, Finite, FrontRegion, ItemGeometryRecord,
+    ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions, PointPx,
+    ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
 };
-use platenpus_core::{LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads};
+use platenpus_core::{
+    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads, status,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -91,16 +93,41 @@ pub fn split_capture(
         sha256: asset.digest.clone(),
     };
     let heads = geometry_heads(root, capture_id)?;
-    let mut records = Vec::new();
-    for (position, region) in regions.iter().enumerate() {
-        if region.status != SplitStatus::Detected {
-            continue;
-        }
-        let mut record = geometry_record(position, region, &capture, producer_version)?;
-        if let Some(previous) = heads
+    let prior = heads
+        .iter()
+        .filter_map(|head| {
+            head.front_region
+                .as_ref()
+                .map(|region| (head, region.polygon_px.as_slice()))
+        })
+        .collect::<Vec<_>>();
+    let detected = regions
+        .iter()
+        .filter(|region| region.status == SplitStatus::Detected)
+        .collect::<Vec<_>>();
+    let matches = unique_overlaps(
+        detected.iter().map(|region| region.polygon_px.as_slice()),
+        &prior
             .iter()
-            .find(|head| head.logical_item_id == record.logical_item_id)
-        {
+            .map(|(_, polygon)| *polygon)
+            .collect::<Vec<_>>(),
+    );
+    let mut taken = status(root)?.logical_item_ids.into_iter().collect();
+    let mut records = Vec::new();
+    for (position, (region, matched)) in detected.into_iter().zip(matches).enumerate() {
+        let previous = matched.map(|index| prior[index].0);
+        let logical_item_id = match previous {
+            Some(head) => head.logical_item_id.clone(),
+            None => crate::fresh_item_id(&format!("{}-item", capture_id), &mut taken)?,
+        };
+        let mut record = geometry_record(
+            position,
+            logical_item_id,
+            region,
+            &capture,
+            producer_version,
+        )?;
+        if let Some(previous) = previous {
             record.back_association = previous.back_association.clone();
             record = crate::supersede_geometry(record, previous)?;
         }
@@ -468,14 +495,62 @@ fn normalize_rotation(mut angle: f64) -> (f64, bool) {
     (angle, quarter_turns % 2 != 0)
 }
 
-pub(crate) fn geometry_record(
+pub(crate) fn unique_overlaps<'a>(
+    polygons: impl IntoIterator<Item = &'a [PointPx]>,
+    prior: &[&[PointPx]],
+) -> Vec<Option<usize>> {
+    let mut counts = vec![0usize; prior.len()];
+    let matches = polygons
+        .into_iter()
+        .map(|polygon| {
+            let overlaps = prior
+                .iter()
+                .enumerate()
+                .filter(|(_, previous)| bounding_box_iou(polygon, previous) >= 0.5)
+                .map(|(index, _)| {
+                    counts[index] += 1;
+                    index
+                })
+                .collect::<Vec<_>>();
+            match overlaps.as_slice() {
+                [index] => Some(*index),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    matches
+        .into_iter()
+        .map(|matched| matched.filter(|index| counts[*index] == 1))
+        .collect()
+}
+
+fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
+    let bounds = |polygon: &[PointPx]| {
+        polygon.iter().copied().map(<[f64; 2]>::from).fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |[x0, y0, x1, y1], [x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        )
+    };
+    let [ax0, ay0, ax1, ay1] = bounds(left);
+    let [bx0, by0, bx1, by1] = bounds(right);
+    let intersection =
+        (ax1.min(bx1) - ax0.max(bx0)).max(0.0) * (ay1.min(by1) - ay0.max(by0)).max(0.0);
+    let union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - intersection;
+    intersection / union
+}
+
+fn geometry_record(
     position: usize,
+    logical_item_id: LogicalItemId,
     region: &RegionCandidate,
     capture: &CaptureDigestRef,
     producer_version: &ProducerVersion,
 ) -> Result<ItemGeometryRecord, AcquireError> {
-    let index = position as u32 + 1;
-    let prefix = capture.capture_id.as_str();
     let output_dimensions =
         OutputDimensions::new(region.obb_dimensions_px[0], region.obb_dimensions_px[1])?;
     let matrix = canonical_matrix(
@@ -485,12 +560,12 @@ pub(crate) fn geometry_record(
     )?;
     let record = ItemGeometryRecord {
         schema_version: ItemGeometryRecord::SCHEMA,
-        id: RecordId::new(format!("{prefix}-geom-{index}"))?,
+        id: RecordId::new(format!("{logical_item_id}-r1"))?,
         revision: Revision::FIRST,
         producer_version: producer_version.clone(),
-        logical_item_id: LogicalItemId::new(format!("{prefix}-item-{index}"))?,
+        logical_item_id,
         item_kind: ItemKind::Print,
-        sequence_index: index,
+        sequence_index: position as u32,
         supersedes: None,
         front_region: Some(FrontRegion {
             capture: capture.clone(),
@@ -501,15 +576,7 @@ pub(crate) fn geometry_record(
             retained_border_intent: RetainedBorderIntent::TightContent,
             output_dimensions_px: Some(output_dimensions),
         }),
-        back_association: BackAssociation {
-            status: BackStatus::NoneCaptured,
-            capture: None,
-            polygon_px: None,
-            rotation_deg: None,
-            pair_confidence: None,
-            flip_model_used: FlipModel::None,
-            candidate_alternatives: Vec::new(),
-        },
+        back_association: BackAssociation::none_captured(),
         review_state: ReviewState::Suggested,
     };
     record.validate()?;

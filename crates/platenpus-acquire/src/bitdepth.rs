@@ -17,6 +17,7 @@ pub struct MeasuredDpi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DepthVerdict {
+    Indeterminate,
     Native { bits: BitDepth },
     Padded { bits: BitDepth },
     RightAligned { max_bits: u32 },
@@ -438,15 +439,12 @@ fn measure(view: SampleView<'_>) -> Measurements {
 }
 
 fn quantized(view: SampleView<'_>) -> DepthVerdict {
+    let measurements = measure(view);
+    if !measurements.distinct {
+        return DepthVerdict::Indeterminate;
+    }
     match view.container() {
-        ContainerBitDepth::Bit16 => classify_sixteen(measure(view)),
-        ContainerBitDepth::Bit32 => {
-            let mut union = 0u16;
-            view.for_each_color(|sample| union |= sample);
-            DepthVerdict::Native {
-                bits: depth_for_bits(16 - union.trailing_zeros().min(16)),
-            }
-        }
+        ContainerBitDepth::Bit16 | ContainerBitDepth::Bit32 => classify_sixteen(measurements),
         ContainerBitDepth::Bit1 | ContainerBitDepth::Bit8 => DepthVerdict::Native {
             bits: BitDepth::Bit8,
         },
@@ -454,33 +452,21 @@ fn quantized(view: SampleView<'_>) -> DepthVerdict {
 }
 
 fn classify_sixteen(measurements: Measurements) -> DepthVerdict {
-    if measurements.distinct {
-        if measurements.max_sample <= u16::from(u8::MAX) {
-            return DepthVerdict::Padded {
-                bits: BitDepth::Bit8,
-            };
+    if measurements.max_sample <= u16::from(u8::MAX) {
+        return DepthVerdict::Padded {
+            bits: BitDepth::Bit8,
+        };
+    }
+    for (index, (_, bits)) in PRECISIONS.iter().enumerate() {
+        if measurements.replicated[index] || measurements.aligned[index] {
+            return DepthVerdict::Padded { bits: *bits };
         }
-        for (index, (_, bits)) in PRECISIONS.iter().enumerate() {
-            if measurements.replicated[index] || measurements.aligned[index] {
-                return DepthVerdict::Padded { bits: *bits };
-            }
-        }
-        let max_bits = 16 - measurements.max_sample.leading_zeros();
-        if max_bits < 16 {
-            return DepthVerdict::RightAligned { max_bits };
-        }
+    }
+    let max_bits = 16 - measurements.max_sample.leading_zeros();
+    if max_bits < 16 {
+        return DepthVerdict::RightAligned { max_bits };
     }
     DepthVerdict::Native {
         bits: BitDepth::Bit16,
-    }
-}
-
-const fn depth_for_bits(bits: u32) -> BitDepth {
-    match bits {
-        0..=8 => BitDepth::Bit8,
-        9..=10 => BitDepth::Bit10,
-        11..=12 => BitDepth::Bit12,
-        13..=14 => BitDepth::Bit14,
-        _ => BitDepth::Bit16,
     }
 }

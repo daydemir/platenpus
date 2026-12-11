@@ -254,8 +254,21 @@ pub struct BackAssociation {
 }
 
 impl BackAssociation {
-    fn validate_for(&self, kind: ItemKind) -> Result<(), ContractError> {
+    pub const fn none_captured() -> Self {
+        Self {
+            status: BackStatus::NoneCaptured,
+            capture: None,
+            polygon_px: None,
+            rotation_deg: None,
+            pair_confidence: None,
+            flip_model_used: FlipModel::None,
+            candidate_alternatives: Vec::new(),
+        }
+    }
+
+    fn validate_for(&self, kind: ItemKind, superseding: bool) -> Result<(), ContractError> {
         let coherent = match kind {
+            ItemKind::OrphanBack if superseding && self == &Self::none_captured() => true,
             ItemKind::OrphanBack => {
                 matches!(self.status, BackStatus::Unmatched | BackStatus::Ambiguous)
                     && self.capture.is_some()
@@ -310,7 +323,8 @@ impl ItemGeometryRecord {
         if self.supersedes.is_some() && self.revision == Revision::FIRST {
             return Err(ContractError::FieldValueMismatch(Field::SupersededRevision));
         }
-        self.back_association.validate_for(self.item_kind)?;
+        self.back_association
+            .validate_for(self.item_kind, self.supersedes.is_some())?;
         match (&self.item_kind, &self.front_region) {
             (ItemKind::OrphanBack, None) => Ok(()),
             (ItemKind::OrphanBack, Some(_)) => {

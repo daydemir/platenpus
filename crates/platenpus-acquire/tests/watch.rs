@@ -139,3 +139,55 @@ fn duplicate_bytes_inside_one_batch_are_ingested_once() {
     assert_eq!(report.ingested.len(), 1);
     assert_eq!(report.skipped_existing.len(), 1);
 }
+
+#[test]
+fn watch_ingests_late_files_and_stops_on_cancel() {
+    use platenpus_acquire::{CancelToken, watch_folder};
+    use std::time::Instant;
+
+    let root = sandbox("acquire-watch-loop-root");
+    init(&root).expect("init");
+    let folder = sandbox("acquire-watch-loop-folder");
+    write_png(
+        &folder.join("first.png"),
+        &render_sheet(400, 300, &[print([150.0, 150.0])]),
+    );
+    let token = CancelToken::default();
+    let watch_root = root.clone();
+    let watch_request = request(&folder);
+    let watch_token = token.clone();
+    let watcher = std::thread::spawn(move || {
+        watch_folder(
+            &watch_root,
+            &watch_request,
+            &WatchOptions::default(),
+            Duration::from_millis(20),
+            &watch_token,
+        )
+    });
+    let wait_for_count = |count| {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if status(&root).is_ok_and(|summary| summary.capture_count == count) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    let first_seen = wait_for_count(1);
+    write_png(
+        &folder.join("late.png"),
+        &render_sheet(400, 300, &[print([250.0, 150.0])]),
+    );
+    let late_seen = wait_for_count(2);
+    token.cancel();
+    watcher
+        .join()
+        .expect("watch thread")
+        .expect("cancelled cleanly");
+    assert!(first_seen);
+    assert!(late_seen);
+    assert_eq!(status(&root).expect("status").capture_count, 2);
+    assert!(verify(&root, None).expect("verify").ok);
+}
