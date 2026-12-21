@@ -164,8 +164,8 @@ pub(crate) fn request(
         return Ok(Exchange::LostAck);
     }
     match read_response(BufReader::new(stream)) {
-        Ok(response) if response.status < 500 => Ok(Exchange::Ack(response)),
-        _ => Ok(Exchange::LostAck),
+        Ok(response) => Ok(Exchange::Ack(response)),
+        Err(_) => Ok(Exchange::LostAck),
     }
 }
 
@@ -195,6 +195,12 @@ fn read_response(mut reader: impl BufRead) -> io::Result<Response> {
         .ok_or_else(invalid)?;
     if !(200..600).contains(&status) {
         return Err(invalid());
+    }
+    if (400..600).contains(&status) {
+        return Ok(Response {
+            status,
+            body: Vec::new(),
+        });
     }
     let mut content_length = None;
     let mut chunked = false;

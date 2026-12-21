@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use platenpus_contracts::{
-    AttemptId, BackHandling, DestinationKind, FieldOutcome, FieldProjectionPolicy, FieldTarget,
-    LogicalItemId, NonBlankText, ReceiptStatus, SideSelection, TzInferenceRule,
+    AttemptId, BackHandling, DestinationKind, EdtfDate, FieldOutcome, FieldProjectionPolicy,
+    FieldTarget, LogicalItemId, NonBlankText, ReceiptStatus, SideSelection, TzInferenceRule,
 };
 use platenpus_core::{
     Attachment, IngestRequest, LedgerRecord, SidecarDir, append, hash_bytes, ingest_file, init,
@@ -37,6 +37,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let fixture = Self::with_back(BACK);
+        fixture.add_item(
+            "item",
+            1,
+            BACK,
+            json!(null),
+            None,
+            [1, 0, 0, 0, 1, 0, 0, 0, 1],
+        );
+        fixture
+    }
+
+    fn with_back(back: &[u8]) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "platenpus-export-{}-{}",
@@ -46,7 +59,7 @@ impl Fixture {
         fs::create_dir(&root).expect("scratch directory");
         let fixture = Self { root };
         init(&fixture.root).expect("archive");
-        for (name, bytes) in [("front", FRONT), ("back", BACK)] {
+        for (name, bytes) in [("front", FRONT), ("back", back)] {
             let source_path = fixture.root.join(name);
             fs::write(&source_path, bytes).expect("source");
             ingest_file(
@@ -63,26 +76,38 @@ impl Fixture {
             )
             .expect("ingest");
         }
-        fixture.append(json!({
-            "schema_version": "item_geometry.v1", "id": "geometry", "revision": 1,
-            "producer_version": "test/1", "logical_item_id": "item", "item_kind": "print",
-            "sequence_index": 1, "review_state": "confirmed",
+        fixture
+    }
+
+    fn add_item(
+        &self,
+        item: &str,
+        sequence: u32,
+        back: &[u8],
+        polygon: Value,
+        rotation: Option<f64>,
+        transform: [i32; 9],
+    ) {
+        self.append(json!({
+            "schema_version": "item_geometry.v1", "id": format!("geometry_{item}"), "revision": 1,
+            "producer_version": "test/1", "logical_item_id": item, "item_kind": "print",
+            "sequence_index": sequence, "review_state": "confirmed",
             "front_region": {
                 "capture": {"capture_id": "front", "sha256": hash_bytes(FRONT)},
                 "coordinate_space": "source_raw", "polygon_px": [[0,0],[100,0],[100,80],[0,80]],
-                "rotation_deg": 0, "source_to_canonical_3x3": [1,0,0,0,1,0,0,0,1],
+                "rotation_deg": 0, "source_to_canonical_3x3": transform,
                 "retained_border_intent": "tight_content", "output_dimensions_px": {"width":100,"height":80}
             },
             "back_association": {
-                "status": "paired_confirmed", "capture": {"capture_id":"back","sha256":hash_bytes(BACK)},
-                "polygon_px": null, "rotation_deg": null, "pair_confidence": null,
+                "status": "paired_confirmed", "capture": {"capture_id":"back","sha256":hash_bytes(back)},
+                "polygon_px": polygon, "rotation_deg": rotation, "pair_confidence": null,
                 "flip_model_used": "manual", "candidate_alternatives": []
             }
         }), &[]);
         let preview = hash_bytes(PREVIEW);
-        fixture.append(json!({
-            "schema_version": "render_repair.v1", "id": "render", "revision": 1,
-            "producer_version": "test/1", "logical_item_id": "item",
+        self.append(json!({
+            "schema_version": "render_repair.v1", "id": format!("render_{item}"), "revision": 1,
+            "producer_version": "test/1", "logical_item_id": item,
             "immutable_original_ref": {
                 "capture_id": "front", "item_geometry_revision": 1, "rgb_sha256": hash_bytes(FRONT),
                 "ir_sha256": null
@@ -99,7 +124,6 @@ impl Fixture {
             },
             "preview_path": format!("preview/{}", preview.hex())
         }), &[Attachment::from_bytes(SidecarDir::Preview, PREVIEW.to_vec())]);
-        fixture
     }
 
     fn append(&self, value: Value, attachments: &[Attachment]) {
@@ -117,6 +141,29 @@ impl Fixture {
             "evidence": null, "superseded_revision": revision.checked_sub(1).filter(|&value| value != 0),
             "conflicts_with_assertion_ids": []
         }), &[]);
+    }
+
+    fn person(&self, region: &str, person: &str, name: &str, bounds: [u32; 4], space: &str) {
+        self.assertion(
+            "person_identity",
+            json!({"kind":"face_region","subject_key":region}),
+            json!({
+                "kind":"person","local_person_id":person,"display_name":name,"box_px":bounds,
+                "coordinate_space":space,
+            }),
+            "confirmed",
+            1,
+        );
+    }
+
+    fn confirmed_date(&self, edtf: &str) {
+        self.assertion(
+            "exposure_date_edtf",
+            json!({"kind":"item"}),
+            json!({"kind":"date","edtf":edtf,"human_label":edtf}),
+            "confirmed",
+            1,
+        );
     }
 
     fn confirmed_caption(&self, caption: &str, revision: u32) {
@@ -174,23 +221,26 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+fn set_readonly(path: &Path, readonly: bool) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(readonly);
+    fs::set_permissions(path, permissions)
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let mut files = vec![self.root.clone()];
-        while let Some(path) = files.pop() {
-            if path.is_dir() {
-                if let Ok(list) = fs::read_dir(&path) {
-                    files.extend(list.flatten().map(|entry| entry.path()));
+        #[cfg(windows)]
+        {
+            let mut files = vec![self.root.clone()];
+            while let Some(path) = files.pop() {
+                if path.is_dir() {
+                    if let Ok(list) = fs::read_dir(&path) {
+                        files.extend(list.flatten().map(|entry| entry.path()));
+                    }
+                } else {
+                    let _ = set_readonly(&path, false);
                 }
-            } else if let Ok(metadata) = fs::metadata(&path) {
-                #[cfg(windows)]
-                {
-                    let mut permissions = metadata.permissions();
-                    permissions.set_readonly(false);
-                    let _ = fs::set_permissions(path, permissions);
-                }
-                #[cfg(not(windows))]
-                let _ = metadata;
             }
         }
         let _ = fs::remove_dir_all(&self.root);
@@ -367,12 +417,11 @@ fn accept(listener: &TcpListener) -> TcpStream {
 }
 
 fn reply(mut socket: TcpStream, status: u16, body: &str) {
-    write!(
-        socket,
+    let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .expect("response");
+    );
+    socket.write_all(response.as_bytes()).expect("response");
 }
 
 fn listened() -> (TcpListener, HttpEndpoint) {
@@ -482,7 +531,19 @@ impl Remote {
             assert_eq!(original.line, request.line);
             assert_eq!(original.body, request.body);
             upload_count += 1;
-            reply(retry, 201, &success.to_string());
+            match self {
+                Self::Immich => reply(retry, 201, &success.to_string()),
+                Self::Google => {
+                    reply(retry, 200, UPLOAD_TOKEN);
+                    let create = accept(&listener);
+                    assert!(
+                        self.read(&create)
+                            .line
+                            .starts_with("POST /v1/mediaItems:batchCreate ")
+                    );
+                    reply(create, 200, &success.to_string());
+                }
+            }
         }
         upload_count
     }
@@ -494,6 +555,7 @@ fn lost_ack_idempotent() {
         (Remote::Immich, true),
         (Remote::Immich, false),
         (Remote::Google, true),
+        (Remote::Google, false),
     ] {
         let fixture = Fixture::new();
         let (listener, endpoint) = listened();
@@ -517,6 +579,15 @@ fn lost_ack_idempotent() {
         assert_eq!(first.receipt.field_outcomes.len(), 9);
         fixture.assert_clean();
 
+        let (different_listener, different_endpoint) = listened();
+        let different_request = Fixture::request(remote.destination(different_endpoint));
+        assert_eq!(
+            export_item(&fixture.root, different_request.clone())
+                .expect_err("backend changed while pending")
+                .kind(),
+            ExportErrorKind::DestinationConflict,
+        );
+
         let retry = export_item(&fixture.root, request.clone()).expect("retry");
         assert_eq!(
             retry.receipt.status,
@@ -529,7 +600,12 @@ fn lost_ack_idempotent() {
         assert_eq!(retry.receipt.remote_id, Some(text("remote_1")));
         assert_eq!(
             retry.receipt.revision.get(),
-            first.receipt.revision.get() + 1
+            first.receipt.revision.get()
+                + if matches!(remote, Remote::Immich) {
+                    2
+                } else {
+                    1
+                }
         );
         assert_eq!(retry.receipt.payload_sha256, first.receipt.payload_sha256);
         assert_eq!(
@@ -540,6 +616,19 @@ fn lost_ack_idempotent() {
         assert_eq!(
             export_item(&fixture.root, request).expect("settled attempt"),
             retry
+        );
+        assert_eq!(
+            export_item(&fixture.root, different_request)
+                .expect_err("backend changed after settlement")
+                .kind(),
+            ExportErrorKind::DestinationConflict,
+        );
+        assert_eq!(
+            different_listener
+                .accept()
+                .expect_err("no alternate backend request")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
         );
         fixture.assert_clean();
     }
@@ -561,6 +650,7 @@ fn field_accounting() {
         keywords: vec![text("Person")],
         face_regions: vec![platenpus_export::FaceRegion {
             name: text("Person"),
+            local_person_id: Some("person".parse().expect("person id")),
             x: 0.4_f64.try_into().expect("x"),
             y: 0.4_f64.try_into().expect("y"),
             width: 0.2_f64.try_into().expect("width"),
@@ -574,13 +664,13 @@ fn field_accounting() {
     let cases = [
         (
             DestinationKind::ArchivalFolder,
-            [v, v, v, v, Unsupported, v, v, v, v],
+            [v, Recoverable, v, v, Unsupported, v, v, v, v],
         ),
         (
             DestinationKind::GooglePhotos,
             [
                 Accepted,
-                Normalized,
+                Unobservable,
                 Dropped,
                 Accepted,
                 Unsupported,
@@ -592,11 +682,31 @@ fn field_accounting() {
         ),
         (
             DestinationKind::Immich,
-            [v, v, v, v, Unsupported, Unsupported, v, v, v],
+            [
+                Accepted,
+                Unobservable,
+                Accepted,
+                Accepted,
+                Unsupported,
+                Unsupported,
+                Accepted,
+                Accepted,
+                Accepted,
+            ],
         ),
         (
             DestinationKind::ApplePhotos,
-            [v, v, v, Normalized, Unsupported, v, v, v, Unsupported],
+            [
+                Accepted,
+                Unobservable,
+                Accepted,
+                Normalized,
+                Unsupported,
+                Accepted,
+                Accepted,
+                Accepted,
+                Unsupported,
+            ],
         ),
     ];
     for (kind, expected) in cases {
@@ -604,11 +714,37 @@ fn field_accounting() {
             .into_iter()
             .zip(expected)
             .collect();
-        assert_eq!(field_outcomes_for(kind, &metadata, &policy), fields);
-        let empty = field_outcomes_for(kind, &XmpMetadata::default(), &policy);
+        assert_eq!(
+            field_outcomes_for(kind, &metadata, &policy, SideSelection::FrontPrimary),
+            fields
+        );
+        let empty = field_outcomes_for(
+            kind,
+            &XmpMetadata::default(),
+            &policy,
+            SideSelection::BackSecondary,
+        );
         assert_eq!(empty.len(), 9);
         assert_eq!(empty[&FieldTarget::Date], Unobservable);
         assert_eq!(empty[&FieldTarget::Description], Unobservable);
+        assert_eq!(empty[&FieldTarget::Orientation], Unobservable);
+    }
+    for (date, anchor, expected) in [
+        ("1986-07-01", None, Normalized),
+        ("1986-07", None, Unobservable),
+        ("1986-22?", None, Unobservable),
+        ("1986-22?", Some("1986-07-01"), Normalized),
+    ] {
+        let mut metadata = metadata.clone();
+        metadata.edtf = Some(EdtfDate::parse(date).expect("date"));
+        policy.edtf_display_anchor_used = anchor.map(|date| EdtfDate::parse(date).expect("anchor"));
+        for (kind, date_outcome) in [
+            (DestinationKind::Immich, expected),
+            (DestinationKind::GooglePhotos, Unobservable),
+        ] {
+            let fields = field_outcomes_for(kind, &metadata, &policy, SideSelection::FrontPrimary);
+            assert_eq!(fields[&FieldTarget::Date], date_outcome);
+        }
     }
     let fixture = Fixture::new();
     let (_, endpoint) = listened();
@@ -669,44 +805,58 @@ fn google_appendonly_denied_lookup_keeps_the_attempt_pending() {
     fixture.assert_clean();
 }
 
+fn receive_immich(listener: &TcpListener, prefix: &str) -> (TcpStream, HttpRequest) {
+    let socket = accept(listener);
+    let request = Remote::Immich.read(&socket);
+    assert!(request.line.starts_with(prefix), "{}", request.line);
+    (socket, request)
+}
+
+fn create_person(listener: &TcpListener, remote: &str) -> String {
+    let (people, _) = receive_immich(listener, "GET /api/people?page=1 ");
+    reply(people, 200, r#"{"people":[],"hasNextPage":false}"#);
+    let (person, request) = receive_immich(listener, "POST /api/people ");
+    let value: Value = serde_json::from_slice(&request.body).expect("person");
+    let marker = value["name"].as_str().expect("binding marker").to_owned();
+    assert!(marker.starts_with("platenpus-"));
+    reply(person, 201, &json!({"id": remote}).to_string());
+    let (rename, request) = receive_immich(listener, &format!("PUT /api/people/{remote} "));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).expect("display name"),
+        json!({"name":"Ali"})
+    );
+    reply(rename, 200, "{}");
+    marker
+}
+
 #[test]
 fn immich_reconciles_face_assignment_using_one_import_path() {
     let fixture = Fixture::new();
     fixture.confirmed_caption("One caption", 1);
-    fixture.assertion("person_identity", json!({"kind":"face_region","subject_key":"region"}), json!({
-        "kind":"person","local_person_id":"person","display_name":"Ali","box_px":[20,10,40,30],"coordinate_space":"canonical_oriented",
-    }), "confirmed", 1);
+    fixture.person(
+        "region",
+        "person",
+        "Ali",
+        [20, 10, 40, 30],
+        "canonical_oriented",
+    );
     let (listener, endpoint) = listened();
     let worker = thread::spawn(move || {
-        let receive = |prefix: &str| {
-            let socket = accept(&listener);
-            let request = Remote::Immich.read(&socket);
-            assert!(request.line.starts_with(prefix), "{}", request.line);
-            (socket, request)
-        };
-        let (upload, request) = receive("POST /api/assets ");
+        let (upload, request) = receive_immich(&listener, "POST /api/assets ");
         let body = String::from_utf8_lossy(&request.body);
-        let device = form_field(&body, "deviceId");
         assert!(!body.contains("xmp") && !body.contains("Ali"));
         reply(upload, 201, r#"{"id":"remote_1"}"#);
         let patch_caption = || {
-            let (metadata, request) = receive("PUT /api/assets/remote_1 ");
+            let (metadata, request) = receive_immich(&listener, "PUT /api/assets/remote_1 ");
             let data: Value = serde_json::from_slice(&request.body).expect("metadata");
             assert_eq!(data, json!({"description":"One caption"}));
             reply(metadata, 200, "{}");
         };
         patch_caption();
-        let (faces, _) = receive("GET /api/faces?id=remote_1 ");
+        let (faces, _) = receive_immich(&listener, "GET /api/faces?id=remote_1 ");
         reply(faces, 200, "[]");
-        let (people, _) = receive("GET /api/people?page=1 ");
-        reply(people, 200, r#"{"people":[],"hasNextPage":false}"#);
-        let (person, request) = receive("POST /api/people ");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&request.body).expect("person"),
-            json!({"name":"Ali"})
-        );
-        reply(person, 201, r#"{"id":"person_1"}"#);
-        let (face, request) = receive("POST /api/faces ");
+        create_person(&listener, "person_1");
+        let (face, request) = receive_immich(&listener, "POST /api/faces ");
         let data: Value = serde_json::from_slice(&request.body).expect("face");
         assert_eq!(
             data,
@@ -716,14 +866,8 @@ fn immich_reconciles_face_assignment_using_one_import_path() {
             })
         );
         drop(face);
-        let (query, _) = receive("GET /api/assets?deviceAssetId=attempt_1&");
-        reply(
-            query,
-            200,
-            &json!([{"id":"remote_1","deviceAssetId":"attempt_1","deviceId":device}]).to_string(),
-        );
         patch_caption();
-        let (faces, _) = receive("GET /api/faces?id=remote_1 ");
+        let (faces, _) = receive_immich(&listener, "GET /api/faces?id=remote_1 ");
         reply(
             faces,
             200,
@@ -733,28 +877,204 @@ fn immich_reconciles_face_assignment_using_one_import_path() {
             }])
             .to_string(),
         );
-        let (people, _) = receive("GET /api/people?page=1 ");
-        reply(
-            people,
-            200,
-            r#"{"people":[{"id":"person_1","name":"Ali"}],"hasNextPage":false}"#,
-        );
+        let (person, _) = receive_immich(&listener, "GET /api/people/person_1 ");
+        reply(person, 200, r#"{"id":"person_1","name":"Ali"}"#);
     });
     let request = Fixture::request(Remote::Immich.destination(endpoint));
     let pending = export_item(&fixture.root, request.clone()).expect("face response lost");
     assert_eq!(pending.receipt.status, ReceiptStatus::UncertainLostAck);
+    assert_eq!(pending.receipt.remote_id, Some(text("remote_1")));
     let completed = export_item(&fixture.root, request).expect("read back the assigned face");
     assert_eq!(completed.receipt.status, ReceiptStatus::Reconciled);
     assert_eq!(
         completed.receipt.field_outcomes[&FieldTarget::MwgFaces],
-        FieldOutcome::VisibleSearchable
+        FieldOutcome::Accepted
     );
     assert_eq!(
         completed.receipt.field_outcomes[&FieldTarget::Caption],
-        FieldOutcome::VisibleSearchable
+        FieldOutcome::Accepted
     );
     worker.join().expect("mock");
     fixture.assert_clean();
+}
+
+#[test]
+fn immich_binds_people_with_the_same_display_name_to_distinct_local_ids() {
+    let fixture = Fixture::new();
+    fixture.person(
+        "region_1",
+        "local_1",
+        "Ali",
+        [10, 10, 20, 20],
+        "canonical_oriented",
+    );
+    fixture.person(
+        "region_2",
+        "local_2",
+        "Ali",
+        [60, 10, 70, 20],
+        "canonical_oriented",
+    );
+    let (listener, endpoint) = listened();
+    let worker = thread::spawn(move || {
+        let (upload, _) = receive_immich(&listener, "POST /api/assets ");
+        reply(upload, 201, r#"{"id":"remote_1"}"#);
+        let (faces, _) = receive_immich(&listener, "GET /api/faces?id=remote_1 ");
+        reply(faces, 200, "[]");
+        let mut markers = Vec::new();
+        for (person, x) in [("person_1", 10), ("person_2", 60)] {
+            markers.push(create_person(&listener, person));
+            let (face, request) = receive_immich(&listener, "POST /api/faces ");
+            let data: Value = serde_json::from_slice(&request.body).expect("face");
+            assert_eq!(data["personId"], person);
+            assert_eq!(data["x"], x);
+            reply(face, 201, "{}");
+        }
+        assert_ne!(markers[0], markers[1]);
+    });
+    let request = Fixture::request(Remote::Immich.destination(endpoint));
+    let completed = export_item(&fixture.root, request).expect("import both people");
+    assert_eq!(completed.receipt.status, ReceiptStatus::Succeeded);
+    worker.join().expect("mock");
+    assert_eq!(
+        fs::read_dir(fixture.root.join(".immich-people"))
+            .expect("bindings")
+            .count(),
+        2
+    );
+    fixture.assert_clean();
+}
+
+#[test]
+fn edtf_display_anchor_used() {
+    let fixture = Fixture::new();
+    fixture.confirmed_date("1986-22?");
+    let anchor = EdtfDate::parse("1986-07-01").expect("display anchor");
+    let directory = fixture.root.join("exported");
+    let mut folder = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: directory.clone(),
+    });
+    folder.field_projection_policy.edtf_display_anchor_used = Some(anchor.clone());
+    let receipt = export_item(&fixture.root, folder)
+        .expect("folder export")
+        .receipt;
+    assert_eq!(
+        receipt.field_outcomes[&FieldTarget::Date],
+        FieldOutcome::Normalized
+    );
+    let xml = fs::read_to_string(
+        directory
+            .join(receipt.remote_id.expect("exported media").as_str())
+            .with_extension("xmp"),
+    )
+    .expect("XMP");
+    assert!(xml.contains("<xmp:CreateDate>1986-07-01</xmp:CreateDate>"));
+    assert!(xml.contains("<exif:DateTimeOriginal>1986-07-01</exif:DateTimeOriginal>"));
+    assert_eq!(
+        parse_xmp(&xml)
+            .expect("parse")
+            .edtf
+            .expect("original EDTF")
+            .as_str(),
+        "1986-22?"
+    );
+
+    let (listener, endpoint) = listened();
+    let worker = thread::spawn(move || {
+        let (upload, _) = receive_immich(&listener, "POST /api/assets ");
+        reply(upload, 201, r#"{"id":"remote_1"}"#);
+        for status in [503, 200] {
+            let (metadata, request) = receive_immich(&listener, "PUT /api/assets/remote_1 ");
+            let data: Value = serde_json::from_slice(&request.body).expect("metadata");
+            assert_eq!(data, json!({"dateTimeOriginal":"1986-07-01"}));
+            reply(metadata, status, "{}");
+        }
+    });
+    let mut request = Fixture::request(Remote::Immich.destination(endpoint));
+    request.field_projection_policy.edtf_display_anchor_used = Some(anchor);
+    assert_eq!(
+        export_item(&fixture.root, request.clone())
+            .expect_err("metadata rejected")
+            .kind(),
+        ExportErrorKind::Rejected,
+    );
+    let [checkpoint] = list_receipts(&fixture.root, None)
+        .expect("receipts")
+        .into_iter()
+        .filter(|receipt| receipt.destination.kind == DestinationKind::Immich)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("Immich checkpoint");
+    assert_eq!(checkpoint.status, ReceiptStatus::Submitted);
+    assert_eq!(checkpoint.remote_id, Some(text("remote_1")));
+    let finished = export_item(&fixture.root, request)
+        .expect("resume known asset")
+        .receipt;
+    assert_eq!(finished.status, ReceiptStatus::Reconciled);
+    assert_eq!(
+        finished.field_outcomes[&FieldTarget::Date],
+        FieldOutcome::Normalized
+    );
+    worker.join().expect("mock");
+    fixture.assert_clean();
+}
+
+#[test]
+fn definitive_upload_failures_are_recorded() {
+    for (remote, http_status, expected) in [
+        (Remote::Immich, 400, ReceiptStatus::FailedTerminal),
+        (Remote::Google, 503, ReceiptStatus::FailedRetryable),
+    ] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listened();
+        let worker = thread::spawn(move || {
+            let upload = accept(&listener);
+            assert!(remote.read(&upload).line.starts_with("POST "));
+            reply(upload, http_status, SECRET);
+            if expected == ReceiptStatus::FailedRetryable {
+                let retry = accept(&listener);
+                assert!(remote.read(&retry).line.starts_with("POST /v1/uploads "));
+                reply(retry, 200, UPLOAD_TOKEN);
+                let create = accept(&listener);
+                assert!(
+                    remote
+                        .read(&create)
+                        .line
+                        .starts_with("POST /v1/mediaItems:batchCreate ")
+                );
+                reply(
+                    create,
+                    200,
+                    r#"{"newMediaItemResults":[{"status":{"code":0},"mediaItem":{"id":"remote_1"}}]}"#,
+                );
+            }
+        });
+        let request = Fixture::request(remote.destination(endpoint));
+        let error = export_item(&fixture.root, request.clone()).expect_err("upload rejected");
+        assert!(
+            matches!(error, platenpus_export::ExportError::Rejected(status) if status == http_status)
+        );
+        let receipts = list_receipts(&fixture.root, None).expect("receipts");
+        assert_eq!(receipts[0].status, expected);
+        assert_eq!(receipts[0].remote_id, None);
+        match expected {
+            ReceiptStatus::FailedRetryable => assert_eq!(
+                export_item(&fixture.root, request)
+                    .expect("retry")
+                    .receipt
+                    .status,
+                ReceiptStatus::Succeeded,
+            ),
+            _ => assert_eq!(
+                export_item(&fixture.root, request)
+                    .expect_err("terminal attempt")
+                    .kind(),
+                ExportErrorKind::AttemptConflict,
+            ),
+        }
+        worker.join().expect("mock");
+        fixture.assert_clean();
+    }
 }
 
 #[test]
@@ -775,5 +1095,283 @@ fn apple_requires_a_bridge_and_refuses_multipage_backs() {
             .expect("receipts")
             .is_empty()
     );
+    fixture.assert_clean();
+}
+
+#[test]
+fn back_secondary_and_both_separate_assets_crop_their_own_region() {
+    let red = image::Rgb([230, 40, 20]);
+    let blue = image::Rgb([20, 40, 230]);
+    let scan = image::RgbImage::from_fn(16, 8, |x, _| if x < 8 { red } else { blue });
+    let back = platenpus_fixtures::encode_png(&scan);
+    let fixture = Fixture::with_back(&back);
+    let matrix = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    fixture.add_item(
+        "item",
+        1,
+        &back,
+        json!([[0, 1], [8, 1], [8, 7], [0, 7]]),
+        None,
+        matrix,
+    );
+    fixture.add_item(
+        "second",
+        2,
+        &back,
+        json!([[8, 1], [16, 1], [16, 7], [8, 7]]),
+        Some(90.0),
+        matrix,
+    );
+    let directory = fixture.root.join("exported");
+    let mut request = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: directory.clone(),
+    });
+    for (item, sides, dimensions, color) in [
+        ("item", SideSelection::BothSeparateAssets, (8, 6), red),
+        ("second", SideSelection::BackSecondary, (6, 8), blue),
+    ] {
+        request.logical_item_id = item.parse().expect("item");
+        request.side_selection = sides;
+        let receipt = export_item(&fixture.root, request.clone())
+            .expect("crop")
+            .receipt;
+        let asset = receipt.remote_id.expect("exported asset");
+        let path = back_path(&directory, asset.as_str(), sides);
+        let pixels = image::open(&path).expect("back image").into_rgb8();
+        assert_eq!(pixels.dimensions(), dimensions);
+        assert!(pixels.pixels().all(|pixel| *pixel == color));
+        let xml = fs::read_to_string(path.with_extension("xmp")).expect("back sidecar");
+        assert!(!xml.contains("tiff:Orientation"));
+        if sides == SideSelection::BackSecondary {
+            assert_eq!(
+                receipt.field_outcomes[&FieldTarget::Orientation],
+                FieldOutcome::Unobservable
+            );
+            assert!(!xml.contains("RelatedAsset"));
+        } else {
+            assert_eq!(
+                receipt.field_outcomes[&FieldTarget::Orientation],
+                FieldOutcome::VisibleSearchable
+            );
+            assert!(xml.contains(asset.as_str()));
+        }
+    }
+    assert_eq!(fs::read_dir(directory).expect("six artifacts").count(), 6);
+    fixture.assert_clean();
+}
+
+fn back_path(directory: &Path, file: &str, sides: SideSelection) -> PathBuf {
+    if sides == SideSelection::BackSecondary {
+        return directory.join(file);
+    }
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("stem");
+    directory.join(format!("{stem}_back.png"))
+}
+
+#[test]
+fn source_raw_faces_use_the_geometry_affine_transform() {
+    let fixture = Fixture::with_back(BACK);
+    fixture.add_item(
+        "item",
+        1,
+        BACK,
+        Value::Null,
+        None,
+        [0, -2, 100, 1, 1, 5, 0, 0, 1],
+    );
+    fixture.person("region", "person", "Ali", [5, 10, 15, 20], "source_raw");
+    let directory = fixture.root.join("exported");
+    let request = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: directory.clone(),
+    });
+    let receipt = export_item(&fixture.root, request)
+        .expect("export affine face")
+        .receipt;
+    let xml = fs::read_to_string(
+        directory
+            .join(receipt.remote_id.expect("media").as_str())
+            .with_extension("xmp"),
+    )
+    .expect("XMP");
+    let metadata = parse_xmp(&xml).expect("face region");
+    let face = &metadata.face_regions[0];
+    assert_eq!(
+        [
+            face.x.get(),
+            face.y.get(),
+            face.width.get(),
+            face.height.get()
+        ],
+        [0.7, 0.375, 0.2, 0.25]
+    );
+}
+
+#[test]
+fn attempt_conflict_rejects_changed_projection_and_attempt_id() {
+    let fixture = Fixture::new();
+    let request = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: fixture.root.join("exported"),
+    });
+    let first = export_item(&fixture.root, request.clone()).expect("initial export");
+    let mut changed = request.clone();
+    changed.field_projection_policy.person_tags_to_keywords = true;
+    let mut new_attempt = request;
+    new_attempt.attempt_id = "attempt_2".parse().expect("attempt");
+    for conflict in [changed, new_attempt] {
+        assert_eq!(
+            export_item(&fixture.root, conflict)
+                .expect_err("attempt conflict")
+                .kind(),
+            ExportErrorKind::AttemptConflict,
+        );
+    }
+    assert_eq!(
+        list_receipts(&fixture.root, None).expect("original receipt"),
+        [first.receipt]
+    );
+}
+
+#[test]
+fn xmp_parses_single_quotes_and_rejects_malformed_xml() {
+    let metadata = XmpMetadata {
+        face_regions: vec![platenpus_export::FaceRegion {
+            name: text("Ali's region"),
+            local_person_id: None,
+            x: 0.4_f64.try_into().expect("x"),
+            y: 0.4_f64.try_into().expect("y"),
+            width: 0.2_f64.try_into().expect("width"),
+            height: 0.2_f64.try_into().expect("height"),
+        }],
+        face_dimensions: Some(
+            platenpus_contracts::OutputDimensions::new(100, 80).expect("dimensions"),
+        ),
+        ..XmpMetadata::default()
+    };
+    let xml = platenpus_export::render_xmp(&metadata)
+        .expect("XMP")
+        .replace('"', "'");
+    assert_eq!(parse_xmp(&xml).expect("single quotes"), metadata);
+    let quoted = xml.replace("rdf:about=''", "rdf:about = 'value with > and spaces'");
+    assert_eq!(parse_xmp(&quoted).expect("quoted delimiter"), metadata);
+    for malformed in [
+        xml.replace("stDim:w='100'", "stDim:w='100\""),
+        xml.replace("stDim:w='100'", "stDim:w=100"),
+        xml.replace("stDim:w='100'", "stDim:w='100' stDim:w='100'"),
+        xml.replace("Ali&apos;s region", "Ali&bogus;s region"),
+        xml.replace("</rdf:RDF>", ""),
+        format!("{xml}<extra/>"),
+        format!("garbage{xml}"),
+    ] {
+        assert_eq!(
+            parse_xmp(&malformed).expect_err("malformed XML").kind(),
+            ExportErrorKind::InvalidXmp
+        );
+    }
+}
+
+#[test]
+fn apple_bridge_submits_and_reconciles_separate_linked_assets() {
+    let helper = platenpus_fixtures::built_binary("virtual-apple");
+    for (library_id, lost_ack) in [("library", false), ("lost_ack", true)] {
+        let fixture = Fixture::new();
+        let executable = fixture
+            .root
+            .join(helper.file_name().expect("bridge executable"));
+        fs::copy(&helper, &executable).expect("install mock bridge");
+        let mut request = Fixture::request(ExportDestination::ApplePhotos {
+            bridge: executable.clone(),
+            target_id: text(library_id),
+        });
+        request.side_selection = SideSelection::BothSeparateAssets;
+        request.field_projection_policy.back_handling = BackHandling::SeparateLinkedAsset;
+        let first = export_item(&fixture.root, request.clone()).expect("submit");
+        assert_eq!(
+            first.receipt.status,
+            if lost_ack {
+                ReceiptStatus::UncertainLostAck
+            } else {
+                ReceiptStatus::Succeeded
+            },
+        );
+        let state = executable.with_extension("submission.json");
+        let body: Value =
+            serde_json::from_slice(&fs::read(state).expect("accepted bridge request"))
+                .expect("bridge request");
+        let assets = body["assets"].as_array().expect("assets");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0]["side"], "front");
+        assert_eq!(assets[1]["side"], "back");
+        assert_eq!(assets[0]["related_asset_id"], assets[1]["id"]);
+        assert_eq!(assets[1]["related_asset_id"], assets[0]["id"]);
+        assert_eq!(body["payload"]["front"]["bytes"], json!(PREVIEW));
+        assert_eq!(body["payload"]["back"]["bytes"], json!(BACK));
+        assert_eq!(assets[0]["orientation"], 1);
+        assert!(assets[1]["orientation"].is_null());
+        for asset in assets {
+            assert_eq!(asset["resource_type"], "photo");
+        }
+        let settled = export_item(&fixture.root, request.clone()).expect("reconcile");
+        assert_eq!(
+            settled.receipt.status,
+            if lost_ack {
+                ReceiptStatus::Reconciled
+            } else {
+                ReceiptStatus::Succeeded
+            },
+        );
+        assert_eq!(settled.receipt.remote_id, Some(text("apple_front")));
+        request.destination = ExportDestination::ApplePhotos {
+            bridge: fixture.root.join("different-bridge"),
+            target_id: text(library_id),
+        };
+        assert_eq!(
+            export_item(&fixture.root, request)
+                .expect_err("bridge changed")
+                .kind(),
+            ExportErrorKind::DestinationConflict
+        );
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn google_batch_item_rejection_is_terminal() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listened();
+    let worker = thread::spawn(move || {
+        let upload = accept(&listener);
+        assert!(
+            Remote::Google
+                .read(&upload)
+                .line
+                .starts_with("POST /v1/uploads ")
+        );
+        reply(upload, 200, UPLOAD_TOKEN);
+        let create = accept(&listener);
+        assert!(
+            Remote::Google
+                .read(&create)
+                .line
+                .starts_with("POST /v1/mediaItems:batchCreate ")
+        );
+        reply(
+            create,
+            200,
+            r#"{"newMediaItemResults":[{"status":{"code":3}}]}"#,
+        );
+    });
+    let request = Fixture::request(Remote::Google.destination(endpoint));
+    let error = export_item(&fixture.root, request).expect_err("item rejected");
+    assert!(matches!(
+        error,
+        platenpus_export::ExportError::RejectedItem(3)
+    ));
+    let receipts = list_receipts(&fixture.root, None).expect("receipts");
+    assert_eq!(receipts[0].status, ReceiptStatus::FailedTerminal);
+    assert_eq!(receipts[0].remote_id, None);
+    worker.join().expect("mock");
     fixture.assert_clean();
 }

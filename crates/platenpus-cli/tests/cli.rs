@@ -8,9 +8,12 @@ use platenpus_fixtures::{
     seal_into_root, tamper, write_png,
 };
 use serde_json::{Value, json};
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 struct Workspace {
     root: PathBuf,
@@ -2335,9 +2338,7 @@ fn enrich_transcribe_list_review_and_verify() {
     workspace.assert_ok();
 }
 
-#[test]
-fn export_folder_receipts_and_verify() {
-    let workspace = Workspace::new("export-folder");
+fn split_export_scan(workspace: &Workspace) -> String {
     workspace.init();
     let scan = workspace.root.join("front.png");
     write_png(
@@ -2355,9 +2356,31 @@ fn export_folder_receipts_and_verify() {
     );
     workspace.value(&workspace.ingest_args(scan.to_str().expect("scan"), "export_front"));
     let split = workspace.value(&["split", "--capture-id", "export_front"]);
-    let item = split["receipts"][0]["record"]["logical_item_id"]
+    split["receipts"][0]["record"]["logical_item_id"]
         .as_str()
-        .expect("item");
+        .expect("item")
+        .to_owned()
+}
+
+fn render_export_scan(workspace: &Workspace, item: &str) -> Value {
+    workspace.value(&[
+        "render",
+        "--item-id",
+        item,
+        "--stock",
+        "print_reflective",
+        "--polarity",
+        "positive",
+        "--input-transfer",
+        "srgb",
+    ])
+}
+
+#[test]
+fn export_folder_receipts_and_verify() {
+    let workspace = Workspace::new("export-folder");
+    let item = split_export_scan(&workspace);
+    let item = item.as_str();
     let destination = workspace.root.join("delivered");
     let args = [
         "export",
@@ -2372,17 +2395,7 @@ fn export_folder_receipts_and_verify() {
         "folder_attempt",
     ];
     workspace.fails_with(&args, "missing_render");
-    let render = workspace.value(&[
-        "render",
-        "--item-id",
-        item,
-        "--stock",
-        "print_reflective",
-        "--polarity",
-        "positive",
-        "--input-transfer",
-        "srgb",
-    ]);
+    let render = render_export_scan(&workspace, item);
     let export = workspace.value(&args);
     let receipt = &export["receipt"];
     assert_eq!(receipt["status"], "succeeded");
@@ -2423,4 +2436,188 @@ fn export_folder_receipts_and_verify() {
         2
     );
     workspace.assert_ok();
+}
+
+fn export_http_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept export request: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).expect("blocking connection");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("request timeout");
+    let mut reader = BufReader::new(&socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).expect("request header"), 0);
+    }
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .expect("content length")
+        .parse()
+        .expect("length");
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("request body");
+    (socket, headers, body)
+}
+
+fn export_http_reply(mut socket: TcpStream, body: &str) {
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("export reply");
+}
+
+#[test]
+fn export_immich_and_google_photos_use_runtime_env_credentials() {
+    let workspace = Workspace::new("export-remotes");
+    let item = split_export_scan(&workspace);
+    let render = render_export_scan(&workspace, &item);
+    let preview =
+        std::fs::read(render["preview_path"].as_str().expect("render preview")).expect("media");
+    let date = workspace.record(
+        "exposure",
+        &json!({
+            "schema_version":"assertion.v1", "id":"exposure_date", "revision":1,
+            "producer_version":"test/1", "logical_item_id":item,
+            "subject":{"kind":"item"}, "field_name":"exposure_date_edtf",
+            "value":{"kind":"date","edtf":"1986-22?","human_label":"Summer 1986?"},
+            "state":"confirmed", "provenance":{"asserted_by":"user","model_id":null,"confidence":1},
+            "evidence":null,"superseded_revision":null,"conflicts_with_assertion_ids":[],
+        }),
+    );
+    workspace.value(&["append", "--record", &date]);
+    const SECRET: &str = "cli-test-runtime-secret_86";
+    const UPLOAD_TOKEN: &str = "cli-test-upload-token_86";
+
+    for (command, env_flag) in [
+        ("immich", "--api-key-env"),
+        ("google-photos", "--token-env"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        let bytes = preview.clone();
+        let worker = thread::spawn(move || {
+            let (socket, headers, body) = export_http_request(&listener);
+            if command == "immich" {
+                assert!(headers.starts_with("POST /api/assets "));
+                assert!(headers.contains(&format!("x-api-key: {SECRET}\r\n")));
+                assert!(body.windows(bytes.len()).any(|window| window == bytes));
+                export_http_reply(socket, r#"{"id":"immich_asset"}"#);
+                let (metadata, headers, body) = export_http_request(&listener);
+                assert!(headers.starts_with("PUT /api/assets/immich_asset "));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).expect("metadata"),
+                    json!({"dateTimeOriginal":"1986-07-01"})
+                );
+                export_http_reply(metadata, "{}");
+            } else {
+                assert!(headers.starts_with("POST /v1/uploads "));
+                assert!(headers.contains(&format!("Authorization: Bearer {SECRET}\r\n")));
+                assert_eq!(body, bytes);
+                export_http_reply(socket, UPLOAD_TOKEN);
+                let (create, headers, body) = export_http_request(&listener);
+                assert!(headers.starts_with("POST /v1/mediaItems:batchCreate "));
+                assert!(headers.contains(&format!("Authorization: Bearer {SECRET}\r\n")));
+                let body: Value = serde_json::from_slice(&body).expect("batch body");
+                assert_eq!(
+                    body["newMediaItems"][0]["simpleMediaItem"]["uploadToken"],
+                    UPLOAD_TOKEN,
+                );
+                assert!(body["newMediaItems"][0].get("dateTimeOriginal").is_none());
+                export_http_reply(
+                    create,
+                    r#"{"newMediaItemResults":[{"status":{"code":0},"mediaItem":{"id":"google_asset"}}]}"#,
+                );
+            }
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_platenpus"))
+            .arg("--root")
+            .arg(&workspace.root)
+            .args([
+                "export",
+                command,
+                "--endpoint",
+                &endpoint,
+                "--target-id",
+                "photos",
+                "--item-id",
+                &item,
+                "--attempt-id",
+                "cli_attempt",
+                "--edtf-display-anchor",
+                "1986-07-01",
+                env_flag,
+                "PLATENPUS_TEST_SECRET",
+            ])
+            .env("PLATENPUS_TEST_SECRET", SECRET)
+            .output()
+            .expect("CLI export");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).expect("receipt");
+        let (remote_id, date_outcome) = if command == "immich" {
+            ("immich_asset", "normalized")
+        } else {
+            ("google_asset", "unobservable")
+        };
+        assert_eq!(result["receipt"]["status"], "succeeded");
+        assert_eq!(result["receipt"]["remote_id"], remote_id);
+        assert_eq!(result["receipt"]["field_outcomes"]["date"], date_outcome);
+        worker.join().expect("mock");
+    }
+    let mut paths = vec![workspace.archive()];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(
+                std::fs::read_dir(path)
+                    .expect("directory")
+                    .map(|entry| entry.expect("entry").path()),
+            );
+        } else {
+            let bytes = std::fs::read(path).expect("archive file");
+            for secret in [SECRET, UPLOAD_TOKEN] {
+                assert!(
+                    !bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_bytes())
+                );
+            }
+        }
+    }
+    workspace.assert_ok();
+}
+
+#[test]
+fn export_cli_exposes_apple_bridge_and_structured_core_errors() {
+    let (ok, output, _) = tool(&["export", "apple-photos", "--help"]);
+    assert!(ok);
+    for flag in [
+        "--bridge <PATH>",
+        "--target-id <ID>",
+        "--edtf-display-anchor <EDTF>",
+    ] {
+        assert!(output.contains(flag), "{output}");
+    }
+    let workspace = Workspace::new("export-errors");
+    split_export_scan(&workspace);
+    let mut ledger = std::fs::read(workspace.ledger()).expect("ledger");
+    ledger[0] = b'!';
+    std::fs::write(workspace.ledger(), ledger).expect("tamper ledger");
+    let normal = workspace.fails(&["status"]);
+    assert_eq!(workspace.fails(&["export", "receipts"]), normal);
 }

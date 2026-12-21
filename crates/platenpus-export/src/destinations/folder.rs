@@ -109,7 +109,7 @@ fn identical(path: &Path, bytes: &[u8]) -> Result<bool, ExportError> {
     }
 }
 
-fn write_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), ExportError> {
+pub(super) fn write_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), ExportError> {
     let path = directory.join(name);
     if identical(&path, bytes)? {
         return Ok(());

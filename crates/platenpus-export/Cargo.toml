@@ -13,3 +13,9 @@ platenpus-core.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+image = { workspace = true, features = ["png", "tiff", "jpeg"] }
+roxmltree = "0.20"
+tempfile = "3"
+
+[dev-dependencies]
+platenpus-fixtures.workspace = true

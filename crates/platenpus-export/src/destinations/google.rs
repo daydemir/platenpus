@@ -89,12 +89,10 @@ pub(super) fn google_submit(
     let [result] = results.new_media_item_results.as_slice() else {
         return Ok(Exchange::LostAck);
     };
-    if result
-        .status
-        .as_ref()
-        .is_some_and(|status| status.code != 0)
+    if let Some(status) = &result.status
+        && status.code != 0
     {
-        return Err(ExportError::ReconciliationUnavailable);
+        return Err(ExportError::RejectedItem(status.code));
     }
     Ok(
         match result

@@ -412,7 +412,8 @@ impl CliError {
         match self {
             Self::Core(error)
             | Self::Color(ColorError::Core(error))
-            | Self::Enrich(EnrichError::Core(error)) => ErrorOutput {
+            | Self::Enrich(EnrichError::Core(error))
+            | Self::Export(ExportError::Core(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(error.kind()),
                 message: error.to_string(),
                 detail: error.detail(),
@@ -424,7 +425,8 @@ impl CliError {
             },
             Self::Acquire(AcquireError::Contract(error))
             | Self::Color(ColorError::Contract(error))
-            | Self::Enrich(EnrichError::Contract(error)) => ErrorOutput {
+            | Self::Enrich(EnrichError::Contract(error))
+            | Self::Export(ExportError::Contract(error)) => ErrorOutput {
                 error_kind: ErrorKind::Core(platenpus_core::ErrorKind::Contract),
                 message: error.to_string(),
                 detail: Some(ErrorDetail::Contract(error)),

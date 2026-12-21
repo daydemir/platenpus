@@ -6,9 +6,9 @@ use platenpus_contracts::{
     AssertionRecord, AssertionState, AssertionValue, AttemptId, BackHandling, CaptureRecord,
     CoordinateSpace, Destination, DestinationKind, ExportIntentAndReceipt, FieldName, FieldOutcome,
     FieldProjectionPolicy, FieldTarget, FrontRegion, ItemGeometryRecord, ItemRevisionRefs,
-    LogicalItemId, NonBlankText, OutputDimensions, ProducerVersion, ReceiptStatus, RecordId,
-    RectF64, RelativeAssetPath, RenderRepairRecord, Revision, Sha256Digest, SideSelection,
-    UnitInterval, UtcTimestamp,
+    LogicalItemId, NonBlankText, OutputDimensions, PersonId, ProducerVersion, ReceiptStatus,
+    RecordId, RectF64, RelativeAssetPath, RenderRepairRecord, Revision, Sha256Digest,
+    SideSelection, UnitInterval, UtcTimestamp,
 };
 use platenpus_core::{
     Attachment, LedgerRecord, SidecarDir, append, hash_bytes, read_capture_plane, read_sidecar,
@@ -16,7 +16,8 @@ use platenpus_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::accounting::FIELD_TARGETS;
+use crate::accounting::{FIELD_TARGETS, field_outcomes_for};
+use crate::back::project_back;
 use crate::http::Exchange;
 use crate::xmp::{FaceRegion, Gps, XmpMetadata, iso_date, render_xmp};
 use crate::{ExportDestination, ExportError};
@@ -210,7 +211,23 @@ pub fn export_item(root: &Path, mut request: ExportRequest) -> Result<ExportRepo
         .values()
         .filter(same_target)
         .find(|receipt| receipt.attempt_id == request.attempt_id);
-    if let Some(previous) = previous {
+    let (mut receipt, payload) = if let Some(previous) = previous {
+        let path = previous
+            .retained_payload_path
+            .as_ref()
+            .ok_or(ExportError::InvalidPayload)?;
+        let bytes = read_sidecar(
+            root,
+            SidecarDir::ExportSpool,
+            path,
+            &previous.payload_sha256,
+        )?;
+        let payload: Payload =
+            serde_json::from_slice(&bytes).map_err(|_| ExportError::InvalidPayload)?;
+        if payload.backend != destination.identity() {
+            return Err(ExportError::DestinationConflict);
+        }
+        destination.check_data(&bytes)?;
         if previous.side_selection != request.side_selection
             || previous.field_projection_policy != request.field_projection_policy
             || previous.destination != contract
@@ -223,36 +240,19 @@ pub fn export_item(root: &Path, mut request: ExportRequest) -> Result<ExportRepo
                 receipt: previous.clone(),
             });
         }
-    }
-
-    destination.validate(
-        request.side_selection,
-        request.field_projection_policy.back_handling,
-    )?;
-    let (mut receipt, payload, retry) = if let Some(previous) = previous {
         if !matches!(
             previous.status,
-            ReceiptStatus::Submitted | ReceiptStatus::UncertainLostAck
+            ReceiptStatus::Submitted
+                | ReceiptStatus::UncertainLostAck
+                | ReceiptStatus::FailedRetryable
         ) {
             return Err(ExportError::AttemptConflict);
         }
-        let path = previous
-            .retained_payload_path
-            .as_ref()
-            .ok_or(ExportError::InvalidPayload)?;
-        let bytes = read_sidecar(
-            root,
-            SidecarDir::ExportSpool,
-            path,
-            &previous.payload_sha256,
+        destination.validate(
+            previous.side_selection,
+            previous.field_projection_policy.back_handling,
         )?;
-        destination.check_data(&bytes)?;
-        let payload: Payload =
-            serde_json::from_slice(&bytes).map_err(|_| ExportError::InvalidPayload)?;
-        if payload.backend != destination.identity() {
-            return Err(ExportError::AttemptConflict);
-        }
-        (previous.clone(), payload, true)
+        (previous.clone(), payload)
     } else {
         let prior_projection = receipts
             .values()
@@ -261,6 +261,10 @@ pub fn export_item(root: &Path, mut request: ExportRequest) -> Result<ExportRepo
         if prior_projection {
             return Err(ExportError::AttemptConflict);
         }
+        destination.validate(
+            request.side_selection,
+            request.field_projection_policy.back_handling,
+        )?;
         let source = Source::load(archive, &request.logical_item_id)?;
         let payload = source.project(root, &request, destination.identity())?;
         let bytes = serde_json::to_vec(&payload).map_err(|_| ExportError::InvalidPayload)?;
@@ -275,44 +279,82 @@ pub fn export_item(root: &Path, mut request: ExportRequest) -> Result<ExportRepo
             &receipt,
             &[Attachment::from_bytes(SidecarDir::ExportSpool, bytes)],
         )?;
-        (receipt, payload, false)
+        (receipt, payload)
     };
 
-    let found = if retry {
-        destination.reconcile(&receipt, &payload)?
+    let found = match &receipt.remote_id {
+        Some(id) => Some(id.clone()),
+        None if previous.is_some() && receipt.status != ReceiptStatus::FailedRetryable => {
+            destination.reconcile(&receipt, &payload)?
+        }
+        None => None,
+    };
+    let (ack, status) = if let Some(id) = found {
+        (Exchange::Ack(id), ReceiptStatus::Reconciled)
     } else {
-        None
+        let ack = match destination.submit(&receipt, &payload) {
+            Err(
+                error @ (ExportError::Rejected(_)
+                | ExportError::RejectedItem(_)
+                | ExportError::Transport),
+            ) => {
+                receipt.status = match error {
+                    ExportError::Rejected(408 | 425 | 429 | 500..=599)
+                    | ExportError::RejectedItem(4 | 8 | 10 | 13 | 14)
+                    | ExportError::Transport => ReceiptStatus::FailedRetryable,
+                    _ => ReceiptStatus::FailedTerminal,
+                };
+                advance(root, destination, &mut receipt)?;
+                return Err(error);
+            }
+            result => result?,
+        };
+        (ack, ReceiptStatus::Succeeded)
     };
-    let status = if found.is_some() {
-        ReceiptStatus::Reconciled
-    } else {
-        ReceiptStatus::Succeeded
-    };
-    let ack = match found {
-        Some(id) => Exchange::Ack(id),
-        None => destination.submit(&receipt, &payload)?,
-    };
+
     let ack = match ack {
-        Exchange::Ack(id) => destination.finish(&id, &payload, &receipt.field_projection_policy)?,
+        Exchange::Ack(id) => {
+            if receipt.destination.kind == DestinationKind::Immich && receipt.remote_id.is_none() {
+                receipt.remote_id = Some(id.clone());
+                receipt.status = ReceiptStatus::Submitted;
+                receipt
+                    .field_outcomes
+                    .insert(FieldTarget::MediaBytes, FieldOutcome::Accepted);
+                advance(root, destination, &mut receipt)?;
+            }
+            destination.finish(root, &id, &receipt, &payload)?
+        }
         Exchange::LostAck => Exchange::LostAck,
     };
     match ack {
         Exchange::Ack(id) => {
             receipt.status = status;
             receipt.remote_id = Some(id);
-            receipt.field_outcomes =
-                destination.outcomes(&payload, &receipt.field_projection_policy);
+            receipt.field_outcomes = field_outcomes_for(
+                receipt.destination.kind,
+                &payload.metadata,
+                &receipt.field_projection_policy,
+                receipt.side_selection,
+            );
         }
         Exchange::LostAck if receipt.status == ReceiptStatus::UncertainLostAck => {
             return Ok(ExportReport { receipt });
         }
         Exchange::LostAck => receipt.status = ReceiptStatus::UncertainLostAck,
     }
-    receipt.revision = next_revision(receipt.revision)?;
-    receipt.id = revision_id(&receipt)?;
-    destination.check_receipt(&receipt)?;
-    commit(root, &receipt, &[])?;
+    advance(root, destination, &mut receipt)?;
     Ok(ExportReport { receipt })
+}
+
+fn advance(
+    root: &Path,
+    destination: &ExportDestination,
+    receipt: &mut ExportIntentAndReceipt,
+) -> Result<(), ExportError> {
+    receipt.revision = next_revision(receipt.revision)?;
+    receipt.id = revision_id(receipt)?;
+    destination.check_receipt(receipt)?;
+    commit(root, receipt, &[])
 }
 
 fn intent(
@@ -440,7 +482,13 @@ impl Source {
                         .iter()
                         .find(|plane| plane.role.is_primary() && plane.sha256 == reference.sha256)
                         .ok_or(ExportError::InvalidPayload)?;
-                    Media::new(read_capture_plane(root, plane)?, capture.captured_at_utc)
+                    let association = &self.geometry.back_association;
+                    let bytes = project_back(
+                        read_capture_plane(root, plane)?,
+                        association.polygon_px.as_deref(),
+                        association.rotation_deg.map(|angle| angle.get()),
+                    )?;
+                    Media::new(bytes, capture.captured_at_utc)
                 })
                 .transpose()?
         } else {
@@ -531,6 +579,7 @@ impl Source {
                     FieldName::PersonIdentity,
                     AssertionValue::Person {
                         display_name,
+                        local_person_id,
                         box_px,
                         coordinate_space,
                         ..
@@ -550,6 +599,7 @@ impl Source {
                         .ok_or(ExportError::InvalidProjection)?;
                     metadata.face_regions.push(face_region(
                         display_name,
+                        local_person_id,
                         *box_px,
                         *coordinate_space,
                         region,
@@ -579,6 +629,7 @@ impl Source {
 
 fn face_region(
     name: &NonBlankText,
+    local_person_id: &PersonId,
     bounds: RectF64,
     space: CoordinateSpace,
     region: &FrontRegion,
@@ -618,6 +669,7 @@ fn face_region(
     }
     Ok(FaceRegion {
         name: name.clone(),
+        local_person_id: Some(local_person_id.clone()),
         x: UnitInterval::new((x0 + x1) / (2.0 * w))?,
         y: UnitInterval::new((y0 + y1) / (2.0 * h))?,
         width: UnitInterval::new((x1 - x0) / w)?,

@@ -3,13 +3,12 @@ mod folder;
 mod google;
 mod immich;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use platenpus_contracts::{
-    BackHandling, Destination, DestinationKind, ExportIntentAndReceipt, FieldOutcome,
-    FieldProjectionPolicy, FieldTarget, NonBlankText, Sha256Digest, SideSelection,
+    BackHandling, Destination, DestinationKind, ExportIntentAndReceipt, NonBlankText, Sha256Digest,
+    SideSelection,
 };
 use platenpus_core::hash_bytes;
 use serde::Deserialize;
@@ -19,10 +18,8 @@ use self::folder::{FolderFiles, canonical_destination};
 use self::google::{google_lookup, google_submit};
 use self::immich::{immich_lookup, immich_metadata, immich_submit};
 use crate::ExportError;
-use crate::accounting::field_outcomes_for;
 use crate::http::{Exchange, Response};
 use crate::pipeline::{Payload, artifact_stem};
-use crate::xmp::iso_date;
 
 pub use crate::http::{ApiToken, HttpEndpoint};
 
@@ -49,12 +46,18 @@ pub enum ExportDestination {
 
 impl ExportDestination {
     pub(crate) fn resolve(&mut self, root: &Path) -> Result<(), ExportError> {
-        if let Self::ArchivalFolder { directory } = self {
-            let resolved = canonical_destination(&std::path::absolute(&directory)?)?;
-            if resolved.starts_with(fs::canonicalize(root.join("archive"))?) {
-                return Err(ExportError::InvalidProjection);
+        match self {
+            Self::ArchivalFolder { directory } => {
+                let resolved = canonical_destination(&std::path::absolute(&directory)?)?;
+                if resolved.starts_with(fs::canonicalize(root.join("archive"))?) {
+                    return Err(ExportError::InvalidProjection);
+                }
+                *directory = resolved;
             }
-            *directory = resolved;
+            Self::ApplePhotos { bridge, .. } => {
+                *bridge = canonical_destination(&std::path::absolute(&bridge)?)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -125,7 +128,7 @@ impl ExportDestination {
             return Err(ExportError::InvalidProjection);
         }
         match self {
-            Self::ApplePhotos { bridge, .. } if !cfg!(target_os = "macos") || !bridge.is_file() => {
+            Self::ApplePhotos { bridge, .. } if !bridge.is_file() => {
                 Err(ExportError::BackendUnavailable)
             }
             Self::GooglePhotos { endpoint, .. } if !endpoint.is_loopback() => {
@@ -139,47 +142,6 @@ impl ExportDestination {
             }
             _ => Ok(()),
         }
-    }
-
-    pub(crate) fn outcomes(
-        &self,
-        payload: &Payload,
-        policy: &FieldProjectionPolicy,
-    ) -> BTreeMap<FieldTarget, FieldOutcome> {
-        use FieldOutcome::*;
-        use FieldTarget::*;
-        let kind = match self {
-            Self::ArchivalFolder { .. } => DestinationKind::ArchivalFolder,
-            Self::Immich { .. } => DestinationKind::Immich,
-            Self::GooglePhotos { .. } => DestinationKind::GooglePhotos,
-            Self::ApplePhotos { .. } => DestinationKind::ApplePhotos,
-        };
-        let mut outcomes = field_outcomes_for(kind, &payload.metadata, policy);
-        match self {
-            Self::GooglePhotos { .. } => {
-                outcomes.insert(Date, Unobservable);
-            }
-            Self::Immich { .. } => {
-                let date = policy
-                    .edtf_display_anchor_used
-                    .as_ref()
-                    .or(payload.metadata.edtf.as_ref())
-                    .and_then(iso_date);
-                outcomes.insert(
-                    Date,
-                    if date.is_some_and(|date| date.len() == 10) {
-                        Normalized
-                    } else {
-                        Unobservable
-                    },
-                );
-            }
-            Self::ArchivalFolder { .. } | Self::ApplePhotos { .. } if payload.front.is_none() => {
-                outcomes.insert(Orientation, Unobservable);
-            }
-            _ => {}
-        }
-        outcomes
     }
 
     pub(crate) fn submit(
@@ -242,15 +204,16 @@ impl ExportDestination {
 
     pub(crate) fn finish(
         &self,
+        root: &Path,
         id: &NonBlankText,
+        receipt: &ExportIntentAndReceipt,
         payload: &Payload,
-        policy: &FieldProjectionPolicy,
     ) -> Result<Exchange<NonBlankText>, ExportError> {
         self.check_data(id.as_str().as_bytes())?;
         if let Self::Immich {
             endpoint, api_key, ..
         } = self
-            && !immich_metadata(endpoint, api_key, id, &payload.metadata, policy)?
+            && !immich_metadata(root, endpoint, api_key, id, receipt, payload)?
         {
             return Ok(Exchange::LostAck);
         }

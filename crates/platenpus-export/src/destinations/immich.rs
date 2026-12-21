@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
-use platenpus_contracts::{ExportIntentAndReceipt, FieldProjectionPolicy, NonBlankText};
+use platenpus_contracts::{ExportIntentAndReceipt, NonBlankText, PersonId};
 use platenpus_core::hash_bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::folder::write_file;
 use super::{AssetId, exchange_id, lookup_json, media_name, remote_id, successful};
 use crate::ExportError;
 use crate::http::{ApiToken, Auth, Exchange, HttpEndpoint, Method, Response, percent, request};
 use crate::pipeline::Payload;
-use crate::xmp::{XmpMetadata, iso_date};
+use crate::xmp::display_iso_day;
 
 fn device_id(receipt: &ExportIntentAndReceipt, target: &NonBlankText) -> String {
     let hash = hash_bytes(receipt.logical_item_id.as_str().as_bytes());
@@ -150,13 +153,15 @@ struct AssignedFace {
 }
 
 pub(super) fn immich_metadata(
+    root: &Path,
     endpoint: &HttpEndpoint,
     token: &ApiToken,
     asset: &NonBlankText,
-    metadata: &XmpMetadata,
-    policy: &FieldProjectionPolicy,
+    receipt: &ExportIntentAndReceipt,
+    payload: &Payload,
 ) -> Result<bool, ExportError> {
     let auth = Auth::Immich(token);
+    let metadata = &payload.metadata;
     let mut values = BTreeMap::new();
     if let Some(caption) = &metadata.description {
         values.insert("description", json!(caption.as_str()));
@@ -165,13 +170,13 @@ pub(super) fn immich_metadata(
         values.insert("latitude", json!(gps.lat.get()));
         values.insert("longitude", json!(gps.lon.get()));
     }
-    if let Some(date) = policy
-        .edtf_display_anchor_used
-        .as_ref()
-        .or(metadata.edtf.as_ref())
-        .and_then(iso_date)
-        .filter(|date| date.len() == 10)
-    {
+    if let Some(date) = display_iso_day(
+        metadata.edtf.as_ref(),
+        receipt
+            .field_projection_policy
+            .edtf_display_anchor_used
+            .as_ref(),
+    ) {
         values.insert("dateTimeOriginal", json!(date));
     }
     if !values.is_empty()
@@ -200,16 +205,29 @@ pub(super) fn immich_metadata(
         &[],
         &[],
     )?)?;
-    let mut by_name = BTreeMap::<_, NonBlankText>::new();
+    let scope = (&payload.backend, &receipt.destination.target_id);
+    let scope = serde_json::to_vec(&scope).map_err(|_| ExportError::InvalidPayload)?;
+    let bindings = PersonBindings {
+        root,
+        directory: root.join(".immich-people"),
+        scope: hash_bytes(&scope),
+        endpoint,
+        token,
+    };
+    let mut people = BTreeMap::<_, NonBlankText>::new();
     let mut boxes = BTreeSet::new();
     for face in &metadata.face_regions {
-        let person = if let Some(person) = by_name.get(&face.name) {
+        let local_id = face
+            .local_person_id
+            .as_ref()
+            .ok_or(ExportError::InvalidPayload)?;
+        let person = if let Some(person) = people.get(local_id) {
             person.clone()
         } else {
-            let Some(person) = immich_person(endpoint, token, &face.name)? else {
+            let Some(person) = bindings.bind(local_id, &face.name)? else {
                 return Ok(false);
             };
-            by_name.insert(face.name.clone(), person.clone());
+            people.insert(local_id.clone(), person.clone());
             person
         };
         let pixel = |center: f64, extent: f64, dimension: u32, sign: f64| {
@@ -260,49 +278,114 @@ pub(super) fn immich_metadata(
     Ok(true)
 }
 
-fn immich_person(
-    endpoint: &HttpEndpoint,
-    token: &ApiToken,
-    name: &NonBlankText,
-) -> Result<Option<NonBlankText>, ExportError> {
-    let auth = Auth::Immich(token);
-    let mut found = None;
-    for page in 1..=100 {
-        let people: People = lookup_json(request(
-            endpoint,
-            Method::Get,
-            &format!("/api/people?page={page}"),
-            auth,
-            &[],
-            &[],
-        )?)?;
-        for person in people
-            .people
-            .into_iter()
-            .filter(|person| person.name == name.as_str())
-        {
-            if found.is_some() {
-                return Err(ExportError::ReconciliationUnavailable);
+struct PersonBindings<'a> {
+    root: &'a Path,
+    directory: PathBuf,
+    scope: platenpus_contracts::Sha256Digest,
+    endpoint: &'a HttpEndpoint,
+    token: &'a ApiToken,
+}
+
+impl PersonBindings<'_> {
+    fn bind(
+        &self,
+        local_id: &PersonId,
+        display_name: &NonBlankText,
+    ) -> Result<Option<NonBlankText>, ExportError> {
+        let key = format!(
+            "{}-{}",
+            self.scope.hex(),
+            hash_bytes(local_id.as_str().as_bytes()).hex()
+        );
+        let mut marker_input = fs::canonicalize(self.root)?
+            .into_os_string()
+            .into_encoded_bytes();
+        marker_input.extend_from_slice(key.as_bytes());
+        let marker = format!("platenpus-{}", hash_bytes(&marker_input).hex());
+        let auth = Auth::Immich(self.token);
+        let id = match fs::read_to_string(self.directory.join(&key)) {
+            Ok(saved) => {
+                let id = remote_id(self.token, &saved)?;
+                let person: Person = lookup_json(request(
+                    self.endpoint,
+                    Method::Get,
+                    &format!("/api/people/{}", percent(id.as_str())),
+                    auth,
+                    &[],
+                    &[],
+                )?)?;
+                if person.id != id.as_str() {
+                    return Err(ExportError::ReconciliationUnavailable);
+                }
+                if person.name != marker {
+                    return Ok(Some(id));
+                }
+                id
             }
-            found = Some(remote_id(token, &person.id)?);
-        }
-        if !people.has_next_page {
-            return if found.is_some() {
-                Ok(found)
-            } else {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let Some(id) = self.find_or_create(&marker)? else {
+                    return Ok(None);
+                };
+                fs::create_dir_all(&self.directory)?;
+                write_file(&self.directory, &key, id.as_str().as_bytes())?;
+                #[cfg(unix)]
+                {
+                    fs::File::open(&self.directory)?.sync_all()?;
+                    fs::File::open(self.root)?.sync_all()?;
+                }
+                id
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let renamed = successful(json_request(
+            self.endpoint,
+            Method::Put,
+            &format!("/api/people/{}", percent(id.as_str())),
+            auth,
+            &json!({"name": display_name}),
+        )?)?;
+        Ok(renamed.map(|_| id))
+    }
+
+    fn find_or_create(&self, marker: &str) -> Result<Option<NonBlankText>, ExportError> {
+        let auth = Auth::Immich(self.token);
+        let mut found = None;
+        for page in 1..=100 {
+            let people: People = lookup_json(request(
+                self.endpoint,
+                Method::Get,
+                &format!("/api/people?page={page}"),
+                auth,
+                &[],
+                &[],
+            )?)?;
+            for person in people
+                .people
+                .into_iter()
+                .filter(|person| person.name == marker)
+            {
+                if found.is_some() {
+                    return Err(ExportError::ReconciliationUnavailable);
+                }
+                found = Some(remote_id(self.token, &person.id)?);
+            }
+            if !people.has_next_page {
+                if found.is_some() {
+                    return Ok(found);
+                }
                 let reply = successful(json_request(
-                    endpoint,
+                    self.endpoint,
                     Method::Post,
                     "/api/people",
                     auth,
-                    &json!({"name": name}),
+                    &json!({"name": marker}),
                 )?)?;
-                Ok(match exchange_id(reply, token) {
+                return Ok(match exchange_id(reply, self.token) {
                     Exchange::Ack(id) => Some(id),
                     Exchange::LostAck => None,
-                })
-            };
+                });
+            }
         }
+        Err(ExportError::ReconciliationUnavailable)
     }
-    Err(ExportError::ReconciliationUnavailable)
 }

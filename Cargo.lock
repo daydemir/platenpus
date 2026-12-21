@@ -466,10 +466,14 @@ dependencies = [
 name = "platenpus-export"
 version = "0.1.0"
 dependencies = [
+ "image",
  "platenpus-contracts",
  "platenpus-core",
+ "platenpus-fixtures",
+ "roxmltree",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -538,6 +542,12 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rustix"

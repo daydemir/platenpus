@@ -40,7 +40,7 @@ pub enum ExportError {
     InvalidProjection,
     #[error("an export attempt already owns this destination and item projection")]
     AttemptConflict,
-    #[error("a destination file exists with different content")]
+    #[error("the destination backend or existing content conflicts with this export")]
     DestinationConflict,
     #[error("expected a local HTTP origin without a path, query, or user information")]
     InvalidEndpoint,
@@ -52,6 +52,8 @@ pub enum ExportError {
     Transport,
     #[error("export backend rejected the request (HTTP {0})")]
     Rejected(u16),
+    #[error("export backend rejected the media item (Google Photos status {0})")]
+    RejectedItem(i32),
     #[error("export backend could not establish whether the attempt exists")]
     ReconciliationUnavailable,
 }
@@ -73,7 +75,7 @@ impl ExportError {
             Self::InvalidCredential => Kind::InvalidCredential,
             Self::BackendUnavailable => Kind::BackendUnavailable,
             Self::Transport => Kind::Transport,
-            Self::Rejected(_) => Kind::Rejected,
+            Self::Rejected(_) | Self::RejectedItem(_) => Kind::Rejected,
             Self::ReconciliationUnavailable => Kind::ReconciliationUnavailable,
         }
     }

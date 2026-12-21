@@ -39,3 +39,10 @@ platenpus-core.workspace = true
 image = { workspace = true, features = ["png", "tiff", "jpeg"] }
 serde_json.workspace = true
 sha2.workspace = true
+
+[[bin]]
+name = "virtual-apple"
+path = "tests/support/virtual_apple.rs"
+test = false
+bench = false
+doc = false

@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 
-use platenpus_contracts::{DestinationKind, FieldOutcome, FieldProjectionPolicy, FieldTarget};
+use platenpus_contracts::{
+    DestinationKind, FieldOutcome, FieldProjectionPolicy, FieldTarget, SideSelection,
+};
+
+use crate::xmp::{display_iso_date, display_iso_day};
 
 pub type ProjectedMetadata = crate::xmp::XmpMetadata;
 
@@ -20,18 +24,25 @@ pub fn field_outcomes_for(
     destination: DestinationKind,
     metadata: &ProjectedMetadata,
     policy: &FieldProjectionPolicy,
+    sides: SideSelection,
 ) -> BTreeMap<FieldTarget, FieldOutcome> {
     use DestinationKind::*;
     use FieldOutcome::*;
     use FieldTarget::*;
 
     let present = |has_value, outcome| if has_value { outcome } else { Unobservable };
-    let date = metadata.edtf.is_some();
+    let anchor = policy.edtf_display_anchor_used.as_ref();
+    let date = metadata.edtf.as_ref();
     let gps = metadata.gps.is_some();
     let caption = metadata.description.is_some();
     let keywords = policy.person_tags_to_keywords && !metadata.keywords.is_empty();
     let faces = !metadata.face_regions.is_empty();
-    let normalized_date = policy.edtf_display_anchor_used.is_some();
+    let front = sides != SideSelection::BackSecondary;
+    let observed = if destination == ArchivalFolder {
+        VisibleSearchable
+    } else {
+        Accepted
+    };
     FIELD_TARGETS
         .into_iter()
         .map(|field| {
@@ -39,26 +50,25 @@ pub fn field_outcomes_for(
                 (_, Title)
                 | (GooglePhotos | Immich, Keywords)
                 | (ApplePhotos | GooglePhotos, MwgFaces) => Unsupported,
-                (GooglePhotos, MediaBytes | Orientation) => Accepted,
-                (GooglePhotos, Date) => present(date, Normalized),
+                (_, MediaBytes) => observed,
+                (_, Orientation) => present(front, observed),
+                (GooglePhotos, Date) => Unobservable,
+                (ArchivalFolder, Date) => match display_iso_date(date, anchor) {
+                    Some(_) if anchor.is_some() => Normalized,
+                    Some(_) => VisibleSearchable,
+                    None => present(date.is_some(), Recoverable),
+                },
+                (Immich | ApplePhotos, Date) => {
+                    present(display_iso_day(date, anchor).is_some(), Normalized)
+                }
                 (GooglePhotos, Gps) => present(gps, Dropped),
-                (GooglePhotos, Description) => present(caption, Accepted),
-                (GooglePhotos, Caption) | (ApplePhotos, Description) => {
+                (_, Gps) => present(gps, observed),
+                (ApplePhotos, Description) | (GooglePhotos, Caption) => {
                     present(caption, Normalized)
                 }
-                (_, MediaBytes | Orientation) => VisibleSearchable,
-                (_, Date) => present(
-                    date,
-                    if normalized_date {
-                        Normalized
-                    } else {
-                        VisibleSearchable
-                    },
-                ),
-                (_, Gps) => present(gps, VisibleSearchable),
-                (_, Description | Caption) => present(caption, VisibleSearchable),
-                (_, Keywords) => present(keywords, VisibleSearchable),
-                (_, MwgFaces) => present(faces, VisibleSearchable),
+                (_, Description | Caption) => present(caption, observed),
+                (_, Keywords) => present(keywords, observed),
+                (_, MwgFaces) => present(faces, observed),
             };
             (field, outcome)
         })

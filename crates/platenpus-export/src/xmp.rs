@@ -2,8 +2,9 @@ use std::fmt::Write;
 
 use platenpus_contracts::{
     EdtfDate, EdtfPrecision, EdtfQualifier, Latitude, LiteralText, Longitude, NonBlankText,
-    OutputDimensions, UnitInterval,
+    OutputDimensions, PersonId, UnitInterval,
 };
+use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 
 use crate::ExportError;
@@ -20,6 +21,8 @@ pub struct Gps {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceRegion {
     pub name: NonBlankText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_person_id: Option<PersonId>,
     pub x: UnitInterval,
     pub y: UnitInterval,
     pub width: UnitInterval,
@@ -88,6 +91,20 @@ pub(crate) fn iso_date(date: &EdtfDate) -> Option<&str> {
     .then(|| date.as_str())
 }
 
+pub(crate) fn display_iso_date<'a>(
+    date: Option<&'a EdtfDate>,
+    anchor: Option<&'a EdtfDate>,
+) -> Option<&'a str> {
+    iso_date(anchor.unwrap_or(date?))
+}
+
+pub(crate) fn display_iso_day<'a>(
+    date: Option<&'a EdtfDate>,
+    anchor: Option<&'a EdtfDate>,
+) -> Option<&'a str> {
+    display_iso_date(date, anchor).filter(|date| date.len() == 10)
+}
+
 fn coordinate(value: f64, directions: [char; 2]) -> String {
     let degrees = value.abs().trunc();
     let minutes = (value.abs() - degrees) * 60.0;
@@ -113,7 +130,7 @@ pub(crate) fn render_linked_xmp(
         element(&mut xml, "platenpus:RelatedAsset", related)?;
     }
     if let Some(date) = &metadata.edtf {
-        if let Some(iso) = iso_date(anchor.unwrap_or(date)) {
+        if let Some(iso) = display_iso_date(Some(date), anchor) {
             element(&mut xml, "xmp:CreateDate", iso)?;
             element(&mut xml, "exif:DateTimeOriginal", iso)?;
             xml.push_str("<dc:date><rdf:Seq>");
@@ -185,144 +202,69 @@ pub(crate) fn render_linked_xmp(
     Ok(xml)
 }
 
-#[derive(Default)]
-struct Node<'a> {
-    name: &'a str,
-    attributes: &'a str,
-    children: Vec<Node<'a>>,
-    text: String,
+const XMP_META: &str = "adobe:ns:meta/";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const DC: &str = "http://purl.org/dc/elements/1.1/";
+const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+const IPTC: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+const MWG: &str = "http://www.metadataworkinggroup.com/schemas/regions/";
+const AREA: &str = "http://ns.adobe.com/xmp/sType/Area#";
+const DIM: &str = "http://ns.adobe.com/xap/1.0/sType/Dimensions#";
+const PLATENPUS: &str = "https://platenpus.com/ns/export/1.0/";
+
+fn child<'a, 'input>(node: Node<'a, 'input>, name: (&str, &str)) -> Option<Node<'a, 'input>> {
+    node.children().find(|child| child.has_tag_name(name))
 }
 
-fn entities(mut text: &str) -> Result<String, ExportError> {
-    let mut result = String::new();
-    while let Some((before, tail)) = text.split_once('&') {
-        result.push_str(before);
-        let (entity, rest) = tail.split_once(';').ok_or(ExportError::InvalidXmp)?;
-        let number = |value: &str, base| {
-            u32::from_str_radix(value, base)
-                .ok()
-                .and_then(char::from_u32)
-                .filter(|&c| xml_char(c))
-        };
-        result.push(match entity {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            entity if entity.starts_with("#x") => {
-                number(&entity[2..], 16).ok_or(ExportError::InvalidXmp)?
-            }
-            entity if entity.starts_with('#') => {
-                number(&entity[1..], 10).ok_or(ExportError::InvalidXmp)?
-            }
-            _ => return Err(ExportError::InvalidXmp),
-        });
-        text = rest;
-    }
-    result.push_str(text);
-    Ok(result)
+fn required<'a, 'input>(
+    node: Node<'a, 'input>,
+    name: (&str, &str),
+) -> Result<Node<'a, 'input>, ExportError> {
+    child(node, name).ok_or(ExportError::InvalidXmp)
 }
 
-impl<'a> Node<'a> {
-    fn packet(mut xml: &'a str) -> Result<Self, ExportError> {
-        let mut stack = vec![Self::default()];
-        while let Some((text, rest)) = xml.split_once('<') {
-            let node = stack.last_mut().ok_or(ExportError::InvalidXmp)?;
-            node.text.push_str(&entities(text)?);
-            let (tag, tail) = rest.split_once('>').ok_or(ExportError::InvalidXmp)?;
-            xml = tail;
-            if tag.starts_with('?') && tag.ends_with('?') {
-                continue;
-            }
-            if let Some(name) = tag.strip_prefix('/') {
-                let child = stack
-                    .pop()
-                    .filter(|child| child.name == name)
-                    .ok_or(ExportError::InvalidXmp)?;
-                stack
-                    .last_mut()
-                    .ok_or(ExportError::InvalidXmp)?
-                    .children
-                    .push(child);
-            } else {
-                let empty = tag.ends_with('/');
-                let tag = tag.trim_end_matches('/');
-                let (name, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
-                if name.is_empty() || name.starts_with(['!', '?']) || stack.len() > 16 {
-                    return Err(ExportError::InvalidXmp);
-                }
-                let child = Self {
-                    name,
-                    attributes,
-                    ..Self::default()
-                };
-                if empty {
-                    stack
-                        .last_mut()
-                        .ok_or(ExportError::InvalidXmp)?
-                        .children
-                        .push(child);
-                } else {
-                    stack.push(child);
-                }
-            }
-        }
-        if stack.len() != 1 || !xml.trim().is_empty() {
-            return Err(ExportError::InvalidXmp);
-        }
-        stack.pop().ok_or(ExportError::InvalidXmp)
+fn content(node: Node<'_, '_>) -> Result<String, ExportError> {
+    if node.children().any(|child| child.is_element()) {
+        return Err(ExportError::InvalidXmp);
     }
+    Ok(node
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|child| child.text())
+        .collect())
+}
 
-    fn child(&self, name: &str) -> Option<&Self> {
-        self.children.iter().find(|child| child.name == name)
-    }
+fn text(node: Node<'_, '_>, name: (&str, &str)) -> Result<Option<String>, ExportError> {
+    child(node, name).map(content).transpose()
+}
 
-    fn required(&self, name: &str) -> Result<&Self, ExportError> {
-        self.child(name).ok_or(ExportError::InvalidXmp)
-    }
-
-    fn text(&self, name: &str) -> Option<&str> {
-        self.child(name).map(|node| node.text.as_str())
-    }
-
-    fn attribute(&self, name: &str) -> Result<&str, ExportError> {
-        self.attributes
-            .split_ascii_whitespace()
-            .filter_map(|field| field.split_once('='))
-            .find(|(key, _)| *key == name)
-            .and_then(|(_, value)| value.strip_prefix('"')?.strip_suffix('"'))
-            .ok_or(ExportError::InvalidXmp)
-    }
-
-    fn number<T: std::str::FromStr>(&self, name: &str) -> Result<T, ExportError> {
-        self.attribute(name)?
-            .parse()
-            .map_err(|_| ExportError::InvalidXmp)
-    }
+fn number<T: std::str::FromStr>(node: Node<'_, '_>, name: (&str, &str)) -> Result<T, ExportError> {
+    node.attribute(name)
+        .ok_or(ExportError::InvalidXmp)?
+        .parse()
+        .map_err(|_| ExportError::InvalidXmp)
 }
 
 pub fn parse_xmp(xml: &str) -> Result<XmpMetadata, ExportError> {
-    let packet = Node::packet(xml)?;
-    let description = packet
-        .required("x:xmpmeta")?
-        .required("rdf:RDF")?
-        .required("rdf:Description")?;
+    let packet = Document::parse(xml).map_err(|_| ExportError::InvalidXmp)?;
+    let root = packet.root_element();
+    if !root.has_tag_name((XMP_META, "xmpmeta")) {
+        return Err(ExportError::InvalidXmp);
+    }
+    let description = required(required(root, (RDF, "RDF"))?, (RDF, "Description"))?;
     let gps = match (
-        description.text("platenpus:Latitude"),
-        description.text("platenpus:Longitude"),
-        description.text("Iptc4xmpCore:Location"),
+        text(description, (PLATENPUS, "Latitude"))?,
+        text(description, (PLATENPUS, "Longitude"))?,
+        text(description, (IPTC, "Location"))?,
     ) {
         (Some(lat), Some(lon), Some(location)) => Some(Gps {
             lat: Latitude::new(lat.parse().map_err(|_| ExportError::InvalidXmp)?)?,
             lon: Longitude::new(lon.parse().map_err(|_| ExportError::InvalidXmp)?)?,
             location: NonBlankText::new(location)?,
-            city: description
-                .text("photoshop:City")
+            city: text(description, (PHOTOSHOP, "City"))?
                 .map(NonBlankText::new)
                 .transpose()?,
-            country: description
-                .text("photoshop:Country")
+            country: text(description, (PHOTOSHOP, "Country"))?
                 .map(NonBlankText::new)
                 .transpose()?,
         }),
@@ -330,54 +272,60 @@ pub fn parse_xmp(xml: &str) -> Result<XmpMetadata, ExportError> {
         _ => return Err(ExportError::InvalidXmp),
     };
     let mut metadata = XmpMetadata {
-        edtf: description
-            .text("platenpus:EdtfDate")
+        edtf: text(description, (PLATENPUS, "EdtfDate"))?
+            .as_deref()
             .map(EdtfDate::parse)
             .transpose()?,
         gps,
-        description: description
-            .child("dc:description")
+        description: child(description, (DC, "description"))
             .map(|node| {
-                LiteralText::new(node.required("rdf:Alt")?.required("rdf:li")?.text.as_str())
-                    .map_err(ExportError::from)
+                LiteralText::new(content(required(
+                    required(node, (RDF, "Alt"))?,
+                    (RDF, "li"),
+                )?)?)
+                .map_err(ExportError::from)
             })
             .transpose()?,
-        back_transcription: description
-            .text("platenpus:BackTranscription")
+        back_transcription: text(description, (PLATENPUS, "BackTranscription"))?
             .map(LiteralText::new)
             .transpose()?,
         ..XmpMetadata::default()
     };
-    if let Some(subject) = description.child("dc:subject") {
-        for keyword in &subject.required("rdf:Bag")?.children {
+    if let Some(subject) = child(description, (DC, "subject")) {
+        for keyword in required(subject, (RDF, "Bag"))?
+            .children()
+            .filter(Node::is_element)
+        {
+            if !keyword.has_tag_name((RDF, "li")) {
+                return Err(ExportError::InvalidXmp);
+            }
             metadata
                 .keywords
-                .push(NonBlankText::new(keyword.text.as_str())?);
+                .push(NonBlankText::new(content(keyword)?)?);
         }
     }
-    if let Some(regions) = description.child("mwg-rs:Regions") {
-        let dimensions = regions.required("mwg-rs:AppliedToDimensions")?;
+    if let Some(regions) = child(description, (MWG, "Regions")) {
+        let dimensions = required(regions, (MWG, "AppliedToDimensions"))?;
         metadata.face_dimensions = Some(OutputDimensions::new(
-            dimensions.number("stDim:w")?,
-            dimensions.number("stDim:h")?,
+            number(dimensions, (DIM, "w"))?,
+            number(dimensions, (DIM, "h"))?,
         )?);
-        for region in &regions
-            .required("mwg-rs:RegionList")?
-            .required("rdf:Bag")?
-            .children
-        {
-            let area = region.required("mwg-rs:Area")?;
-            if region.text("mwg-rs:Type") != Some("Face")
-                || area.attribute("stArea:unit")? != "normalized"
+        let list = required(required(regions, (MWG, "RegionList"))?, (RDF, "Bag"))?;
+        for region in list.children().filter(Node::is_element) {
+            let area = required(region, (MWG, "Area"))?;
+            if !region.has_tag_name((RDF, "li"))
+                || text(region, (MWG, "Type"))?.as_deref() != Some("Face")
+                || area.attribute((AREA, "unit")) != Some("normalized")
             {
                 return Err(ExportError::InvalidXmp);
             }
             metadata.face_regions.push(FaceRegion {
-                name: NonBlankText::new(region.required("mwg-rs:Name")?.text.as_str())?,
-                x: UnitInterval::new(area.number("stArea:x")?)?,
-                y: UnitInterval::new(area.number("stArea:y")?)?,
-                width: UnitInterval::new(area.number("stArea:w")?)?,
-                height: UnitInterval::new(area.number("stArea:h")?)?,
+                name: NonBlankText::new(content(required(region, (MWG, "Name"))?)?)?,
+                local_person_id: None,
+                x: UnitInterval::new(number(area, (AREA, "x"))?)?,
+                y: UnitInterval::new(number(area, (AREA, "y"))?)?,
+                width: UnitInterval::new(number(area, (AREA, "w"))?)?,
+                height: UnitInterval::new(number(area, (AREA, "h"))?)?,
             });
         }
     }
