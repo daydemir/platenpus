@@ -10,7 +10,7 @@ use platenpus_contracts::{
 use serde::Deserialize;
 
 use crate::EnrichError;
-use crate::assertions::{Archive, AssertionProposal, commit};
+use crate::assertions::{Archive, AssertionProposal, can_refresh, commit, retract_suggestion};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpretedDate {
@@ -223,41 +223,25 @@ pub fn transcribe_back(
         coordinate_space: transcription.coordinate_space,
     };
     archive.require_item(&transcription.logical_item_id)?;
-    archive.require_capture(&evidence)?;
-    let associated = archive
-        .geometry
-        .get(&transcription.logical_item_id)
-        .is_some_and(|geometry| {
-            let back = &geometry.back_association;
-            back.capture
-                .as_ref()
-                .is_some_and(|capture| capture.capture_id == evidence.capture_id)
-                || back
-                    .candidate_alternatives
-                    .iter()
-                    .any(|candidate| candidate.capture_id == evidence.capture_id)
-        });
-    if !associated {
-        return Err(EnrichError::InvalidEvidenceCapture(evidence.capture_id));
-    }
+    archive.require_capture(&transcription.logical_item_id, &evidence)?;
     let field_name = match transcription.kind {
         TranscriptionKind::Caption => FieldName::CaptionText,
         TranscriptionKind::BackAddress => FieldName::BackAddressText,
     };
-    let prepare = |field_name, value, asserted_by| {
+    let prepare = |field_name, value, evidence, asserted_by, state| {
         archive.prepare(AssertionProposal {
             producer_version: producer.clone(),
             logical_item_id: transcription.logical_item_id.clone(),
             subject: subject.clone(),
             field_name,
             value,
-            evidence: Some(evidence.clone()),
+            evidence,
             provenance: Provenance {
                 asserted_by,
                 model_id: None,
                 confidence: transcription.confidence,
             },
-            state: AssertionState::Suggested,
+            state,
             conflicts_with_assertion_ids: Vec::new(),
         })
     };
@@ -273,15 +257,39 @@ pub fn transcribe_back(
             AssertionValue::Text {
                 text: transcription.text.clone(),
             },
+            Some(evidence.clone()),
             AssertedBy::User,
+            AssertionState::Suggested,
         )?);
     }
     if transcription.kind == TranscriptionKind::Caption {
-        for (field_name, value) in date_fields(transcription.text.as_str()) {
-            match prepare(field_name, value, AssertedBy::RuleInference) {
-                Ok(record) => assertions.push(record),
-                Err(EnrichError::ConfirmedHead { .. }) => {}
-                Err(error) => return Err(error),
+        let mut inferred: BTreeMap<_, _> = date_fields(transcription.text.as_str()).collect();
+        for field_name in [
+            FieldName::ExposureDateEdtf,
+            FieldName::LabProcessingDateEdtf,
+        ] {
+            let key = AssertionKey::new(&transcription.logical_item_id, field_name, &subject);
+            let head = archive.heads.get(&key);
+            if head.is_some_and(|head| !can_refresh(head)) {
+                continue;
+            }
+            if let Some(value) = inferred.remove(&field_name) {
+                assertions.push(prepare(
+                    field_name,
+                    value,
+                    Some(evidence.clone()),
+                    AssertedBy::RuleInference,
+                    AssertionState::Suggested,
+                )?);
+            } else if let Some(head) = head
+                && head.state == AssertionState::Suggested
+                && let Some(previous) = &head.evidence
+                && previous
+                    .literal_transcription
+                    .as_ref()
+                    .is_some_and(|literal| literal != &transcription.text)
+            {
+                assertions.push(retract_suggestion(head, producer.clone())?);
             }
         }
     }

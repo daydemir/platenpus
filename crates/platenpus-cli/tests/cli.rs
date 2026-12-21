@@ -2334,3 +2334,93 @@ fn enrich_transcribe_list_review_and_verify() {
     );
     workspace.assert_ok();
 }
+
+#[test]
+fn export_folder_receipts_and_verify() {
+    let workspace = Workspace::new("export-folder");
+    workspace.init();
+    let scan = workspace.root.join("front.png");
+    write_png(
+        &scan,
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [180.0, 120.0],
+                angle_deg: 6.0,
+                content: Content::Stripes { period: 11.0 },
+            }],
+        ),
+    );
+    workspace.value(&workspace.ingest_args(scan.to_str().expect("scan"), "export_front"));
+    let split = workspace.value(&["split", "--capture-id", "export_front"]);
+    let item = split["receipts"][0]["record"]["logical_item_id"]
+        .as_str()
+        .expect("item");
+    let destination = workspace.root.join("delivered");
+    let args = [
+        "export",
+        "folder",
+        "--archive",
+        workspace.root.to_str().expect("archive"),
+        "--item-id",
+        item,
+        "--dest",
+        destination.to_str().expect("output"),
+        "--attempt-id",
+        "folder_attempt",
+    ];
+    workspace.fails_with(&args, "missing_render");
+    let render = workspace.value(&[
+        "render",
+        "--item-id",
+        item,
+        "--stock",
+        "print_reflective",
+        "--polarity",
+        "positive",
+        "--input-transfer",
+        "srgb",
+    ]);
+    let export = workspace.value(&args);
+    let receipt = &export["receipt"];
+    assert_eq!(receipt["status"], "succeeded");
+    assert_eq!(
+        receipt["field_outcomes"]
+            .as_object()
+            .expect("outcomes")
+            .len(),
+        9
+    );
+    let media = destination.join(receipt["remote_id"].as_str().expect("filename"));
+    assert_eq!(
+        std::fs::read(&media).expect("exported image"),
+        std::fs::read(
+            render["preview_path"]
+                .as_str()
+                .expect("rendered image path")
+        )
+        .expect("rendered image"),
+    );
+    assert!(media.with_extension("xmp").is_file());
+    let ledger = std::fs::read(workspace.ledger()).expect("ledger");
+    assert_eq!(workspace.value(&args), export);
+    assert_eq!(
+        workspace.value(&["export", "receipts", "--item-id", item]),
+        json!([receipt]),
+    );
+    assert_eq!(
+        workspace.value(&["export", "receipts", "--item-id", "absent"]),
+        json!([])
+    );
+    assert_eq!(
+        std::fs::read(workspace.ledger()).expect("unchanged ledger"),
+        ledger
+    );
+    assert_eq!(
+        std::fs::read_dir(destination).expect("destination").count(),
+        2
+    );
+    workspace.assert_ok();
+}

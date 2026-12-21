@@ -85,7 +85,11 @@ impl Archive {
             .ok_or_else(|| EnrichError::ItemNotFound(item.clone()))
     }
 
-    pub(crate) fn require_capture(&self, evidence: &Evidence) -> Result<(), EnrichError> {
+    pub(crate) fn require_capture(
+        &self,
+        item: &LogicalItemId,
+        evidence: &Evidence,
+    ) -> Result<(), EnrichError> {
         let valid = matches!(
             (evidence.side, self.captures.get(&evidence.capture_id)),
             (
@@ -96,7 +100,26 @@ impl Archive {
                 Some(PhysicalSide::Front | PhysicalSide::DuplexFront | PhysicalSide::FilmStrip)
             ) | (_, Some(PhysicalSide::Unknown))
         );
-        valid
+        let associated = self
+            .geometry
+            .get(item)
+            .is_some_and(|geometry| match evidence.side {
+                EvidenceSide::Front => geometry
+                    .front_region
+                    .as_ref()
+                    .is_some_and(|front| front.capture.capture_id == evidence.capture_id),
+                EvidenceSide::Back => {
+                    let back = &geometry.back_association;
+                    back.capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.capture_id == evidence.capture_id)
+                        || back
+                            .candidate_alternatives
+                            .iter()
+                            .any(|candidate| candidate.capture_id == evidence.capture_id)
+                }
+            });
+        (valid && associated)
             .then_some(())
             .ok_or_else(|| EnrichError::InvalidEvidenceCapture(evidence.capture_id.clone()))
     }
@@ -113,7 +136,7 @@ impl Archive {
         let head = self.heads.get(&key);
         if proposal.provenance.asserted_by != AssertedBy::User
             && let Some(head) = head
-            && head.state != AssertionState::Suggested
+            && !can_refresh(head)
         {
             return Err(EnrichError::ConfirmedHead {
                 assertion_id: head.id.clone(),
@@ -122,7 +145,7 @@ impl Archive {
         proposal.validate_provenance()?;
         self.require_item(&proposal.logical_item_id)?;
         if let Some(evidence) = &proposal.evidence {
-            self.require_capture(evidence)?;
+            self.require_capture(&proposal.logical_item_id, evidence)?;
         }
 
         let (id, revision, superseded_revision) = match head {
@@ -154,6 +177,25 @@ impl Archive {
         record.validate()?;
         Ok(record)
     }
+}
+
+pub(crate) fn can_refresh(head: &AssertionRecord) -> bool {
+    head.state == AssertionState::Suggested
+        || (head.state == AssertionState::Rejected
+            && head.provenance.asserted_by == AssertedBy::RuleInference)
+}
+
+pub(crate) fn retract_suggestion(
+    head: &AssertionRecord,
+    producer_version: ProducerVersion,
+) -> Result<AssertionRecord, EnrichError> {
+    let mut record = head.clone();
+    record.superseded_revision = Some(record.revision);
+    record.revision = next_revision(head)?;
+    record.producer_version = producer_version;
+    record.provenance.asserted_by = AssertedBy::RuleInference;
+    record.state = AssertionState::Rejected;
+    Ok(record)
 }
 
 fn next_revision(head: &AssertionRecord) -> Result<Revision, EnrichError> {

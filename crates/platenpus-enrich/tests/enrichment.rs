@@ -781,11 +781,29 @@ fn dates_and_literal_transcription_are_separate() {
         assert_eq!(address[0].provenance.asserted_by, AssertedBy::User);
     }
 
-    for text in ["1985 or 1986", "1452 Elm Street", "1825", "2101"] {
+    for (index, text) in ["1985 or 1986", "1452 Elm Street", "1825", "2101"]
+        .into_iter()
+        .enumerate()
+    {
         let unresolved = transcribe_back(archive.root(), back_transcription(text), producer())
             .expect("caption without a unique plausible year");
-        assert_eq!(unresolved.len(), 1);
         assert_eq!(unresolved[0].field_name, FieldName::CaptionText);
+        if index == 0 {
+            assert_eq!(unresolved.len(), 3);
+            for date in &unresolved[1..] {
+                assert_eq!(date.state, AssertionState::Rejected);
+                assert_eq!(date.superseded_revision, Some(Revision::FIRST));
+                assert_eq!(
+                    date.evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.literal_transcription.as_ref())
+                        .map(LiteralText::as_str),
+                    Some(value)
+                );
+            }
+        } else {
+            assert_eq!(unresolved.len(), 1);
+        }
     }
     for (text, field, expected) in [
         ("1826", FieldName::ExposureDateEdtf, "1826"),
@@ -809,10 +827,13 @@ fn dates_and_literal_transcription_are_separate() {
     ] {
         let records = transcribe_back(archive.root(), back_transcription(text), producer())
             .expect("caption and date");
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].field_name, field);
+        let date = records
+            .iter()
+            .find(|record| record.field_name == field)
+            .expect("date");
+        assert_eq!(date.state, AssertionState::Suggested);
         assert!(
-            matches!(&records[1].value, AssertionValue::Date { edtf, .. } if edtf.as_str() == expected)
+            matches!(&date.value, AssertionValue::Date { edtf, .. } if edtf.as_str() == expected)
         );
     }
 }
@@ -926,4 +947,82 @@ fn assertion_revisions_keep_their_identity_and_reject_stale_writes() {
     assert_eq!(archive.head_count(), count);
     assert_eq!(list_assertions(root, None).expect("current"), [confirmed]);
     assert!(verify(root, None).expect("verify").ok);
+}
+
+#[test]
+fn direct_assertion_proposals_require_item_owned_evidence() {
+    let archive = Archive::new();
+    let source_path = archive.root().join("other-front.tif");
+    std::fs::write(&source_path, b"another item's front").expect("front bytes");
+    let foreign_id = id("foreign_front");
+    ingest_file(
+        archive.root(),
+        IngestRequest {
+            source_path,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: foreign_id.clone(),
+            batch_id: BatchId::new("batch").expect("batch"),
+            side: PhysicalSide::Front,
+            producer_version: producer(),
+        },
+    )
+    .expect("ingest");
+    let mut geometry = platenpus_core::geometry_heads(archive.root(), &id("front"))
+        .expect("geometry heads")
+        .into_iter()
+        .find(|geometry| geometry.logical_item_id == item("second"))
+        .expect("second geometry");
+    geometry.logical_item_id = item("foreign");
+    geometry.id = id("foreign_geometry");
+    geometry.back_association = BackAssociation::none_captured();
+    geometry.front_region.as_mut().expect("front").capture = CaptureDigestRef {
+        capture_id: foreign_id.clone(),
+        sha256: hash_bytes(b"another item's front"),
+    };
+    append(
+        archive.root(),
+        LedgerRecord::Geometry(Box::new(geometry)),
+        &[],
+    )
+    .expect("foreign geometry");
+
+    let proposal = |side, capture_id| AssertionProposal {
+        producer_version: producer(),
+        logical_item_id: item("first"),
+        subject: AssertionSubject::Item {},
+        field_name: FieldName::CaptionText,
+        value: AssertionValue::Text {
+            text: literal("Inscription"),
+        },
+        evidence: Some(Evidence {
+            side,
+            capture_id,
+            literal_transcription: Some(literal("Inscription")),
+            region_px: None,
+            coordinate_space: CoordinateSpace::SourceRaw,
+        }),
+        provenance: Provenance {
+            asserted_by: AssertedBy::User,
+            model_id: None,
+            confidence: UnitInterval::new(1.0).expect("confidence"),
+        },
+        state: AssertionState::Confirmed,
+        conflicts_with_assertion_ids: Vec::new(),
+    };
+    for (side, capture) in [
+        (EvidenceSide::Front, foreign_id),
+        (EvidenceSide::Back, id("other_back")),
+    ] {
+        assert!(matches!(
+            propose_assertion(archive.root(), proposal(side, capture.clone())),
+            Err(EnrichError::InvalidEvidenceCapture(evidence)) if evidence == capture
+        ));
+    }
+    for (side, capture) in [
+        (EvidenceSide::Front, id("front")),
+        (EvidenceSide::Back, id("back")),
+    ] {
+        propose_assertion(archive.root(), proposal(side, capture)).expect("associated capture");
+    }
 }

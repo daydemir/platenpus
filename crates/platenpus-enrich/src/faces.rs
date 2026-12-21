@@ -349,17 +349,7 @@ pub fn cluster_faces(
     for detection in detections {
         let normalized = normalize(detection, dimension)?;
         archive.require_item(&detection.logical_item_id)?;
-        archive.require_capture(&detection.evidence())?;
-        if let Some(geometry) = archive.geometry.get(&detection.logical_item_id)
-            && !geometry
-                .front_region
-                .as_ref()
-                .is_some_and(|front| front.capture.capture_id == detection.capture_id)
-        {
-            return Err(EnrichError::InvalidEvidenceCapture(
-                detection.capture_id.clone(),
-            ));
-        }
+        archive.require_capture(&detection.logical_item_id, &detection.evidence())?;
         let key = detection.key();
         let head = archive.heads.get(&key);
         if ordered

@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod enrich;
+mod export;
 
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_acquire::{
@@ -22,6 +23,7 @@ use platenpus_core::{
     ingest_file, init, repair_manifest, status, verify,
 };
 use platenpus_enrich::{EnrichError, EnrichErrorKind};
+use platenpus_export::{ExportError, ExportErrorKind};
 use serde::Serialize;
 use std::io::Write;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -38,6 +40,7 @@ enum ErrorKind {
     Acquire(AcquireErrorKind),
     Color(ColorErrorKind),
     Enrich(EnrichErrorKind),
+    Export(ExportErrorKind),
     Cli(CliErrorKind),
 }
 
@@ -154,6 +157,8 @@ enum Command {
     },
     #[command(about = "Enrich archive metadata offline", subcommand)]
     Enrich(enrich::EnrichCommand),
+    #[command(about = "Export rendered items and inspect receipts", subcommand)]
+    Export(export::ExportCommand),
     #[command(about = "Restore one item and seal a render revision")]
     Render {
         #[arg(long, value_parser = value_parser!(LogicalItemId))]
@@ -370,6 +375,8 @@ enum CliError {
     Color(#[from] ColorError),
     #[error(transparent)]
     Enrich(#[from] EnrichError),
+    #[error(transparent)]
+    Export(#[from] ExportError),
     #[error("verification failed with {0} issue(s)")]
     VerificationFailed(usize),
     #[error("{0}")]
@@ -434,6 +441,9 @@ impl CliError {
             }
             Self::Enrich(error) => {
                 ErrorOutput::new(ErrorKind::Enrich(error.kind()), error.to_string())
+            }
+            Self::Export(error) => {
+                ErrorOutput::new(ErrorKind::Export(error.kind()), error.to_string())
             }
             Self::VerificationFailed(_) => ErrorOutput::new(
                 ErrorKind::Cli(CliErrorKind::VerificationFailed),
@@ -572,6 +582,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             emit(&status(root)?)
         }
         Command::Enrich(command) => command.run(root),
+        Command::Export(command) => command.run(root),
         Command::Render {
             item_id,
             working_space,

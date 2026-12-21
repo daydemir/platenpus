@@ -442,7 +442,7 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
         (Gate.CLIPPY, ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
         (Gate.TESTS, ["cargo", "test", "--workspace"]),
     ]:
-        rc, out, err = run_cmd(cmd)
+        rc, out, err = run_cmd(cmd, timeout=1200 if g is Gate.TESTS else 300)
         gates[g.value] = {"ok": rc == 0, "rc": rc, "tail": (out + "\n" + err).strip()[-1800:]}
 
     if gates[Gate.TESTS.value]["ok"]:
@@ -478,6 +478,10 @@ def run_tier1_check(require_clean_tree: bool = False) -> dict:
     if stage >= Stage.ENRICHMENT:
         for g in (Gate.OFFLINE_ENRICHMENT, Gate.MODEL_LICENSES, Gate.NO_AUTO_CONFIRM):
             gates[g.value] = test_gate("platenpus-enrich", "enrichment", filter=g.value, exact=True)
+
+    if stage >= Stage.EXPORT:
+        for g in (Gate.LOST_ACK_IDEMPOTENT, Gate.FIELD_ACCOUNTING, Gate.XMP_ROUND_TRIP):
+            gates[g.value] = test_gate("platenpus-export", "export", filter=g.value, exact=True)
 
     for g in active_gates(stage):
         if g.value not in gates:

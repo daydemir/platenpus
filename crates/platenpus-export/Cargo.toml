@@ -1,0 +1,15 @@
+[package]
+name = "platenpus-export"
+description = "Portable photo metadata and durable export receipts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+platenpus-contracts.workspace = true
+platenpus-core.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true

@@ -763,18 +763,34 @@ pub fn capture_asset(root: &Path, capture_id: &RecordId) -> Result<CaptureAsset,
 }
 
 pub fn read_capture_plane(root: &Path, plane: &ChannelPlane) -> Result<Vec<u8>, CoreError> {
-    let path = fsx::archive_root(root).join(plane.path.as_str());
+    read_asset(root, fsx::AssetDir::Raw, &plane.path, &plane.sha256)
+}
 
-    if plane.path != fsx::AssetDir::Raw.relative_path(&plane.sha256)? {
+pub fn read_sidecar(
+    root: &Path,
+    directory: SidecarDir,
+    path: &RelativeAssetPath,
+    digest: &Sha256Digest,
+) -> Result<Vec<u8>, CoreError> {
+    read_asset(root, directory.asset_dir(), path, digest)
+}
+
+fn read_asset(
+    root: &Path,
+    directory: fsx::AssetDir,
+    path: &RelativeAssetPath,
+    digest: &Sha256Digest,
+) -> Result<Vec<u8>, CoreError> {
+    if path != &directory.relative_path(digest)? {
         return Err(CoreError::Contract(
-            platenpus_contracts::ContractError::InvalidRelativePath(plane.path.to_string()),
+            platenpus_contracts::ContractError::InvalidRelativePath(path.to_string()),
         ));
     }
     fsx::read_verified_bytes(
-        &path,
+        &fsx::archive_root(root).join(path.as_str()),
         &AssetDigestRef {
-            path: plane.path.clone(),
-            sha256: plane.sha256.clone(),
+            path: path.clone(),
+            sha256: digest.clone(),
         },
     )
 }
