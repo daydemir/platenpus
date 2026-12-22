@@ -4,8 +4,8 @@ use platenpus_contracts::{
 use platenpus_core::{LedgerEntry, LedgerRecord, status};
 use platenpus_fixtures::{
     Content, Fact, Print, assertion_record, digest_of, evaluation_record, export_record,
-    geometry_record, record_value, remove_asset, render_record, render_sheet, sandbox,
-    seal_into_root, tamper, write_png,
+    fill_gray_rect, geometry_record, record_value, remove_asset, render_record, render_sheet,
+    sandbox, seal_into_root, tamper, tilted_card, write_png,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -2768,14 +2768,6 @@ fn export_cli_exposes_apple_bridge_and_structured_core_errors() {
     assert_eq!(workspace.fails(&["export", "receipts"]), normal);
 }
 
-fn fill_pixel_rect(image: &mut image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, level: u8) {
-    for y in y0..y1 {
-        for x in x0..x1 {
-            image.put_pixel(x, y, image::Rgb([level, level, level]));
-        }
-    }
-}
-
 fn render_positive_print(workspace: &Workspace, item: &str) -> Value {
     workspace.value(&[
         "render",
@@ -2798,10 +2790,10 @@ fn notched_and_full_prints_export_exact_dimensions_and_edges() {
         let workspace = Workspace::new(&format!("pixel-edge-{label}"));
         workspace.init();
         let mut sheet = image::RgbImage::from_pixel(640, 480, image::Rgb([242, 242, 242]));
-        fill_pixel_rect(&mut sheet, 120, 165, 320, 315, 56);
-        fill_pixel_rect(&mut sheet, 120, 165, 122, 315, 15);
+        fill_gray_rect(&mut sheet, 120, 165, 320, 315, 56);
+        fill_gray_rect(&mut sheet, 120, 165, 122, 315, 15);
         if notched {
-            fill_pixel_rect(&mut sheet, 120, 165, 156, 225, 242);
+            fill_gray_rect(&mut sheet, 120, 165, 156, 225, 242);
         }
         let source = workspace.root.join("front.png");
         write_png(&source, &sheet);
@@ -2850,12 +2842,12 @@ fn confirmed_back_exports_full_size_without_zero_edges_and_resplit_revokes_confi
     let workspace = Workspace::new("back-pixel-edges");
     workspace.init();
     let mut front = image::RgbImage::from_pixel(640, 480, image::Rgb([242, 242, 242]));
-    fill_pixel_rect(&mut front, 120, 165, 320, 315, 56);
+    fill_gray_rect(&mut front, 120, 165, 320, 315, 56);
     let front_source = workspace.root.join("front.png");
     write_png(&front_source, &front);
     let mut back = image::RgbImage::from_pixel(640, 480, image::Rgb([242, 242, 242]));
-    fill_pixel_rect(&mut back, 320, 165, 520, 315, 180);
-    fill_pixel_rect(&mut back, 360, 200, 400, 240, 90);
+    fill_gray_rect(&mut back, 320, 165, 520, 315, 180);
+    fill_gray_rect(&mut back, 360, 200, 400, 240, 90);
     let back_source = workspace.root.join("back.png");
     write_png(&back_source, &back);
     workspace.value(&[
@@ -2974,28 +2966,6 @@ fn confirmed_back_exports_full_size_without_zero_edges_and_resplit_revokes_confi
     workspace.assert_ok();
 }
 
-fn tilted_card(cx: f64, cy: f64, angle_deg: f64) -> image::RgbImage {
-    let rad = angle_deg.to_radians();
-    let cos = rad.cos();
-    let sin = rad.sin();
-    image::RgbImage::from_fn(640, 480, |i, j| {
-        let dx = f64::from(i) + 0.5 - cx;
-        let dy = f64::from(j) + 0.5 - cy;
-        let lx = cos * dx + sin * dy;
-        let ly = -sin * dx + cos * dy;
-        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
-            if (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
-                20
-            } else {
-                53
-            }
-        } else {
-            242
-        };
-        image::Rgb([level, level, level])
-    })
-}
-
 #[test]
 fn tilted_mirrored_backs_export_without_synthetic_zeros_and_bounds_gate_works() {
     for (index, (cx, angle)) in [(230.0, 14.0), (230.0, -14.0), (121.0, 20.0)]
@@ -3005,9 +2975,9 @@ fn tilted_mirrored_backs_export_without_synthetic_zeros_and_bounds_gate_works() 
         let workspace = Workspace::new(&format!("tilted-mirrored-{index}"));
         workspace.init();
         let front_source = workspace.root.join("front.png");
-        write_png(&front_source, &tilted_card(cx, 233.0, angle));
+        write_png(&front_source, &tilted_card(cx, 233.0, angle, true));
         let back_source = workspace.root.join("back.png");
-        write_png(&back_source, &tilted_card(640.0 - cx, 233.0, -angle));
+        write_png(&back_source, &tilted_card(640.0 - cx, 233.0, -angle, true));
         workspace.value(&workspace.ingest_args(front_source.to_str().expect("front"), "cap_front"));
         workspace.value(&[
             "ingest",
@@ -3110,7 +3080,7 @@ fn tilted_mirrored_backs_export_without_synthetic_zeros_and_bounds_gate_works() 
     let workspace = Workspace::new("tilted-bounds-gate");
     workspace.init();
     let source = workspace.root.join("front.png");
-    write_png(&source, &tilted_card(120.0, 233.0, 20.0));
+    write_png(&source, &tilted_card(120.0, 233.0, 20.0, true));
     workspace.value(&workspace.ingest_args(source.to_str().expect("source"), "cap_front"));
     let split = workspace.value(&["split", "--capture-id", "cap_front"]);
     assert_eq!(split["regions"][0]["status"], "ambiguous");

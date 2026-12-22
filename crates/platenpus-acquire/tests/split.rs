@@ -10,7 +10,9 @@ use platenpus_core::{
     ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, entries, geometry_head, ingest_file,
     init, status, verify,
 };
-use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
+use platenpus_fixtures::{
+    Content, Print, fill_gray_rect, render_sheet, sandbox, tilted_card, write_png,
+};
 use serde_json::Value;
 
 fn four_rotated_prints() -> Vec<Print> {
@@ -729,14 +731,6 @@ fn solid_sheet(width: u32, height: u32, level: u8) -> image::RgbImage {
     image::RgbImage::from_pixel(width, height, image::Rgb([level, level, level]))
 }
 
-fn fill_rect(image: &mut image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, level: u8) {
-    for y in y0..y1 {
-        for x in x0..x1 {
-            image.put_pixel(x, y, image::Rgb([level, level, level]));
-        }
-    }
-}
-
 fn canonical_matrix_from_report(report: &platenpus_acquire::SplitReport) -> [f64; 9] {
     let record: ItemGeometryRecord =
         serde_json::from_str(report.receipts[0].record_raw().get()).expect("geometry");
@@ -757,8 +751,8 @@ fn apply_matrix(matrix: [f64; 9], point: [f64; 2]) -> [f64; 2] {
 #[test]
 fn axis_aligned_and_notched_prints_use_pixel_edge_obb_and_geometric_center() {
     let mut full = solid_sheet(640, 480, 242);
-    fill_rect(&mut full, 120, 165, 320, 315, 56);
-    fill_rect(&mut full, 120, 165, 122, 315, 15);
+    fill_gray_rect(&mut full, 120, 165, 320, 315, 56);
+    fill_gray_rect(&mut full, 120, 165, 122, 315, 15);
     let regions = detect_regions(&full, None, &SplitOptions::default()).expect("split");
     assert_eq!(regions.len(), 1);
     let region = &regions[0];
@@ -802,7 +796,7 @@ fn axis_aligned_and_notched_prints_use_pixel_edge_obb_and_geometric_center() {
     assert!((mapped[1] - 75.0).abs() < 1e-9);
 
     let mut notched = full.clone();
-    fill_rect(&mut notched, 120, 165, 156, 225, 242);
+    fill_gray_rect(&mut notched, 120, 165, 156, 225, 242);
     let regions = detect_regions(&notched, None, &SplitOptions::default()).expect("split");
     assert_eq!(regions.len(), 1);
     let region = &regions[0];
@@ -825,28 +819,6 @@ fn axis_aligned_and_notched_prints_use_pixel_edge_obb_and_geometric_center() {
     assert!((mapped[1] - 75.0).abs() < 1e-6);
 }
 
-fn tilted_card(cx: f64, cy: f64, angle_deg: f64) -> image::RgbImage {
-    let rad = angle_deg.to_radians();
-    let cos = rad.cos();
-    let sin = rad.sin();
-    image::RgbImage::from_fn(640, 480, |i, j| {
-        let dx = f64::from(i) + 0.5 - cx;
-        let dy = f64::from(j) + 0.5 - cy;
-        let lx = cos * dx + sin * dy;
-        let ly = -sin * dx + cos * dy;
-        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
-            if (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
-                20
-            } else {
-                53
-            }
-        } else {
-            242
-        };
-        image::Rgb([level, level, level])
-    })
-}
-
 #[test]
 fn out_of_bounds_tilted_obbs_are_ambiguous_while_in_bounds_controls_detect() {
     let producer = ProducerVersion::new("test/1").expect("producer");
@@ -854,7 +826,7 @@ fn out_of_bounds_tilted_obbs_are_ambiguous_while_in_bounds_controls_detect() {
         .into_iter()
         .enumerate()
     {
-        let sheet = tilted_card(cx, 233.0, angle);
+        let sheet = tilted_card(cx, 233.0, angle, true);
         let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
         assert_eq!(regions.len(), 1, "case {cx}/{angle}");
         assert_eq!(regions[0].status, SplitStatus::Ambiguous);
@@ -874,7 +846,7 @@ fn out_of_bounds_tilted_obbs_are_ambiguous_while_in_bounds_controls_detect() {
         assert_eq!(report.regions[0].status, SplitStatus::Ambiguous);
     }
     for (index, (cx, angle)) in [(100.0, 0.0), (121.0, 20.0)].into_iter().enumerate() {
-        let sheet = tilted_card(cx, 233.0, angle);
+        let sheet = tilted_card(cx, 233.0, angle, true);
         let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
         assert_eq!(regions.len(), 1, "case {cx}/{angle}");
         assert_eq!(regions[0].status, SplitStatus::Detected);
@@ -900,7 +872,7 @@ fn out_of_bounds_tilted_obbs_are_ambiguous_while_in_bounds_controls_detect() {
 #[test]
 fn edge_touching_zero_and_oblique_prints_keep_bounds_and_finite_unit_fill() {
     let mut touching = solid_sheet(400, 300, 242);
-    fill_rect(&mut touching, 0, 0, 150, 200, 56);
+    fill_gray_rect(&mut touching, 0, 0, 150, 200, 56);
     let regions = detect_regions(&touching, None, &SplitOptions::default()).expect("split");
     assert_eq!(regions.len(), 1);
     let region = &regions[0];

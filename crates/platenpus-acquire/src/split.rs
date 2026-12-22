@@ -564,7 +564,7 @@ pub(crate) fn unique_overlaps<'a>(
         .collect()
 }
 
-fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
+pub(crate) fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
     let bounds = |polygon: &[PointPx]| {
         polygon.iter().copied().map(<[f64; 2]>::from).fold(
             [

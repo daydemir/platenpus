@@ -9,7 +9,7 @@ use platenpus_contracts::{
 use platenpus_core::{
     IngestRequest, LedgerRecord, append, entries, geometry_head, ingest_file, init, status, verify,
 };
-use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
+use platenpus_fixtures::{Content, Print, render_sheet, sandbox, tilted_card, write_png};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -932,28 +932,6 @@ fn confirm_pair_approves_the_exact_geometry_and_rejects_stale_or_mismatched_requ
         }) if expected == head.revision && actual == next_revision
     ));
     assert!(verify(&root, None).expect("verify").ok);
-}
-
-fn tilted_card(cx: f64, cy: f64, angle_deg: f64, patch: bool) -> image::RgbImage {
-    let rad = angle_deg.to_radians();
-    let cos = rad.cos();
-    let sin = rad.sin();
-    image::RgbImage::from_fn(640, 480, |i, j| {
-        let dx = f64::from(i) + 0.5 - cx;
-        let dy = f64::from(j) + 0.5 - cy;
-        let lx = cos * dx + sin * dy;
-        let ly = -sin * dx + cos * dy;
-        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
-            if patch && (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
-                20
-            } else {
-                53
-            }
-        } else {
-            242
-        };
-        image::Rgb([level, level, level])
-    })
 }
 
 #[test]

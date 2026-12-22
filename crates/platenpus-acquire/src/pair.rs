@@ -12,8 +12,8 @@ use std::path::Path;
 
 use crate::error::{AcquireError, PairConfirmationFault, PairSideRole};
 use crate::split::{
-    AmbiguityReason, RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions,
-    unique_overlaps,
+    AmbiguityReason, RegionCandidate, SplitOptions, SplitStatus, bounding_box_iou, decode_rgb,
+    detect_regions, unique_overlaps,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,7 +242,7 @@ pub fn pair_captures(
                 } else if let Some((index, candidate)) =
                     back_regions.iter().enumerate().find(|(_, candidate)| {
                         candidate.status == SplitStatus::Ambiguous
-                            && polygons_overlap(&polygon, &candidate.polygon_px)
+                            && bounding_box_iou(&polygon, &candidate.polygon_px) > 0.0
                     })
                 {
                     back_association.status = BackStatus::Ambiguous;
@@ -550,23 +550,6 @@ fn orphan_record(
     };
     record.validate()?;
     Ok(record)
-}
-
-fn polygons_overlap(left: &[PointPx], right: &[PointPx]) -> bool {
-    let bounds = |polygon: &[PointPx]| {
-        polygon.iter().copied().map(<[f64; 2]>::from).fold(
-            [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
-            |[x0, y0, x1, y1], [x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-        )
-    };
-    let [ax0, ay0, ax1, ay1] = bounds(left);
-    let [bx0, by0, bx1, by1] = bounds(right);
-    ax1.min(bx1) > ax0.max(bx0) && ay1.min(by1) > ay0.max(by0)
 }
 
 fn confidence(cost: f64) -> Result<UnitInterval, AcquireError> {
