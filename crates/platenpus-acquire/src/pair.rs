@@ -12,7 +12,8 @@ use std::path::Path;
 
 use crate::error::{AcquireError, PairConfirmationFault, PairSideRole};
 use crate::split::{
-    RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions, unique_overlaps,
+    AmbiguityReason, RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions,
+    unique_overlaps,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,7 +223,39 @@ pub fn pair_captures(
                     .iter()
                     .map(|point| PointPx::try_from(project((*point).into())))
                     .collect::<Result<Vec<_>, _>>()?;
-                if is_blank(&back_image, &polygon, options) {
+                if !crate::split::polygon_within_bounds(
+                    &polygon,
+                    back_image.width(),
+                    back_image.height(),
+                ) {
+                    back_association.status = BackStatus::Ambiguous;
+                    back_association
+                        .candidate_alternatives
+                        .push(CandidateAlternative {
+                            capture_id: back_capture.capture_id.clone(),
+                            reason: NonBlankText::new(
+                                "projected front region extends outside back capture bounds",
+                            )?,
+                            back_region_index: None,
+                            polygon_px: Some(polygon),
+                        });
+                } else if let Some((index, candidate)) =
+                    back_regions.iter().enumerate().find(|(_, candidate)| {
+                        candidate.status == SplitStatus::Ambiguous
+                            && polygons_overlap(&polygon, &candidate.polygon_px)
+                    })
+                {
+                    back_association.status = BackStatus::Ambiguous;
+                    back_association.candidate_alternatives.push(CandidateAlternative {
+                        capture_id: back_capture.capture_id.clone(),
+                        reason: NonBlankText::new(format!(
+                            "ambiguous back region {index} ({}) overlaps projected front region",
+                            candidate.reason.map_or("ambiguous", AmbiguityReason::as_str)
+                        ))?,
+                        back_region_index: Some(index),
+                        polygon_px: Some(candidate.polygon_px.clone()),
+                    });
+                } else if is_blank(&back_image, &polygon, options) {
                     back_association.status = BackStatus::PairedBlank;
                     back_association.capture = Some(back_capture.clone());
                     back_association.polygon_px = Some(polygon);
@@ -517,6 +550,23 @@ fn orphan_record(
     };
     record.validate()?;
     Ok(record)
+}
+
+fn polygons_overlap(left: &[PointPx], right: &[PointPx]) -> bool {
+    let bounds = |polygon: &[PointPx]| {
+        polygon.iter().copied().map(<[f64; 2]>::from).fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |[x0, y0, x1, y1], [x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        )
+    };
+    let [ax0, ay0, ax1, ay1] = bounds(left);
+    let [bx0, by0, bx1, by1] = bounds(right);
+    ax1.min(bx1) > ax0.max(bx0) && ay1.min(by1) > ay0.max(by0)
 }
 
 fn confidence(cost: f64) -> Result<UnitInterval, AcquireError> {

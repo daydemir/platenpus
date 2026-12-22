@@ -108,12 +108,16 @@ impl<'a> BackMapping<'a> {
         for (x, y, pixel) in output.enumerate_pixels_mut() {
             let x = self.center[0] + f64::from(x) + 0.5 - f64::from(self.width) / 2.0;
             let y = self.center[1] + f64::from(y) + 0.5 - f64::from(self.height) / 2.0;
-            let sx = (self.cos * x - self.sin * y).floor();
-            let sy = (self.sin * x + self.cos * y).floor();
-            if sx >= 0.0
-                && sy >= 0.0
-                && self.contains(sx + 0.5, sy + 0.5)
-                && let Some(sample) = source.get_pixel_checked(sx as u32, sy as u32)
+            let (source_x, source_y) = (self.cos * x - self.sin * y, self.sin * x + self.cos * y);
+            if source_x.is_finite()
+                && source_y.is_finite()
+                && source_x >= 0.0
+                && source_y >= 0.0
+                && source_x < f64::from(source.width())
+                && source_y < f64::from(source.height())
+                && self.contains(source_x, source_y)
+                && let Some(sample) =
+                    source.get_pixel_checked(source_x.floor() as u32, source_y.floor() as u32)
             {
                 *pixel = *sample;
             }

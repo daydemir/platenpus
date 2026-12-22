@@ -1,5 +1,6 @@
 use platenpus_acquire::{
-    ConfirmPairRequest, SplitOptions, SplitStatus, confirm_pair, detect_regions, split_capture,
+    AmbiguityReason, ConfirmPairRequest, SplitOptions, SplitStatus, confirm_pair, detect_regions,
+    split_capture,
 };
 use platenpus_contracts::{
     BackAssociation, BackStatus, BatchId, ItemGeometryRecord, PhysicalSide, ProducerVersion,
@@ -822,6 +823,78 @@ fn axis_aligned_and_notched_prints_use_pixel_edge_obb_and_geometric_center() {
     let mapped = apply_matrix(canonical_matrix_from_report(&report), [220.0, 240.0]);
     assert!((mapped[0] - 100.0).abs() < 1e-6);
     assert!((mapped[1] - 75.0).abs() < 1e-6);
+}
+
+fn tilted_card(cx: f64, cy: f64, angle_deg: f64) -> image::RgbImage {
+    let rad = angle_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    image::RgbImage::from_fn(640, 480, |i, j| {
+        let dx = f64::from(i) + 0.5 - cx;
+        let dy = f64::from(j) + 0.5 - cy;
+        let lx = cos * dx + sin * dy;
+        let ly = -sin * dx + cos * dy;
+        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
+            if (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
+                20
+            } else {
+                53
+            }
+        } else {
+            242
+        };
+        image::Rgb([level, level, level])
+    })
+}
+
+#[test]
+fn out_of_bounds_tilted_obbs_are_ambiguous_while_in_bounds_controls_detect() {
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    for (index, (cx, angle)) in [(120.0, 20.0), (115.0, 14.0), (119.0, 20.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let sheet = tilted_card(cx, 233.0, angle);
+        let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+        assert_eq!(regions.len(), 1, "case {cx}/{angle}");
+        assert_eq!(regions[0].status, SplitStatus::Ambiguous);
+        assert_eq!(regions[0].reason, Some(AmbiguityReason::OutOfBounds));
+        assert_eq!(regions[0].polygon_px.len(), 4);
+        let (root, capture_id) = ingest_sheet(&format!("acquire-split-oob-{index}"), &sheet);
+        let report = split_capture(
+            &root,
+            &capture_id,
+            None,
+            &SplitOptions::default(),
+            &producer,
+        )
+        .expect("split");
+        assert!(report.receipts.is_empty());
+        assert_eq!(report.regions.len(), 1);
+        assert_eq!(report.regions[0].status, SplitStatus::Ambiguous);
+    }
+    for (index, (cx, angle)) in [(100.0, 0.0), (121.0, 20.0)].into_iter().enumerate() {
+        let sheet = tilted_card(cx, 233.0, angle);
+        let regions = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+        assert_eq!(regions.len(), 1, "case {cx}/{angle}");
+        assert_eq!(regions[0].status, SplitStatus::Detected);
+        assert_eq!(regions[0].reason, None);
+        assert_eq!(regions[0].polygon_px.len(), 4);
+        for point in &regions[0].polygon_px {
+            let [x, y] = <[f64; 2]>::from(*point);
+            assert!((0.0..=640.0).contains(&x) && (0.0..=480.0).contains(&y));
+        }
+        let (root, capture_id) = ingest_sheet(&format!("acquire-split-inb-{index}"), &sheet);
+        let report = split_capture(
+            &root,
+            &capture_id,
+            None,
+            &SplitOptions::default(),
+            &producer,
+        )
+        .expect("split");
+        assert_eq!(report.receipts.len(), 1);
+    }
 }
 
 #[test]

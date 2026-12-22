@@ -934,6 +934,65 @@ fn confirm_pair_approves_the_exact_geometry_and_rejects_stale_or_mismatched_requ
     assert!(verify(&root, None).expect("verify").ok);
 }
 
+fn tilted_card(cx: f64, cy: f64, angle_deg: f64, patch: bool) -> image::RgbImage {
+    let rad = angle_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    image::RgbImage::from_fn(640, 480, |i, j| {
+        let dx = f64::from(i) + 0.5 - cx;
+        let dy = f64::from(j) + 0.5 - cy;
+        let lx = cos * dx + sin * dy;
+        let ly = -sin * dx + cos * dy;
+        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
+            if patch && (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
+                20
+            } else {
+                53
+            }
+        } else {
+            242
+        };
+        image::Rgb([level, level, level])
+    })
+}
+
+#[test]
+fn unsafe_out_of_bounds_back_is_never_approved_as_paired_blank() {
+    let front = tilted_card(121.0, 233.0, 20.0, true);
+    let back = tilted_card(640.0 - 120.0, 233.0, -20.0, false);
+    let (root, report) = run_pair_images(
+        "acquire-pair-oob-back",
+        &front,
+        &back,
+        &PairOptions {
+            flip_model: FlipModel::SheetHorizontal,
+            ..PairOptions::default()
+        },
+    );
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let request = ConfirmPairRequest {
+        logical_item_id: item,
+        expected_geometry_revision: head.revision,
+        back_capture_id: RecordId::new("cap_back").expect("back"),
+        back_sha256: Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+        producer_version: ProducerVersion::new("test/2").expect("producer"),
+    };
+    assert!(matches!(
+        confirm_pair(&root, &request),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::NoPairedBack {
+                status: BackStatus::Ambiguous,
+            },
+        })
+    ));
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
 #[test]
 fn confirm_pair_preserves_paired_blank_status() {
     let front = [Print {

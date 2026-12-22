@@ -2973,3 +2973,155 @@ fn confirmed_back_exports_full_size_without_zero_edges_and_resplit_revokes_confi
     );
     workspace.assert_ok();
 }
+
+fn tilted_card(cx: f64, cy: f64, angle_deg: f64) -> image::RgbImage {
+    let rad = angle_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    image::RgbImage::from_fn(640, 480, |i, j| {
+        let dx = f64::from(i) + 0.5 - cx;
+        let dy = f64::from(j) + 0.5 - cy;
+        let lx = cos * dx + sin * dy;
+        let ly = -sin * dx + cos * dy;
+        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
+            if (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
+                20
+            } else {
+                53
+            }
+        } else {
+            242
+        };
+        image::Rgb([level, level, level])
+    })
+}
+
+#[test]
+fn tilted_mirrored_backs_export_without_synthetic_zeros_and_bounds_gate_works() {
+    for (index, (cx, angle)) in [(230.0, 14.0), (230.0, -14.0), (121.0, 20.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let workspace = Workspace::new(&format!("tilted-mirrored-{index}"));
+        workspace.init();
+        let front_source = workspace.root.join("front.png");
+        write_png(&front_source, &tilted_card(cx, 233.0, angle));
+        let back_source = workspace.root.join("back.png");
+        write_png(&back_source, &tilted_card(640.0 - cx, 233.0, -angle));
+        workspace.value(&workspace.ingest_args(front_source.to_str().expect("front"), "cap_front"));
+        workspace.value(&[
+            "ingest",
+            "--source",
+            back_source.to_str().expect("back"),
+            "--capture-id",
+            "cap_back",
+            "--batch-id",
+            "batch_it",
+            "--side",
+            "back",
+        ]);
+        let split = workspace.value(&["split", "--capture-id", "cap_front"]);
+        assert_eq!(split["receipts"].as_array().expect("receipts").len(), 1);
+        let item = split["receipts"][0]["record"]["logical_item_id"]
+            .as_str()
+            .expect("item")
+            .to_owned();
+        let paired = workspace.value(&[
+            "pair",
+            "--front",
+            "cap_front",
+            "--back",
+            "cap_back",
+            "--flip-model",
+            "sheet_horizontal",
+        ]);
+        assert_eq!(paired["assignments"][0]["status"], "paired_auto");
+        let geometry_revision = paired["receipts"][0]["record"]["revision"]
+            .as_u64()
+            .expect("geometry revision")
+            .to_string();
+        let back_sha = paired["receipts"][0]["record"]["back_association"]["capture"]["sha256"]
+            .as_str()
+            .expect("back sha")
+            .to_owned();
+        workspace.value(&[
+            "confirm-pair",
+            "--item-id",
+            &item,
+            "--geometry-revision",
+            &geometry_revision,
+            "--back-capture-id",
+            "cap_back",
+            "--back-sha256",
+            &back_sha,
+        ]);
+        render_positive_print(&workspace, &item);
+        let destination = workspace.root.join("delivered");
+        let exported = workspace.value(&[
+            "export",
+            "folder",
+            "--item-id",
+            &item,
+            "--dest",
+            destination.to_str().expect("destination"),
+            "--attempt-id",
+            "attempt_tilted",
+            "--side-selection",
+            "both_separate_assets",
+            "--back-handling",
+            "separate_linked_asset",
+        ]);
+        let front_name = exported["receipt"]["remote_id"]
+            .as_str()
+            .expect("front file");
+        let stem = std::path::Path::new(front_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("stem");
+        let front_image = image::open(destination.join(front_name))
+            .expect("front image")
+            .into_rgb8();
+        let back_image = image::open(destination.join(format!("{stem}_back.png")))
+            .expect("back image")
+            .into_rgb8();
+        assert_eq!(front_image.dimensions(), back_image.dimensions());
+        for pixel in back_image.pixels() {
+            assert!(
+                pixel.0.iter().all(|&channel| channel > 0),
+                "case {cx}/{angle} produced synthetic black pixel {pixel:?}"
+            );
+        }
+        let center = back_image
+            .get_pixel(back_image.width() / 2, back_image.height() / 2)
+            .0;
+        assert!(
+            center.iter().all(|&channel| channel <= 30),
+            "case {cx}/{angle} center not dark: {center:?}"
+        );
+        let interior = back_image
+            .get_pixel(back_image.width() / 2 + 40, back_image.height() / 2)
+            .0;
+        assert!(
+            interior.iter().all(|&channel| (45..=65).contains(&channel)),
+            "case {cx}/{angle} interior not card level: {interior:?}"
+        );
+    }
+
+    let workspace = Workspace::new("tilted-bounds-gate");
+    workspace.init();
+    let source = workspace.root.join("front.png");
+    write_png(&source, &tilted_card(120.0, 233.0, 20.0));
+    workspace.value(&workspace.ingest_args(source.to_str().expect("source"), "cap_front"));
+    let split = workspace.value(&["split", "--capture-id", "cap_front"]);
+    assert_eq!(split["regions"][0]["status"], "ambiguous");
+    assert_eq!(split["regions"][0]["reason"], "out_of_bounds");
+    assert_eq!(
+        split["regions"][0]["polygon_px"]
+            .as_array()
+            .expect("polygon")
+            .len(),
+        4
+    );
+    assert!(split["receipts"].as_array().expect("receipts").is_empty());
+    workspace.assert_ok();
+}
