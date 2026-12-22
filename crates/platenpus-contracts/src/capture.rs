@@ -31,6 +31,14 @@ impl PhysicalSide {
             Self::Unknown => "unknown",
         }
     }
+
+    pub const fn allows_front(self) -> bool {
+        !matches!(self, Self::Back | Self::DuplexBack)
+    }
+
+    pub const fn allows_back(self) -> bool {
+        !matches!(self, Self::Front | Self::DuplexFront | Self::FilmStrip)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -481,6 +489,21 @@ mod tests {
             transfer_function: None,
             channel_planes: vec![plane(PlaneRole::RawOriginal, ChannelOrder::Unknown, 2)],
             ..hardware()
+        }
+    }
+
+    #[test]
+    fn physical_sides_allow_only_compatible_pair_roles() {
+        for (side, front, back) in [
+            (PhysicalSide::Front, true, false),
+            (PhysicalSide::Back, false, true),
+            (PhysicalSide::DuplexFront, true, false),
+            (PhysicalSide::DuplexBack, false, true),
+            (PhysicalSide::FilmStrip, true, false),
+            (PhysicalSide::Unknown, true, true),
+        ] {
+            assert_eq!(side.allows_front(), front, "{side:?} front");
+            assert_eq!(side.allows_back(), back, "{side:?} back");
         }
     }
 

@@ -1405,9 +1405,10 @@ fn inspect_image_failure_is_structured_json() {
 fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
     let workspace = Workspace::new("acquire-cli");
     workspace.init();
-    let folder = sandbox("acquire-cli-folder");
+    let front_folder = sandbox("acquire-cli-front-folder");
+    let back_folder = sandbox("acquire-cli-back-folder");
     write_png(
-        &folder.join("a_front.png"),
+        &front_folder.join("a_front.png"),
         &render_sheet(
             600,
             450,
@@ -1420,7 +1421,7 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
         ),
     );
     write_png(
-        &folder.join("b_back.png"),
+        &back_folder.join("b_back.png"),
         &render_sheet(
             600,
             450,
@@ -1432,21 +1433,29 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
             }],
         ),
     );
-    let report = workspace.value(&[
+    let front_report = workspace.value(&[
         "ingest-folder",
         "--folder",
-        folder.to_str().expect("folder"),
+        front_folder.to_str().expect("folder"),
         "--batch-id",
         "batch_cli",
         "--side",
         "front",
     ]);
-    assert_eq!(report["ingested"].as_array().expect("ingested").len(), 2);
-    let front_id = report["ingested"][0]["record"]["id"]
+    let back_report = workspace.value(&[
+        "ingest-folder",
+        "--folder",
+        back_folder.to_str().expect("folder"),
+        "--batch-id",
+        "batch_cli",
+        "--side",
+        "back",
+    ]);
+    let front_id = front_report["ingested"][0]["record"]["id"]
         .as_str()
         .expect("front id")
         .to_owned();
-    let back_id = report["ingested"][1]["record"]["id"]
+    let back_id = back_report["ingested"][0]["record"]["id"]
         .as_str()
         .expect("back id")
         .to_owned();
@@ -1469,7 +1478,144 @@ fn ingest_folder_and_split_and_pair_round_trip_through_the_cli() {
     );
     assert_eq!(paired["assignments"][0]["status"], "paired_blank");
     workspace.assert_ok();
-    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&front_folder);
+    let _ = std::fs::remove_dir_all(&back_folder);
+}
+
+#[test]
+fn back_pair_confirmation_gates_export_and_requires_a_fresh_render() {
+    let workspace = Workspace::new("confirm-export");
+    workspace.init();
+    let front_source = workspace.root.join("front.png");
+    write_png(
+        &front_source,
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [180.0, 120.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 11.0 },
+            }],
+        ),
+    );
+    let back_source = workspace.root.join("back.png");
+    write_png(
+        &back_source,
+        &render_sheet(
+            400,
+            300,
+            &[Print {
+                center: [200.0, 150.0],
+                size: [180.0, 120.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            }],
+        ),
+    );
+    let front = workspace.value(&[
+        "ingest",
+        "--source",
+        front_source.to_str().expect("front"),
+        "--capture-id",
+        "cap_front",
+        "--batch-id",
+        "batch_pair",
+        "--side",
+        "front",
+    ]);
+    workspace.value(&[
+        "ingest",
+        "--source",
+        back_source.to_str().expect("back"),
+        "--capture-id",
+        "cap_back",
+        "--batch-id",
+        "batch_pair",
+        "--side",
+        "back",
+    ]);
+    let split = workspace.value(&["split", "--capture-id", "cap_front"]);
+    let item = split["receipts"][0]["record"]["logical_item_id"]
+        .as_str()
+        .expect("item")
+        .to_owned();
+    let paired = workspace.value(&[
+        "pair",
+        "--front",
+        "cap_front",
+        "--back",
+        "cap_back",
+        "--flip-model",
+        "duplex",
+    ]);
+    assert_eq!(paired["assignments"][0]["status"], "paired_auto");
+    let geometry_revision = paired["receipts"][0]["record"]["revision"]
+        .as_u64()
+        .expect("geometry revision")
+        .to_string();
+    let back_sha = paired["receipts"][0]["record"]["back_association"]["capture"]["sha256"]
+        .as_str()
+        .expect("back sha")
+        .to_owned();
+    assert_eq!(
+        front["record"]["physical_side"],
+        json!("front"),
+        "front capture keeps its side"
+    );
+    let render_args = [
+        "render",
+        "--item-id",
+        &item,
+        "--stock",
+        "print_reflective",
+        "--polarity",
+        "positive",
+        "--input-transfer",
+        "srgb",
+    ];
+    workspace.value(&render_args);
+    let destination = workspace.root.join("delivered");
+    let export_args = [
+        "export",
+        "folder",
+        "--item-id",
+        &item,
+        "--dest",
+        destination.to_str().expect("destination"),
+        "--attempt-id",
+        "attempt_back",
+        "--side-selection",
+        "both_separate_assets",
+        "--back-handling",
+        "separate_linked_asset",
+    ];
+    workspace.fails_with(&export_args, "unconfirmed_back_association");
+    let confirmed = workspace.value(&[
+        "confirm-pair",
+        "--item-id",
+        &item,
+        "--geometry-revision",
+        &geometry_revision,
+        "--back-capture-id",
+        "cap_back",
+        "--back-sha256",
+        &back_sha,
+    ]);
+    assert_eq!(confirmed["status"], "paired_confirmed");
+    assert_eq!(confirmed["review_state"], "confirmed");
+    assert_eq!(
+        confirmed["confirmed_revision"],
+        json!(geometry_revision.parse::<u64>().expect("revision") + 1)
+    );
+    workspace.fails_with(&export_args, "missing_render");
+    workspace.value(&render_args);
+    let exported = workspace.value(&export_args);
+    assert_eq!(exported["receipt"]["status"], "succeeded");
+    assert_eq!(workspace.value(&export_args), exported);
+    workspace.assert_ok();
+    let _ = std::fs::remove_dir_all(destination);
 }
 
 struct EsclFixture {

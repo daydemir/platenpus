@@ -1,8 +1,14 @@
-use platenpus_acquire::{PairOptions, PairReport, SplitOptions, pair_captures, split_capture};
-use platenpus_contracts::{
-    BackStatus, BatchId, FlipModel, PhysicalSide, ProducerVersion, RecordId,
+use platenpus_acquire::{
+    AcquireError, ConfirmPairRequest, PairConfirmationFault, PairOptions, PairReport, PairSideRole,
+    SplitOptions, confirm_pair, pair_captures, split_capture,
 };
-use platenpus_core::{IngestRequest, LedgerRecord, entries, ingest_file, init, status, verify};
+use platenpus_contracts::{
+    BackStatus, BatchId, FlipModel, ItemGeometryRecord, ItemKind, LogicalItemId, PhysicalSide,
+    ProducerVersion, RecordId, ReviewState, Revision, Sha256Digest,
+};
+use platenpus_core::{
+    IngestRequest, LedgerRecord, append, entries, geometry_head, ingest_file, init, status, verify,
+};
 use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -71,7 +77,14 @@ fn back_prints() -> Vec<Print> {
     ]
 }
 
-fn ingest(root: &std::path::Path, name: &str, capture_id: &RecordId, image: &image::RgbImage) {
+fn ingest_capture(
+    root: &std::path::Path,
+    name: &str,
+    capture_id: &RecordId,
+    side: PhysicalSide,
+    batch_id: &str,
+    image: &image::RgbImage,
+) {
     let source = root.join(name);
     write_png(&source, image);
     ingest_file(
@@ -81,12 +94,22 @@ fn ingest(root: &std::path::Path, name: &str, capture_id: &RecordId, image: &ima
             icc_profile: None,
             ir_plane: None,
             capture_id: capture_id.clone(),
-            batch_id: BatchId::new("batch_pair").expect("batch"),
-            side: PhysicalSide::Front,
+            batch_id: BatchId::new(batch_id).expect("batch"),
+            side,
             producer_version: ProducerVersion::new("test/1").expect("producer"),
         },
     )
     .expect("ingest");
+}
+
+fn ingest(
+    root: &std::path::Path,
+    name: &str,
+    capture_id: &RecordId,
+    side: PhysicalSide,
+    image: &image::RgbImage,
+) {
+    ingest_capture(root, name, capture_id, side, "batch_pair", image);
 }
 
 fn run_pair(
@@ -126,8 +149,14 @@ fn run_pair_images(
     let producer = ProducerVersion::new("test/1").expect("producer");
     let front_capture = RecordId::new("cap_front").expect("front");
     let back_capture = RecordId::new("cap_back").expect("back");
-    ingest(&root, "front.png", &front_capture, front);
-    ingest(&root, "back.png", &back_capture, back);
+    ingest(
+        &root,
+        "front.png",
+        &front_capture,
+        PhysicalSide::Front,
+        front,
+    );
+    ingest(&root, "back.png", &back_capture, PhysicalSide::Back, back);
     split_capture(
         &root,
         &front_capture,
@@ -330,7 +359,7 @@ fn equidistant_backs_are_ambiguous_and_list_detected_regions() {
 }
 
 #[test]
-fn far_apart_captures_leave_a_front_unmatched_and_preserve_the_orphan_back() {
+fn far_apart_captures_project_a_blank_and_preserve_the_orphan_back() {
     let front = [Print {
         center: [300.0, 250.0],
         size: [260.0, 200.0],
@@ -343,9 +372,9 @@ fn far_apart_captures_leave_a_front_unmatched_and_preserve_the_orphan_back() {
         angle_deg: 0.0,
         content: Content::Stripes { period: 10.0 },
     }];
-    let (root, report) = run_pair("acquire-pair-far", FlipModel::Manual, &front, &back);
+    let (root, report) = run_pair("acquire-pair-far", FlipModel::Duplex, &front, &back);
     assert_eq!(report.assignments.len(), 1);
-    assert_eq!(report.assignments[0].status, BackStatus::Unmatched);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedBlank);
     assert_eq!(report.orphan_backs, [0]);
     let orphan = receipt_record(&report, report.receipts.len() - 1);
     assert_eq!(orphan["item_kind"], "orphan_back");
@@ -364,12 +393,14 @@ fn pairing_without_front_geometry_fails_fast() {
         &root,
         "front.png",
         &front_capture,
+        PhysicalSide::Front,
         &render_sheet(1400, 1000, &front_prints()),
     );
     ingest(
         &root,
         "back.png",
         &back_capture,
+        PhysicalSide::Back,
         &render_sheet(1400, 1000, &back_prints()),
     );
     assert!(matches!(
@@ -576,7 +607,7 @@ fn re_pair_retires_orphan_heads_that_become_paired_and_can_orphan_again() {
         }],
     );
     let tight = PairOptions {
-        flip_model: FlipModel::Manual,
+        flip_model: FlipModel::SheetHorizontal,
         max_match_cost: NonNegativeFinite::new(0.001).expect("cost"),
         ..PairOptions::default()
     };
@@ -649,4 +680,456 @@ fn equidistant_fronts_contesting_one_back_are_both_ambiguous() {
     }
     assert_eq!(report.orphan_backs, vec![0]);
     assert!(platenpus_core::verify(&root, None).expect("verify").ok);
+}
+
+fn confirmation_request(
+    head: &ItemGeometryRecord,
+    producer: &ProducerVersion,
+) -> ConfirmPairRequest {
+    ConfirmPairRequest {
+        logical_item_id: head.logical_item_id.clone(),
+        expected_geometry_revision: head.revision,
+        back_capture_id: RecordId::new("cap_back").expect("back"),
+        back_sha256: head
+            .back_association
+            .capture
+            .as_ref()
+            .expect("paired back")
+            .sha256
+            .clone(),
+        producer_version: producer.clone(),
+    }
+}
+
+#[test]
+fn pair_captures_rejects_invalid_inputs_without_touching_the_ledger() {
+    let root = sandbox("acquire-pair-preflight");
+    init(&root).expect("init");
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let front_image = render_sheet(1400, 1000, &front_prints());
+    let back_image = render_sheet(1400, 1000, &back_prints());
+    let front = RecordId::new("cap_front").expect("front");
+    let back = RecordId::new("cap_back").expect("back");
+    let wrong_front = RecordId::new("cap_wrong_front").expect("wrong front");
+    let cross_back = RecordId::new("cap_cross_back").expect("cross back");
+    ingest(
+        &root,
+        "front.png",
+        &front,
+        PhysicalSide::Front,
+        &front_image,
+    );
+    ingest(&root, "back.png", &back, PhysicalSide::Back, &back_image);
+    ingest(
+        &root,
+        "wrong.png",
+        &wrong_front,
+        PhysicalSide::Front,
+        &front_image,
+    );
+    ingest_capture(
+        &root,
+        "cross.png",
+        &cross_back,
+        PhysicalSide::Back,
+        "batch_other",
+        &back_image,
+    );
+    let before = entries(&root).expect("entries").len();
+    let options = PairOptions::default();
+    let same = pair_captures(&root, &front, &front, &options, &producer).expect_err("self pair");
+    assert!(matches!(same, AcquireError::SameCapturePair { .. }));
+    for model in [FlipModel::None, FlipModel::Manual] {
+        let refused = pair_captures(
+            &root,
+            &front,
+            &back,
+            &PairOptions {
+                flip_model: model,
+                ..options.clone()
+            },
+            &producer,
+        )
+        .expect_err("unsupported flip model");
+        assert!(matches!(
+            refused,
+            AcquireError::UnsupportedFlipModel { flip_model } if flip_model == model
+        ));
+    }
+    let wrong_role =
+        pair_captures(&root, &back, &front, &options, &producer).expect_err("back as front");
+    assert!(matches!(
+        wrong_role,
+        AcquireError::InvalidPairSide {
+            role: PairSideRole::Front,
+            capture_id,
+            side: PhysicalSide::Back,
+        } if capture_id == back
+    ));
+    let wrong_side =
+        pair_captures(&root, &front, &wrong_front, &options, &producer).expect_err("front as back");
+    assert!(matches!(
+        wrong_side,
+        AcquireError::InvalidPairSide {
+            role: PairSideRole::Back,
+            capture_id,
+            side: PhysicalSide::Front,
+        } if capture_id == wrong_front
+    ));
+    let cross =
+        pair_captures(&root, &front, &cross_back, &options, &producer).expect_err("cross batch");
+    assert!(matches!(
+        cross,
+        AcquireError::CrossBatchPair {
+            front_capture_id,
+            back_capture_id,
+            ..
+        } if front_capture_id == front && back_capture_id == cross_back
+    ));
+    assert_eq!(entries(&root).expect("entries").len(), before);
+    split_capture(&root, &front, None, &SplitOptions::default(), &producer).expect("split");
+    let report = pair_captures(&root, &front, &back, &options, &producer).expect("valid pair");
+    assert_eq!(report.assignments.len(), 4);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn unknown_physical_sides_pair_as_suggested() {
+    let root = sandbox("acquire-pair-unknown");
+    init(&root).expect("init");
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let front = RecordId::new("cap_front").expect("front");
+    let back = RecordId::new("cap_back").expect("back");
+    ingest(
+        &root,
+        "front.png",
+        &front,
+        PhysicalSide::Unknown,
+        &render_sheet(1400, 1000, &front_prints()),
+    );
+    ingest(
+        &root,
+        "back.png",
+        &back,
+        PhysicalSide::Unknown,
+        &render_sheet(1400, 1000, &back_prints()),
+    );
+    split_capture(&root, &front, None, &SplitOptions::default(), &producer).expect("split");
+    let report =
+        pair_captures(&root, &front, &back, &PairOptions::default(), &producer).expect("pair");
+    assert_eq!(report.assignments.len(), 4);
+    for receipt in &report.receipts {
+        let record: Value = serde_json::from_str(receipt.record_raw().get()).expect("record");
+        assert_eq!(record["review_state"], "suggested");
+    }
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn confirm_pair_approves_the_exact_geometry_and_rejects_stale_or_mismatched_requests() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 9.0 },
+    }];
+    let (root, report) = run_pair("acquire-confirm", FlipModel::Duplex, &front, &back);
+    let producer = ProducerVersion::new("test/2").expect("producer");
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    assert_eq!(head.review_state, ReviewState::Suggested);
+    assert_eq!(head.back_association.status, BackStatus::PairedAuto);
+    let before = entries(&root).expect("entries").len();
+    let base = confirmation_request(&head, &producer);
+    let next_revision = Revision::new(head.revision.get() + 1).expect("revision");
+
+    let stale = ConfirmPairRequest {
+        expected_geometry_revision: next_revision,
+        ..base.clone()
+    };
+    assert!(matches!(
+        confirm_pair(&root, &stale),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::StaleGeometryRevision { expected, actual },
+        }) if expected == next_revision && actual == head.revision
+    ));
+    let wrong_capture = ConfirmPairRequest {
+        back_capture_id: RecordId::new("cap_other").expect("id"),
+        ..base.clone()
+    };
+    assert!(matches!(
+        confirm_pair(&root, &wrong_capture),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::BackCaptureMismatch { expected, actual },
+        }) if expected == RecordId::new("cap_other").expect("id")
+            && actual == RecordId::new("cap_back").expect("back")
+    ));
+    let wrong_digest = ConfirmPairRequest {
+        back_sha256: Sha256Digest::from_hex(&"0".repeat(64)).expect("digest"),
+        ..base.clone()
+    };
+    assert!(matches!(
+        confirm_pair(&root, &wrong_digest),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::BackDigestMismatch,
+        })
+    ));
+    let front_capture = head
+        .front_region
+        .as_ref()
+        .expect("front")
+        .capture
+        .capture_id
+        .clone();
+    let same = ConfirmPairRequest {
+        back_capture_id: front_capture.clone(),
+        ..base.clone()
+    };
+    assert!(matches!(
+        confirm_pair(&root, &same),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::SameCapture { capture_id },
+        }) if capture_id == front_capture
+    ));
+    let missing = ConfirmPairRequest {
+        logical_item_id: LogicalItemId::new("item_absent").expect("item"),
+        ..base.clone()
+    };
+    assert!(matches!(
+        confirm_pair(&root, &missing),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::MissingItem,
+        })
+    ));
+    assert_eq!(entries(&root).expect("entries").len(), before);
+
+    let confirmed = confirm_pair(&root, &base).expect("confirm");
+    assert_eq!(confirmed.previous_revision, head.revision);
+    assert_eq!(confirmed.confirmed_revision, next_revision);
+    assert_eq!(confirmed.status, BackStatus::PairedConfirmed);
+    assert_eq!(confirmed.review_state, ReviewState::Confirmed);
+    let record: Value = serde_json::from_str(confirmed.receipt.record_raw().get()).expect("record");
+    assert_eq!(record["review_state"], "confirmed");
+    assert_eq!(record["back_association"]["status"], "paired_confirmed");
+    assert_eq!(record["supersedes"], head.id.as_str());
+    let latest = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    assert_eq!(latest.revision, next_revision);
+    assert_eq!(latest.review_state, ReviewState::Confirmed);
+    assert!(matches!(
+        confirm_pair(&root, &base),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::StaleGeometryRevision { expected, actual },
+        }) if expected == head.revision && actual == next_revision
+    ));
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn confirm_pair_preserves_paired_blank_status() {
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Blank,
+    }];
+    let (root, report) = run_pair("acquire-confirm-blank", FlipModel::Duplex, &front, &back);
+    assert_eq!(report.assignments[0].status, BackStatus::PairedBlank);
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let request = confirmation_request(&head, &ProducerVersion::new("test/2").expect("producer"));
+    let confirmed = confirm_pair(&root, &request).expect("confirm blank");
+    assert_eq!(confirmed.status, BackStatus::PairedBlank);
+    assert_eq!(confirmed.review_state, ReviewState::Confirmed);
+    let latest = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    assert_eq!(latest.back_association.status, BackStatus::PairedBlank);
+    assert_eq!(latest.review_state, ReviewState::Confirmed);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn confirm_pair_rejects_ambiguous_unmatched_and_non_front_items() {
+    let root = sandbox("acquire-confirm-ambiguous");
+    init(&root).expect("init");
+    let producer = ProducerVersion::new("test/2").expect("producer");
+    let front_capture = RecordId::new("cap_front").expect("front");
+    let back_capture = RecordId::new("cap_back").expect("back");
+    let front = render_sheet(
+        1400,
+        1000,
+        &[Print {
+            center: [600.0, 700.0],
+            size: [200.0, 140.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let back = render_sheet(
+        1400,
+        1000,
+        &[
+            Print {
+                center: [250.0, 180.0],
+                size: [300.0, 220.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 11.0 },
+            },
+            Print {
+                center: [500.0, 330.0],
+                size: [300.0, 220.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 7.0 },
+            },
+            Print {
+                center: [450.0, 700.0],
+                size: [200.0, 140.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            },
+            Print {
+                center: [750.0, 700.0],
+                size: [200.0, 140.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            },
+        ],
+    );
+    ingest(
+        &root,
+        "front.png",
+        &front_capture,
+        PhysicalSide::Front,
+        &front,
+    );
+    ingest(&root, "back.png", &back_capture, PhysicalSide::Back, &back);
+    split_capture(
+        &root,
+        &front_capture,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    let report = pair_captures(
+        &root,
+        &front_capture,
+        &back_capture,
+        &PairOptions::default(),
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let ambiguous = ConfirmPairRequest {
+        logical_item_id: item,
+        expected_geometry_revision: head.revision,
+        back_capture_id: back_capture.clone(),
+        back_sha256: Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+        producer_version: producer.clone(),
+    };
+    assert!(matches!(
+        confirm_pair(&root, &ambiguous),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::NoPairedBack {
+                status: BackStatus::Ambiguous,
+            },
+        })
+    ));
+    let orphan = platenpus_core::geometry_heads(&root, &back_capture)
+        .expect("heads")
+        .into_iter()
+        .find(|geometry| geometry.item_kind == ItemKind::OrphanBack)
+        .expect("orphan");
+    let non_front = ConfirmPairRequest {
+        logical_item_id: orphan.logical_item_id.clone(),
+        expected_geometry_revision: orphan.revision,
+        back_capture_id: back_capture,
+        back_sha256: ambiguous.back_sha256.clone(),
+        producer_version: producer.clone(),
+    };
+    assert!(matches!(
+        confirm_pair(&root, &non_front),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::NotFrontItem,
+        })
+    ));
+
+    let front = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 10.0 },
+    }];
+    let back = [Print {
+        center: [300.0, 250.0],
+        size: [260.0, 200.0],
+        angle_deg: 0.0,
+        content: Content::Stripes { period: 9.0 },
+    }];
+    let (root, report) = run_pair(
+        "acquire-confirm-unmatched",
+        FlipModel::Duplex,
+        &front,
+        &back,
+    );
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let next = Revision::new(head.revision.get() + 1).expect("revision");
+    let mut unmatched = head.clone();
+    unmatched.revision = next;
+    unmatched.id =
+        RecordId::new(format!("{}-r{}", unmatched.logical_item_id, next.get())).expect("id");
+    unmatched.supersedes = Some(head.id.clone());
+    unmatched.back_association.status = BackStatus::Unmatched;
+    unmatched.back_association.capture = None;
+    unmatched.back_association.polygon_px = None;
+    unmatched.back_association.rotation_deg = None;
+    unmatched.back_association.pair_confidence = None;
+    append(&root, LedgerRecord::Geometry(Box::new(unmatched)), &[]).expect("unmatched geometry");
+    let request = ConfirmPairRequest {
+        logical_item_id: item,
+        expected_geometry_revision: next,
+        back_capture_id: RecordId::new("cap_back").expect("back"),
+        back_sha256: head
+            .back_association
+            .capture
+            .as_ref()
+            .expect("back")
+            .sha256
+            .clone(),
+        producer_version: producer,
+    };
+    assert!(matches!(
+        confirm_pair(&root, &request),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::NoPairedBack {
+                status: BackStatus::Unmatched,
+            },
+        })
+    ));
+    assert!(verify(&root, None).expect("verify").ok);
 }

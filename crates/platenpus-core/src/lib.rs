@@ -16,8 +16,8 @@ pub use ledger::{ArchiveManifest, LedgerEntry, LedgerRecord};
 pub use store::{
     ArchiveSummary, Attachment, AttachmentSource, CaptureAsset, HardwareIngestRequest,
     HardwareIrPlane, IngestRequest, LedgerRepair, RepairReceipt, SealedReceipt, SidecarDir, append,
-    append_batch, archived_digests, capture_asset, entries, geometry_heads, ingest_file,
-    ingest_hardware_capture, init, read_capture_plane, read_sidecar, records, repair_manifest,
-    status, verify,
+    append_batch, archived_digests, capture_asset, entries, geometry_head, geometry_heads,
+    ingest_file, ingest_hardware_capture, init, read_capture_plane, read_sidecar, records,
+    repair_manifest, status, verify,
 };
 pub use verify::{ArchiveIssue, IssueKind, VerificationIssue, VerificationReport};

@@ -1,6 +1,14 @@
-use platenpus_acquire::{SplitOptions, SplitStatus, detect_regions, split_capture};
-use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
-use platenpus_core::{IngestRequest, entries, ingest_file, init, status, verify};
+use platenpus_acquire::{
+    ConfirmPairRequest, SplitOptions, SplitStatus, confirm_pair, detect_regions, split_capture,
+};
+use platenpus_contracts::{
+    BackAssociation, BackStatus, BatchId, ItemGeometryRecord, PhysicalSide, ProducerVersion,
+    RecordId, ReviewState, Revision, Sha256Digest,
+};
+use platenpus_core::{
+    ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, entries, geometry_head, ingest_file,
+    init, status, verify,
+};
 use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
 use serde_json::Value;
 
@@ -483,6 +491,194 @@ fn re_split_keeps_back_associations_on_spatially_matching_prints() {
     assert_eq!(matched.back_association, paired.back_association);
     assert_eq!(matched.supersedes, Some(paired.id));
     assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn re_split_demotes_confirmed_back_to_auto_suggested() {
+    let sheet = render_sheet(
+        600,
+        400,
+        &[Print {
+            center: [300.0, 200.0],
+            size: [200.0, 150.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let (root, capture_id) = ingest_sheet("acquire-resplit-confirmed", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let first = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    let item = first.receipts[0].record_raw().get();
+    let item = serde_json::from_str::<ItemGeometryRecord>(item)
+        .expect("geometry")
+        .logical_item_id;
+    let back_id = RecordId::new("cap_back").expect("back");
+    let source = root.join("back.png");
+    write_png(
+        &source,
+        &render_sheet(
+            600,
+            400,
+            &[Print {
+                center: [300.0, 200.0],
+                size: [200.0, 150.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            }],
+        ),
+    );
+    ingest_file(
+        &root,
+        IngestRequest {
+            source_path: source,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: back_id.clone(),
+            batch_id: BatchId::new("batch_split").expect("batch"),
+            side: PhysicalSide::Back,
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("back ingest");
+    let pairing = platenpus_acquire::pair_captures(
+        &root,
+        &capture_id,
+        &back_id,
+        &platenpus_acquire::PairOptions::default(),
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(pairing.assignments[0].status, BackStatus::PairedAuto);
+    let paired = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let confirmed = confirm_pair(
+        &root,
+        &ConfirmPairRequest {
+            logical_item_id: item.clone(),
+            expected_geometry_revision: paired.revision,
+            back_capture_id: back_id,
+            back_sha256: paired
+                .back_association
+                .capture
+                .as_ref()
+                .expect("back")
+                .sha256
+                .clone(),
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("confirm");
+    assert_eq!(confirmed.status, BackStatus::PairedConfirmed);
+    let second = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("resplit");
+    assert_eq!(second.receipts.len(), 1);
+    let geometry: ItemGeometryRecord =
+        serde_json::from_str(second.receipts[0].record_raw().get()).expect("geometry");
+    assert_eq!(geometry.logical_item_id, item);
+    assert_eq!(geometry.review_state, ReviewState::Suggested);
+    assert_eq!(geometry.back_association.status, BackStatus::PairedAuto);
+    assert!(geometry.back_association.capture.is_some());
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+fn seal_geometry(root: &std::path::Path, record: ItemGeometryRecord) -> LedgerEntry {
+    let current = entries(root).expect("entries");
+    let previous = current.last().map(|entry| entry.entry_sha256().clone());
+    let entry =
+        LedgerEntry::seal(previous, LedgerRecord::Geometry(Box::new(record))).expect("seal");
+    let hashes: Vec<Sha256Digest> = current
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .chain(std::iter::once(entry.entry_sha256().clone()))
+        .collect();
+    let path = root.join("archive/ledger.jsonl");
+    let mut ledger = std::fs::read(&path).expect("ledger");
+    ledger.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
+    ledger.push(b'\n');
+    std::fs::write(&path, ledger).expect("ledger");
+    std::fs::write(
+        root.join("archive/manifest.json"),
+        serde_json::to_vec(&ArchiveManifest::from_hashes(&hashes)).expect("manifest"),
+    )
+    .expect("manifest");
+    entry
+}
+
+#[test]
+fn re_split_clears_legacy_self_paired_back_associations() {
+    let sheet = render_sheet(
+        600,
+        400,
+        &[Print {
+            center: [300.0, 200.0],
+            size: [200.0, 150.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let (root, capture_id) = ingest_sheet("acquire-resplit-legacy-self-pair", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let first = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    assert_eq!(first.receipts.len(), 1);
+    let original: ItemGeometryRecord =
+        serde_json::from_str(first.receipts[0].record_raw().get()).expect("geometry");
+    let mut legacy = original.clone();
+    legacy.revision = Revision::new(2).expect("revision");
+    legacy.id = RecordId::new(format!("{}-r2", original.logical_item_id)).expect("id");
+    legacy.supersedes = Some(original.id.clone());
+    legacy.back_association.status = BackStatus::PairedBlank;
+    legacy.back_association.capture = original
+        .front_region
+        .as_ref()
+        .map(|region| region.capture.clone());
+    legacy.review_state = ReviewState::Confirmed;
+    assert!(legacy.is_self_paired());
+    assert_eq!(legacy.validate(), Ok(()));
+    let legacy_entry = seal_geometry(&root, legacy.clone());
+    let before = entries(&root).expect("entries");
+    assert!(verify(&root, None).expect("verify legacy").ok);
+
+    let second = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("resplit");
+    assert_eq!(second.receipts.len(), 1);
+    let geometry: ItemGeometryRecord =
+        serde_json::from_str(second.receipts[0].record_raw().get()).expect("geometry");
+    assert_eq!(geometry.revision.get(), 3);
+    assert_eq!(geometry.supersedes, Some(legacy.id.clone()));
+    assert_eq!(geometry.back_association, BackAssociation::none_captured());
+    assert_eq!(geometry.review_state, ReviewState::Suggested);
+    let after = entries(&root).expect("entries");
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert!(after.iter().any(|entry| entry == &legacy_entry));
+    assert!(verify(&root, None).expect("verify resplit").ok);
 }
 
 #[test]
