@@ -363,8 +363,9 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
     let polygon = obb
         .corners
         .iter()
-        .filter_map(|corner| PointPx::try_from([corner.0, corner.1]).ok())
-        .collect::<Vec<_>>();
+        .map(|corner| PointPx::try_from([corner.0, corner.1]))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
     let (rotation_deg, swapped) = normalize_rotation(obb.angle_deg);
     let (obb_width, obb_height) = match swapped {
         true => (obb.height, obb.width),
@@ -464,10 +465,18 @@ fn min_area_rect(hull: &[(f64, f64)]) -> Option<Obb> {
             min_normal = min_normal.min(normal_projection);
             max_normal = max_normal.max(normal_projection);
         }
-        let width = max_axis - min_axis;
-        let height = max_normal - min_normal;
-        let area = width * height;
-        if best.as_ref().is_none_or(|(best_area, _)| area < *best_area) {
+        let center_area = (max_axis - min_axis) * (max_normal - min_normal);
+        if best
+            .as_ref()
+            .is_none_or(|(best_area, _)| center_area < *best_area)
+        {
+            let half_support = 0.5 * (axis.0.abs() + axis.1.abs());
+            min_axis -= half_support;
+            max_axis += half_support;
+            min_normal -= half_support;
+            max_normal += half_support;
+            let width = max_axis - min_axis;
+            let height = max_normal - min_normal;
             let corner = |axis_value: f64, normal_value: f64| {
                 (
                     axis_value * axis.0 + normal_value * normal.0,
@@ -475,7 +484,7 @@ fn min_area_rect(hull: &[(f64, f64)]) -> Option<Obb> {
                 )
             };
             best = Some((
-                area,
+                center_area,
                 Obb {
                     corners: [
                         corner(min_axis, min_normal),
@@ -565,7 +574,7 @@ fn geometry_record(
     let output_dimensions =
         OutputDimensions::new(region.obb_dimensions_px[0], region.obb_dimensions_px[1])?;
     let matrix = canonical_matrix(
-        region.centroid,
+        obb_center(&region.polygon_px)?,
         region.rotation_deg,
         region.obb_dimensions_px,
     )?;
@@ -592,6 +601,21 @@ fn geometry_record(
     };
     record.validate()?;
     Ok(record)
+}
+
+fn obb_center(polygon: &[PointPx]) -> Result<[f64; 2], AcquireError> {
+    let [first, _, opposite, _] = polygon else {
+        return Err(platenpus_contracts::ContractError::FieldValueMismatch(
+            platenpus_contracts::Field::PolygonPx,
+        )
+        .into());
+    };
+    let first = <[f64; 2]>::from(*first);
+    let opposite = <[f64; 2]>::from(*opposite);
+    Ok([
+        (first[0] + opposite[0]) / 2.0,
+        (first[1] + opposite[1]) / 2.0,
+    ])
 }
 
 pub(crate) fn canonical_matrix(

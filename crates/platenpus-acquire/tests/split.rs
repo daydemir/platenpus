@@ -723,3 +723,138 @@ fn ambiguous_regions_do_not_leave_sequence_index_gaps() {
         serde_json::from_str(report.receipts[0].record_raw().get()).expect("geometry");
     assert_eq!(record.sequence_index, 0);
 }
+
+fn solid_sheet(width: u32, height: u32, level: u8) -> image::RgbImage {
+    image::RgbImage::from_pixel(width, height, image::Rgb([level, level, level]))
+}
+
+fn fill_rect(image: &mut image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, level: u8) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            image.put_pixel(x, y, image::Rgb([level, level, level]));
+        }
+    }
+}
+
+fn canonical_matrix_from_report(report: &platenpus_acquire::SplitReport) -> [f64; 9] {
+    let record: ItemGeometryRecord =
+        serde_json::from_str(report.receipts[0].record_raw().get()).expect("geometry");
+    record
+        .front_region
+        .expect("front region")
+        .source_to_canonical_3x3
+        .into()
+}
+
+fn apply_matrix(matrix: [f64; 9], point: [f64; 2]) -> [f64; 2] {
+    [
+        matrix[0] * point[0] + matrix[1] * point[1] + matrix[2],
+        matrix[3] * point[0] + matrix[4] * point[1] + matrix[5],
+    ]
+}
+
+#[test]
+fn axis_aligned_and_notched_prints_use_pixel_edge_obb_and_geometric_center() {
+    let mut full = solid_sheet(640, 480, 242);
+    fill_rect(&mut full, 120, 165, 320, 315, 56);
+    fill_rect(&mut full, 120, 165, 122, 315, 15);
+    let regions = detect_regions(&full, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.status, SplitStatus::Detected);
+    assert_eq!(region.obb_dimensions_px, [200, 150]);
+    assert!(region.fill_ratio.is_finite());
+    assert!((region.fill_ratio - 1.0).abs() < 1e-12);
+    let mut corners = region
+        .polygon_px
+        .iter()
+        .map(|point| {
+            let [x, y] = <[f64; 2]>::from(*point);
+            (x, y)
+        })
+        .collect::<Vec<_>>();
+    corners.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.total_cmp(&right.1))
+    });
+    assert_eq!(
+        corners,
+        vec![
+            (120.0, 165.0),
+            (120.0, 315.0),
+            (320.0, 165.0),
+            (320.0, 315.0),
+        ]
+    );
+    let (root, capture_id) = ingest_sheet("acquire-split-pixel-edge-full", &full);
+    let report = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &ProducerVersion::new("test/1").expect("producer"),
+    )
+    .expect("split");
+    let mapped = apply_matrix(canonical_matrix_from_report(&report), [220.0, 240.0]);
+    assert!((mapped[0] - 100.0).abs() < 1e-9);
+    assert!((mapped[1] - 75.0).abs() < 1e-9);
+
+    let mut notched = full.clone();
+    fill_rect(&mut notched, 120, 165, 156, 225, 242);
+    let regions = detect_regions(&notched, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.status, SplitStatus::Detected);
+    assert_eq!(region.obb_dimensions_px, [200, 150]);
+    assert!(region.fill_ratio.is_finite());
+    assert!(region.fill_ratio > 0.0 && region.fill_ratio <= 1.0);
+    assert!(region.centroid[0] > 225.0 && region.centroid[1] > 242.0);
+    let (root, capture_id) = ingest_sheet("acquire-split-pixel-edge-notched", &notched);
+    let report = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &ProducerVersion::new("test/1").expect("producer"),
+    )
+    .expect("split");
+    let mapped = apply_matrix(canonical_matrix_from_report(&report), [220.0, 240.0]);
+    assert!((mapped[0] - 100.0).abs() < 1e-6);
+    assert!((mapped[1] - 75.0).abs() < 1e-6);
+}
+
+#[test]
+fn edge_touching_zero_and_oblique_prints_keep_bounds_and_finite_unit_fill() {
+    let mut touching = solid_sheet(400, 300, 242);
+    fill_rect(&mut touching, 0, 0, 150, 200, 56);
+    let regions = detect_regions(&touching, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.status, SplitStatus::Detected);
+    assert_eq!(region.obb_dimensions_px, [150, 200]);
+    assert_eq!(region.polygon_px.len(), 4);
+    for point in &region.polygon_px {
+        let [x, y] = <[f64; 2]>::from(*point);
+        assert!((0.0..=400.0).contains(&x) && (0.0..=300.0).contains(&y));
+    }
+    assert!(region.fill_ratio.is_finite() && region.fill_ratio <= 1.0);
+
+    let oblique = render_sheet(
+        640,
+        480,
+        &[Print {
+            center: [320.0, 240.0],
+            size: [200.0, 150.0],
+            angle_deg: 14.0,
+            content: Content::Tone { level: 56.0 },
+        }],
+    );
+    let regions = detect_regions(&oblique, None, &SplitOptions::default()).expect("split");
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.polygon_px.len(), 4);
+    assert!(region.fill_ratio.is_finite());
+    assert!(region.fill_ratio > 0.0 && region.fill_ratio <= 1.0);
+    assert!((region.rotation_deg - 14.0).abs() < 2.0);
+}
