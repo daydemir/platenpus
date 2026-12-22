@@ -76,6 +76,7 @@ pub enum AcquireErrorKind {
     UnsupportedRequest,
     MissingGeometry,
     FlatFieldMismatch,
+    SplitCutRejected,
     SameCapturePair,
     UnsupportedFlipModel,
     InvalidPairSide,
@@ -137,6 +138,24 @@ pub enum PairConfirmationFault {
     BackDigestMismatch,
     #[error("front and back cannot share the capture {capture_id}")]
     SameCapture { capture_id: RecordId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SplitCutFault {
+    #[error("cut position {position} is outside 1..{extent}")]
+    OutOfRange { position: u32, extent: u32 },
+    #[error("cut line has no foreground pixels adjacent across it")]
+    NoAdjacentForeground,
+    #[error("cut affected {count} components; expected exactly two")]
+    AffectedCount { count: usize },
+    #[error("cut component was filtered out")]
+    ComponentFiltered,
+    #[error("cut component is ambiguous")]
+    ComponentAmbiguous,
+    #[error("cut components do not share a straight axis-aligned common edge")]
+    CommonEdge,
+    #[error("cut component overlaps another candidate")]
+    Overlap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -217,6 +236,11 @@ pub enum AcquireError {
     FlatFieldMismatch {
         capture: [u32; 2],
         reference: [u32; 2],
+    },
+    #[error("split cut rejected: {fault}")]
+    SplitCutRejected {
+        #[from]
+        fault: SplitCutFault,
     },
     #[error(
         "front and back capture are the same capture {capture_id}; supply two distinct captures from one flip batch"
@@ -304,6 +328,7 @@ impl AcquireError {
             Self::OddDuplexPageCount { .. } => AcquireErrorKind::OddDuplexPageCount,
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
+            Self::SplitCutRejected { .. } => AcquireErrorKind::SplitCutRejected,
             Self::SameCapturePair { .. } => AcquireErrorKind::SameCapturePair,
             Self::UnsupportedFlipModel { .. } => AcquireErrorKind::UnsupportedFlipModel,
             Self::InvalidPairSide { .. } => AcquireErrorKind::InvalidPairSide,

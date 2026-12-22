@@ -699,6 +699,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 min_component_area_px,
                 min_fill_ratio,
                 min_border_contrast,
+                cut: None,
             },
             &producer_version()?,
         )?),

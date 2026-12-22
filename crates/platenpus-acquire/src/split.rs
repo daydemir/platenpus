@@ -10,7 +10,33 @@ use platenpus_core::{
 use serde::Serialize;
 use std::path::Path;
 
-use crate::error::AcquireError;
+use crate::error::{AcquireError, SplitCutFault};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitCut {
+    Vertical(u32),
+    Horizontal(u32),
+}
+
+impl SplitCut {
+    fn position_extent(self, width: usize, height: usize) -> (u32, u32) {
+        match self {
+            Self::Vertical(position) => (position, width as u32),
+            Self::Horizontal(position) => (position, height as u32),
+        }
+    }
+
+    fn blocks(self, x: usize, y: usize, nx: usize, ny: usize) -> bool {
+        match self {
+            Self::Vertical(position) => {
+                y == ny && (x < position as usize) != (nx < position as usize)
+            }
+            Self::Horizontal(position) => {
+                x == nx && (y < position as usize) != (ny < position as usize)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitOptions {
@@ -18,6 +44,7 @@ pub struct SplitOptions {
     pub min_component_area_px: u32,
     pub min_fill_ratio: UnitInterval,
     pub min_border_contrast: NonNegativeFinite,
+    pub cut: Option<SplitCut>,
 }
 
 impl SplitOptions {
@@ -26,6 +53,7 @@ impl SplitOptions {
         min_component_area_px: 400,
         min_fill_ratio: UnitInterval::ratio::<78, 100>(),
         min_border_contrast: NonNegativeFinite::ratio::<12, 1>(),
+        cut: None,
     };
 }
 
@@ -60,6 +88,10 @@ pub enum SplitStatus {
     Ambiguous,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RegionCandidate {
     pub status: SplitStatus,
@@ -70,6 +102,8 @@ pub struct RegionCandidate {
     pub area_px: f64,
     pub fill_ratio: f64,
     pub obb_dimensions_px: [u32; 2],
+    #[serde(skip_serializing_if = "is_false")]
+    pub from_cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -177,6 +211,12 @@ pub fn detect_regions(
     if width == 0 || height == 0 {
         return Err(AcquireError::EmptyImage);
     }
+    if let Some(cut) = options.cut {
+        let (position, extent) = cut.position_extent(width, height);
+        if position == 0 || position >= extent {
+            return Err(SplitCutFault::OutOfRange { position, extent }.into());
+        }
+    }
     let border = border_median(image);
     let mut distance = Vec::with_capacity(width * height);
     let mut mask = Vec::with_capacity(width * height);
@@ -193,7 +233,7 @@ pub fn detect_regions(
         }
     }
     fill_interior_holes(&mut mask, width, height);
-    Ok(components(&mask, &distance, width, height, options))
+    components(&mask, &distance, width, height, options)
 }
 
 fn fill_interior_holes(mask: &mut [bool], width: usize, height: usize) {
@@ -277,6 +317,7 @@ struct Component {
     sum_y: f64,
     boundary: Vec<(f64, f64)>,
     boundary_distance: f64,
+    from_cut: bool,
 }
 
 fn components(
@@ -285,23 +326,26 @@ fn components(
     width: usize,
     height: usize,
     options: &SplitOptions,
-) -> Vec<RegionCandidate> {
-    let mut labels = vec![u32::MAX; width * height];
-    let mut found: Vec<Component> = Vec::new();
+) -> Result<Vec<RegionCandidate>, AcquireError> {
+    let cut = options.cut;
+    let mut visited = vec![false; width * height];
     let mut stack: Vec<usize> = Vec::new();
+    let mut regions = Vec::new();
+    let mut cut_regions = Vec::new();
+    let mut affected = 0usize;
     for start in 0..mask.len() {
-        if !mask[start] || labels[start] != u32::MAX {
+        if !mask[start] || visited[start] {
             continue;
         }
-        let label = found.len() as u32;
         let mut component = Component {
             area: 0,
             sum_x: 0.0,
             sum_y: 0.0,
             boundary: Vec::new(),
             boundary_distance: 0.0,
+            from_cut: false,
         };
-        labels[start] = label;
+        visited[start] = true;
         stack.push(start);
         while let Some(index) = stack.pop() {
             let x = index % width;
@@ -313,16 +357,27 @@ fn components(
             for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
                 let nx = x as i64 + dx;
                 let ny = y as i64 + dy;
-                let inside = nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height;
-                match inside && mask[ny as usize * width + nx as usize] {
-                    true => {
-                        let neighbor = ny as usize * width + nx as usize;
-                        if labels[neighbor] == u32::MAX {
-                            labels[neighbor] = label;
-                            stack.push(neighbor);
-                        }
-                    }
-                    false => boundary = true,
+                if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
+                    boundary = true;
+                    continue;
+                }
+                let nx = nx as usize;
+                let ny = ny as usize;
+                let neighbor = ny * width + nx;
+                if !mask[neighbor] {
+                    boundary = true;
+                    continue;
+                }
+                if let Some(cut) = cut
+                    && cut.blocks(x, y, nx, ny)
+                {
+                    boundary = true;
+                    component.from_cut = true;
+                    continue;
+                }
+                if !visited[neighbor] {
+                    visited[neighbor] = true;
+                    stack.push(neighbor);
                 }
             }
             if boundary {
@@ -330,14 +385,49 @@ fn components(
                 component.boundary_distance += distance[index];
             }
         }
-        if component.area >= options.min_component_area_px {
-            found.push(component);
+        if component.from_cut {
+            affected += 1;
+        }
+        if component.area < options.min_component_area_px {
+            continue;
+        }
+        let from_cut = component.from_cut;
+        if let Some(region) = candidate(component, width, height, options) {
+            if from_cut {
+                cut_regions.push(regions.len());
+            }
+            regions.push(region);
         }
     }
-    found
-        .into_iter()
-        .filter_map(|component| candidate(component, width, height, options))
-        .collect()
+    if cut.is_some() {
+        if affected == 0 {
+            return Err(SplitCutFault::NoAdjacentForeground.into());
+        }
+        if affected != 2 {
+            return Err(SplitCutFault::AffectedCount { count: affected }.into());
+        }
+        let [first, second] = cut_regions.as_slice() else {
+            return Err(SplitCutFault::ComponentFiltered.into());
+        };
+        if regions[*first].status != SplitStatus::Detected
+            || regions[*second].status != SplitStatus::Detected
+        {
+            return Err(SplitCutFault::ComponentAmbiguous.into());
+        }
+        if regions[*first].rotation_deg != 0.0 || regions[*second].rotation_deg != 0.0 {
+            return Err(SplitCutFault::CommonEdge.into());
+        }
+        for index in [*first, *second] {
+            let overlaps = regions.iter().enumerate().any(|(other, region)| {
+                other != index
+                    && bounding_box_iou(&regions[index].polygon_px, &region.polygon_px) > 0.0
+            });
+            if overlaps {
+                return Err(SplitCutFault::Overlap.into());
+            }
+        }
+    }
+    Ok(regions)
 }
 
 pub(crate) fn polygon_within_bounds(polygon: &[PointPx], width: u32, height: u32) -> bool {
@@ -409,6 +499,7 @@ fn candidate(
             obb_width.round().max(1.0) as u32,
             obb_height.round().max(1.0) as u32,
         ],
+        from_cut: component.from_cut,
     })
 }
 

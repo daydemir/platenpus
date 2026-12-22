@@ -1,6 +1,6 @@
 use platenpus_acquire::{
-    AmbiguityReason, ConfirmPairRequest, SplitOptions, SplitStatus, confirm_pair, detect_regions,
-    split_capture,
+    AcquireError, AcquireErrorKind, AmbiguityReason, ConfirmPairRequest, ErrorKind, SplitCut,
+    SplitCutFault, SplitOptions, SplitStatus, confirm_pair, detect_regions, split_capture,
 };
 use platenpus_contracts::{
     BackAssociation, BackStatus, BatchId, ItemGeometryRecord, PhysicalSide, ProducerVersion,
@@ -902,4 +902,282 @@ fn edge_touching_zero_and_oblique_prints_keep_bounds_and_finite_unit_fill() {
     assert!(region.fill_ratio.is_finite());
     assert!(region.fill_ratio > 0.0 && region.fill_ratio <= 1.0);
     assert!((region.rotation_deg - 14.0).abs() < 2.0);
+}
+
+fn with_cut(cut: SplitCut) -> SplitOptions {
+    SplitOptions {
+        cut: Some(cut),
+        ..SplitOptions::default()
+    }
+}
+
+fn cut_sheet(width: u32, height: u32, rects: &[(u32, u32, u32, u32)]) -> image::RgbImage {
+    let mut sheet = solid_sheet(width, height, 242);
+    for &(x0, y0, x1, y1) in rects {
+        fill_gray_rect(&mut sheet, x0, y0, x1, y1, 56);
+    }
+    sheet
+}
+
+fn assert_cut_regions(
+    sheet: &image::RgbImage,
+    cut: SplitCut,
+    expected: [([f64; 2], f64, [u32; 2]); 2],
+) -> Vec<platenpus_acquire::RegionCandidate> {
+    let regions = detect_regions(sheet, None, &with_cut(cut)).expect("split");
+    assert_eq!(regions.len(), 2);
+    assert!(
+        regions
+            .iter()
+            .all(|region| region.from_cut && region.status == SplitStatus::Detected)
+    );
+    for (region, (centroid, area, dimensions)) in regions.iter().zip(expected) {
+        assert_eq!(region.centroid, centroid);
+        assert_eq!(region.area_px, area);
+        assert_eq!(region.obb_dimensions_px, dimensions);
+    }
+    regions
+}
+
+fn cut_fault_with(image: &image::RgbImage, options: &SplitOptions) -> SplitCutFault {
+    let error = detect_regions(image, None, options).expect_err("cut rejected");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Acquire(AcquireErrorKind::SplitCutRejected)
+    );
+    match error {
+        AcquireError::SplitCutRejected { fault } => fault,
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+fn cut_fault(image: &image::RgbImage, cut: SplitCut) -> SplitCutFault {
+    cut_fault_with(image, &with_cut(cut))
+}
+
+#[test]
+fn explicit_vertical_cut_splits_two_touching_prints() {
+    let sheet = cut_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 430, 300)]);
+    let uncut = detect_regions(&sheet, None, &SplitOptions::default()).expect("split");
+    assert_eq!(uncut.len(), 1);
+    assert_eq!(uncut[0].status, SplitStatus::Detected);
+    assert!(!uncut[0].from_cut);
+
+    let regions = assert_cut_regions(
+        &sheet,
+        SplitCut::Vertical(250),
+        [
+            ([175.0, 200.0], 150.0 * 200.0, [150, 200]),
+            ([340.0, 200.0], 180.0 * 200.0, [180, 200]),
+        ],
+    );
+    let value = serde_json::to_value(&regions[0]).expect("json");
+    assert_eq!(value["from_cut"], true);
+}
+
+#[test]
+fn explicit_horizontal_cut_splits_two_touching_prints() {
+    let sheet = cut_sheet(600, 500, &[(100, 80, 400, 220), (100, 220, 400, 400)]);
+    assert_cut_regions(
+        &sheet,
+        SplitCut::Horizontal(220),
+        [
+            ([250.0, 150.0], 300.0 * 140.0, [300, 140]),
+            ([250.0, 310.0], 300.0 * 180.0, [300, 180]),
+        ],
+    );
+}
+
+#[test]
+fn cuts_accept_offset_touching_edges_on_both_axes() {
+    let vertical = cut_sheet(600, 400, &[(80, 60, 240, 260), (240, 140, 420, 340)]);
+    assert_cut_regions(
+        &vertical,
+        SplitCut::Vertical(240),
+        [
+            ([160.0, 160.0], 160.0 * 200.0, [160, 200]),
+            ([330.0, 240.0], 180.0 * 200.0, [180, 200]),
+        ],
+    );
+    let horizontal = cut_sheet(500, 500, &[(80, 60, 260, 240), (160, 240, 380, 420)]);
+    assert_cut_regions(
+        &horizontal,
+        SplitCut::Horizontal(240),
+        [
+            ([170.0, 150.0], 180.0 * 180.0, [180, 180]),
+            ([270.0, 330.0], 220.0 * 180.0, [220, 180]),
+        ],
+    );
+}
+
+#[test]
+fn cuts_accept_prints_flush_with_image_edges_on_both_axes() {
+    let vertical = cut_sheet(500, 400, &[(0, 100, 200, 300), (200, 100, 360, 300)]);
+    assert_cut_regions(
+        &vertical,
+        SplitCut::Vertical(200),
+        [
+            ([100.0, 200.0], 200.0 * 200.0, [200, 200]),
+            ([280.0, 200.0], 160.0 * 200.0, [160, 200]),
+        ],
+    );
+    let horizontal = cut_sheet(400, 500, &[(100, 0, 300, 200), (100, 200, 300, 360)]);
+    assert_cut_regions(
+        &horizontal,
+        SplitCut::Horizontal(200),
+        [
+            ([200.0, 100.0], 200.0 * 200.0, [200, 200]),
+            ([200.0, 280.0], 200.0 * 160.0, [200, 160]),
+        ],
+    );
+}
+
+#[test]
+fn cut_marks_only_affected_regions_and_omits_false_from_cut() {
+    let sheet = cut_sheet(
+        900,
+        500,
+        &[
+            (100, 100, 250, 300),
+            (250, 100, 420, 300),
+            (600, 150, 800, 350),
+        ],
+    );
+    let regions = detect_regions(&sheet, None, &with_cut(SplitCut::Vertical(250))).expect("split");
+    assert_eq!(regions.len(), 3);
+    assert_eq!(regions.iter().filter(|region| region.from_cut).count(), 2);
+    let sibling = regions
+        .iter()
+        .find(|region| !region.from_cut)
+        .expect("sibling");
+    assert_eq!(sibling.status, SplitStatus::Detected);
+    assert_eq!(sibling.centroid, [700.0, 250.0]);
+    let value = serde_json::to_value(sibling).expect("json");
+    assert!(value.get("from_cut").is_none());
+}
+
+#[test]
+fn cut_positions_outside_the_image_are_rejected_with_typed_kind() {
+    let sheet = solid_sheet(600, 400, 242);
+    for (cut, position, extent) in [
+        (SplitCut::Vertical(0), 0, 600),
+        (SplitCut::Vertical(600), 600, 600),
+        (SplitCut::Horizontal(0), 0, 400),
+        (SplitCut::Horizontal(400), 400, 400),
+    ] {
+        assert_eq!(
+            cut_fault(&sheet, cut),
+            SplitCutFault::OutOfRange { position, extent },
+            "{cut:?}"
+        );
+    }
+}
+
+#[test]
+fn cut_without_foreground_adjacent_across_the_line_is_rejected() {
+    let sheet = cut_sheet(500, 300, &[(100, 80, 250, 220)]);
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(250)),
+        SplitCutFault::NoAdjacentForeground
+    );
+}
+
+#[test]
+fn cut_that_splits_more_than_two_components_is_rejected() {
+    let sheet = cut_sheet(
+        700,
+        500,
+        &[
+            (80, 80, 220, 220),
+            (220, 80, 360, 220),
+            (150, 320, 330, 420),
+        ],
+    );
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(220)),
+        SplitCutFault::AffectedCount { count: 4 }
+    );
+}
+
+#[test]
+fn cut_counts_specks_before_component_filtering() {
+    let mut sheet = cut_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 430, 300)]);
+    sheet.put_pixel(249, 50, image::Rgb([56, 56, 56]));
+    sheet.put_pixel(250, 50, image::Rgb([56, 56, 56]));
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(250)),
+        SplitCutFault::AffectedCount { count: 4 }
+    );
+}
+
+#[test]
+fn cut_rejects_filtered_affected_component() {
+    let sheet = cut_sheet(500, 400, &[(100, 100, 260, 300), (260, 150, 270, 170)]);
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(260)),
+        SplitCutFault::ComponentFiltered
+    );
+}
+
+#[test]
+fn cut_rejects_ambiguous_affected_component() {
+    let mut sheet = solid_sheet(500, 400, 242);
+    fill_gray_rect(&mut sheet, 100, 100, 250, 300, 56);
+    fill_gray_rect(&mut sheet, 250, 100, 400, 300, 231);
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(250)),
+        SplitCutFault::ComponentAmbiguous
+    );
+}
+
+#[test]
+fn cut_rejects_non_axis_aligned_common_edge() {
+    let sheet = render_sheet(
+        900,
+        600,
+        &[Print {
+            center: [450.0, 300.0],
+            size: [400.0, 100.0],
+            angle_deg: 30.0,
+            content: Content::Blank,
+        }],
+    );
+    let options = SplitOptions {
+        cut: Some(SplitCut::Vertical(450)),
+        min_fill_ratio: platenpus_contracts::UnitInterval::ratio::<1, 10>(),
+        ..SplitOptions::default()
+    };
+    assert_eq!(cut_fault_with(&sheet, &options), SplitCutFault::CommonEdge);
+}
+
+#[test]
+fn cut_rejects_affected_crop_overlapping_another_candidate() {
+    let sheet = render_sheet(
+        500,
+        400,
+        &[
+            Print {
+                center: [150.0, 150.0],
+                size: [100.0, 100.0],
+                angle_deg: 0.0,
+                content: Content::Blank,
+            },
+            Print {
+                center: [250.0, 150.0],
+                size: [100.0, 100.0],
+                angle_deg: 0.0,
+                content: Content::Blank,
+            },
+            Print {
+                center: [90.0, 90.0],
+                size: [80.0, 16.0],
+                angle_deg: -45.0,
+                content: Content::Blank,
+            },
+        ],
+    );
+    assert_eq!(
+        cut_fault(&sheet, SplitCut::Vertical(200)),
+        SplitCutFault::Overlap
+    );
 }
