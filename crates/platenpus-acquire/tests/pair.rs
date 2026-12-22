@@ -9,7 +9,7 @@ use platenpus_contracts::{
 use platenpus_core::{
     IngestRequest, LedgerRecord, append, entries, geometry_head, ingest_file, init, status, verify,
 };
-use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
+use platenpus_fixtures::{Content, Print, render_sheet, sandbox, tilted_card, write_png};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -930,6 +930,43 @@ fn confirm_pair_approves_the_exact_geometry_and_rejects_stale_or_mismatched_requ
         Err(AcquireError::PairConfirmationRejected {
             fault: PairConfirmationFault::StaleGeometryRevision { expected, actual },
         }) if expected == head.revision && actual == next_revision
+    ));
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn unsafe_out_of_bounds_back_is_never_approved_as_paired_blank() {
+    let front = tilted_card(121.0, 233.0, 20.0, true);
+    let back = tilted_card(640.0 - 120.0, 233.0, -20.0, false);
+    let (root, report) = run_pair_images(
+        "acquire-pair-oob-back",
+        &front,
+        &back,
+        &PairOptions {
+            flip_model: FlipModel::SheetHorizontal,
+            ..PairOptions::default()
+        },
+    );
+    assert_eq!(report.assignments.len(), 1);
+    assert_eq!(report.assignments[0].status, BackStatus::Ambiguous);
+    let item = report.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let request = ConfirmPairRequest {
+        logical_item_id: item,
+        expected_geometry_revision: head.revision,
+        back_capture_id: RecordId::new("cap_back").expect("back"),
+        back_sha256: Sha256Digest::from_hex(&"1".repeat(64)).expect("digest"),
+        producer_version: ProducerVersion::new("test/2").expect("producer"),
+    };
+    assert!(matches!(
+        confirm_pair(&root, &request),
+        Err(AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::NoPairedBack {
+                status: BackStatus::Ambiguous,
+            },
+        })
     ));
     assert!(verify(&root, None).expect("verify").ok);
 }

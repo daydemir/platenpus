@@ -1592,6 +1592,43 @@ fn back_secondary_and_both_separate_assets_crop_their_own_region() {
     fixture.assert_clean();
 }
 
+#[test]
+fn back_projection_masks_outside_nonrectangular_polygon_and_keeps_tilted_interior() {
+    let color = image::Rgb([180, 120, 60]);
+    let scan = image::RgbImage::from_pixel(32, 32, color);
+    let back = platenpus_fixtures::encode_png(&scan);
+    let fixture = Fixture::with_back(&back);
+    fixture.add_item(
+        "item",
+        1,
+        &back,
+        json!([[16, 4], [28, 16], [16, 28], [4, 16]]),
+        None,
+        [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    );
+    let directory = fixture.root.join("exported");
+    let mut request = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: directory.clone(),
+    });
+    request.side_selection = SideSelection::BothSeparateAssets;
+    let receipt = export_item(&fixture.root, request)
+        .expect("diamond back")
+        .receipt;
+    let asset = receipt.remote_id.expect("exported asset");
+    let path = back_path(
+        &directory,
+        asset.as_str(),
+        SideSelection::BothSeparateAssets,
+    );
+    let pixels = image::open(&path).expect("back image").into_rgb8();
+    assert_eq!(pixels.dimensions(), (24, 24));
+    for corner in [(0, 0), (23, 0), (0, 23), (23, 23)] {
+        assert_eq!(*pixels.get_pixel(corner.0, corner.1), image::Rgb([0, 0, 0]));
+    }
+    assert_eq!(*pixels.get_pixel(12, 12), color);
+    fixture.assert_clean();
+}
+
 fn back_path(directory: &Path, file: &str, sides: SideSelection) -> PathBuf {
     if sides == SideSelection::BackSecondary {
         return directory.join(file);

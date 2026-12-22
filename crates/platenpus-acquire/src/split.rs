@@ -40,6 +40,7 @@ impl Default for SplitOptions {
 pub enum AmbiguityReason {
     TouchingOrOverlapping,
     LowBorderContrast,
+    OutOfBounds,
 }
 
 impl AmbiguityReason {
@@ -47,6 +48,7 @@ impl AmbiguityReason {
         match self {
             Self::TouchingOrOverlapping => "touching_or_overlapping",
             Self::LowBorderContrast => "low_border_contrast",
+            Self::OutOfBounds => "out_of_bounds",
         }
     }
 }
@@ -334,11 +336,26 @@ fn components(
     }
     found
         .into_iter()
-        .filter_map(|component| candidate(component, options))
+        .filter_map(|component| candidate(component, width, height, options))
         .collect()
 }
 
-fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandidate> {
+pub(crate) fn polygon_within_bounds(polygon: &[PointPx], width: u32, height: u32) -> bool {
+    polygon.iter().all(|point| {
+        let [x, y]: [f64; 2] = (*point).into();
+        x.is_finite()
+            && y.is_finite()
+            && (0.0..=f64::from(width)).contains(&x)
+            && (0.0..=f64::from(height)).contains(&y)
+    })
+}
+
+fn candidate(
+    component: Component,
+    width: usize,
+    height: usize,
+    options: &SplitOptions,
+) -> Option<RegionCandidate> {
     let boundary_count = component.boundary.len() as f64;
     let hull = convex_hull(component.boundary);
     let obb = min_area_rect(&hull)?;
@@ -352,19 +369,23 @@ fn candidate(component: Component, options: &SplitOptions) -> Option<RegionCandi
         true => component.boundary_distance / boundary_count,
         false => 0.0,
     };
-    let reason = match (
-        fill_ratio < options.min_fill_ratio.get(),
-        contrast < options.min_border_contrast.get(),
-    ) {
-        (true, _) => Some(AmbiguityReason::TouchingOrOverlapping),
-        (false, true) => Some(AmbiguityReason::LowBorderContrast),
-        (false, false) => None,
-    };
     let polygon = obb
         .corners
         .iter()
-        .filter_map(|corner| PointPx::try_from([corner.0, corner.1]).ok())
-        .collect::<Vec<_>>();
+        .map(|corner| PointPx::try_from([corner.0, corner.1]))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let out_of_bounds = !polygon_within_bounds(&polygon, width as u32, height as u32);
+    let reason = match (
+        out_of_bounds,
+        fill_ratio < options.min_fill_ratio.get(),
+        contrast < options.min_border_contrast.get(),
+    ) {
+        (true, _, _) => Some(AmbiguityReason::OutOfBounds),
+        (false, true, _) => Some(AmbiguityReason::TouchingOrOverlapping),
+        (false, false, true) => Some(AmbiguityReason::LowBorderContrast),
+        (false, false, false) => None,
+    };
     let (rotation_deg, swapped) = normalize_rotation(obb.angle_deg);
     let (obb_width, obb_height) = match swapped {
         true => (obb.height, obb.width),
@@ -464,10 +485,18 @@ fn min_area_rect(hull: &[(f64, f64)]) -> Option<Obb> {
             min_normal = min_normal.min(normal_projection);
             max_normal = max_normal.max(normal_projection);
         }
-        let width = max_axis - min_axis;
-        let height = max_normal - min_normal;
-        let area = width * height;
-        if best.as_ref().is_none_or(|(best_area, _)| area < *best_area) {
+        let center_area = (max_axis - min_axis) * (max_normal - min_normal);
+        if best
+            .as_ref()
+            .is_none_or(|(best_area, _)| center_area < *best_area)
+        {
+            let half_support = 0.5 * (axis.0.abs() + axis.1.abs());
+            min_axis -= half_support;
+            max_axis += half_support;
+            min_normal -= half_support;
+            max_normal += half_support;
+            let width = max_axis - min_axis;
+            let height = max_normal - min_normal;
             let corner = |axis_value: f64, normal_value: f64| {
                 (
                     axis_value * axis.0 + normal_value * normal.0,
@@ -475,7 +504,7 @@ fn min_area_rect(hull: &[(f64, f64)]) -> Option<Obb> {
                 )
             };
             best = Some((
-                area,
+                center_area,
                 Obb {
                     corners: [
                         corner(min_axis, min_normal),
@@ -535,7 +564,7 @@ pub(crate) fn unique_overlaps<'a>(
         .collect()
 }
 
-fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
+pub(crate) fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
     let bounds = |polygon: &[PointPx]| {
         polygon.iter().copied().map(<[f64; 2]>::from).fold(
             [
@@ -565,7 +594,7 @@ fn geometry_record(
     let output_dimensions =
         OutputDimensions::new(region.obb_dimensions_px[0], region.obb_dimensions_px[1])?;
     let matrix = canonical_matrix(
-        region.centroid,
+        obb_center(&region.polygon_px)?,
         region.rotation_deg,
         region.obb_dimensions_px,
     )?;
@@ -592,6 +621,21 @@ fn geometry_record(
     };
     record.validate()?;
     Ok(record)
+}
+
+fn obb_center(polygon: &[PointPx]) -> Result<[f64; 2], AcquireError> {
+    let [first, _, opposite, _] = polygon else {
+        return Err(platenpus_contracts::ContractError::FieldValueMismatch(
+            platenpus_contracts::Field::PolygonPx,
+        )
+        .into());
+    };
+    let first = <[f64; 2]>::from(*first);
+    let opposite = <[f64; 2]>::from(*opposite);
+    Ok([
+        (first[0] + opposite[0]) / 2.0,
+        (first[1] + opposite[1]) / 2.0,
+    ])
 }
 
 pub(crate) fn canonical_matrix(

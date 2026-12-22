@@ -652,6 +652,36 @@ fn local_point(print: &Print, point: [f64; 2]) -> [f64; 2] {
     [dx * cos + dy * sin, -dx * sin + dy * cos]
 }
 
+pub fn fill_gray_rect(image: &mut image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, level: u8) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            image.put_pixel(x, y, image::Rgb([level, level, level]));
+        }
+    }
+}
+
+pub fn tilted_card(cx: f64, cy: f64, angle_deg: f64, patch: bool) -> image::RgbImage {
+    let print = Print {
+        center: [cx, cy],
+        size: [200.0, 150.0],
+        angle_deg,
+        content: Content::Blank,
+    };
+    image::RgbImage::from_fn(640, 480, |i, j| {
+        let [lx, ly] = local_point(&print, [f64::from(i) + 0.5, f64::from(j) + 0.5]);
+        let level = if (-100.0..100.0).contains(&lx) && (-75.0..75.0).contains(&ly) {
+            if patch && (-20.0..20.0).contains(&lx) && (-10.0..10.0).contains(&ly) {
+                20
+            } else {
+                53
+            }
+        } else {
+            242
+        };
+        image::Rgb([level, level, level])
+    })
+}
+
 pub fn encode_png(image: &image::RgbImage) -> Vec<u8> {
     let dynamic = image::DynamicImage::ImageRgb8(image.clone());
     let mut buffer = std::io::Cursor::new(Vec::new());
