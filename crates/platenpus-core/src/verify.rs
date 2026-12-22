@@ -49,6 +49,8 @@ pub enum IssueKind {
         capture_id: RecordId,
         side: PhysicalSide,
     },
+    #[error("capture {capture_id} cannot be paired with itself")]
+    SelfPairedCapture { capture_id: RecordId },
     #[error("dangling geometry revision: {}", revision.get())]
     DanglingGeometryRevision { revision: Revision },
     #[error("dangling superseded geometry: {previous}")]

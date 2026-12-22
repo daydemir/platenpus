@@ -128,11 +128,15 @@ pub fn split_capture(
             producer_version,
         )?;
         if let Some(previous) = previous {
-            let mut association = previous.back_association.clone();
-            if association.status == BackStatus::PairedConfirmed {
-                association.status = BackStatus::PairedAuto;
+            if previous.is_self_paired() {
+                record.back_association = BackAssociation::none_captured();
+            } else {
+                let mut association = previous.back_association.clone();
+                if association.status == BackStatus::PairedConfirmed {
+                    association.status = BackStatus::PairedAuto;
+                }
+                record.back_association = association;
             }
-            record.back_association = association;
             record = crate::supersede_geometry(record, previous)?;
         }
         records.push(LedgerRecord::Geometry(Box::new(record)));

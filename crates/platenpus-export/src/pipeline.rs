@@ -4,11 +4,12 @@ use std::path::Path;
 
 use platenpus_contracts::{
     AssertionRecord, AssertionState, AssertionValue, AttemptId, BackHandling, BackStatus,
-    CaptureRecord, CoordinateSpace, Destination, DestinationKind, ExportIntentAndReceipt,
-    FieldName, FieldOutcome, FieldProjectionPolicy, FieldTarget, FrontRegion, ItemGeometryRecord,
-    ItemRevisionRefs, LogicalItemId, NonBlankText, OutputDimensions, PersonId, ProducerVersion,
-    ReceiptStatus, RecordId, RectF64, RelativeAssetPath, RenderRepairRecord, Revision,
-    Sha256Digest, SideSelection, UnitInterval, UtcTimestamp,
+    CaptureDigestRef, CaptureRecord, CoordinateSpace, Destination, DestinationKind,
+    ExportIntentAndReceipt, FieldName, FieldOutcome, FieldProjectionPolicy, FieldTarget,
+    FrontRegion, ItemGeometryRecord, ItemRevisionRefs, LogicalItemId, NonBlankText,
+    OutputDimensions, PersonId, ProducerVersion, ReceiptStatus, RecordId, RectF64,
+    RelativeAssetPath, RenderRepairRecord, Revision, Sha256Digest, SideSelection, UnitInterval,
+    UtcTimestamp,
 };
 use platenpus_core::{
     Attachment, LedgerRecord, SidecarDir, append, hash_bytes, read_capture_plane, read_sidecar,
@@ -459,6 +460,26 @@ impl Source {
             .ok_or(ExportError::InvalidPayload)
     }
 
+    fn back_association_invalid(&self) -> bool {
+        self.geometry.is_self_paired()
+            || self
+                .geometry
+                .back_association
+                .capture
+                .as_ref()
+                .is_some_and(|back| {
+                    self.captures
+                        .get(&back.capture_id)
+                        .is_some_and(|capture| !capture.physical_side.allows_back())
+                })
+    }
+
+    fn valid_confirmed_back(&self) -> Option<&CaptureDigestRef> {
+        (!self.back_association_invalid())
+            .then(|| self.geometry.confirmed_back_capture())
+            .flatten()
+    }
+
     fn project(
         &self,
         root: &Path,
@@ -473,20 +494,12 @@ impl Source {
         let projects_back = explicit_back
             || request.field_projection_policy.back_handling == BackHandling::SeparateLinkedAsset;
         let back = if projects_back {
-            match self.geometry.confirmed_back_capture() {
+            if self.back_association_invalid() {
+                return Err(ExportError::InvalidProjection);
+            }
+            match self.valid_confirmed_back() {
                 Some(reference) => {
-                    if self
-                        .geometry
-                        .front_region
-                        .as_ref()
-                        .is_some_and(|front| front.capture.capture_id == reference.capture_id)
-                    {
-                        return Err(ExportError::InvalidProjection);
-                    }
                     let capture = self.capture(&reference.capture_id)?;
-                    if !capture.physical_side.allows_back() {
-                        return Err(ExportError::InvalidProjection);
-                    }
                     let plane = capture
                         .channel_planes
                         .iter()
@@ -561,7 +574,7 @@ impl Source {
     ) -> Result<XmpMetadata, ExportError> {
         let mut metadata = XmpMetadata::default();
         let mut keywords = BTreeSet::new();
-        let confirmed_back = self.geometry.confirmed_back_capture();
+        let confirmed_back = self.valid_confirmed_back();
         for record in &self.assertions {
             let back_sourced = record.field_name == FieldName::BackAddressText
                 || record.evidence.as_ref().is_some_and(|evidence| {

@@ -12,12 +12,12 @@ use platenpus_contracts::{
     FieldTarget, LogicalItemId, NonBlankText, ReceiptStatus, SideSelection, TzInferenceRule,
 };
 use platenpus_core::{
-    Attachment, IngestRequest, LedgerRecord, SidecarDir, append, hash_bytes, ingest_file, init,
-    verify,
+    ArchiveManifest, Attachment, IngestRequest, LedgerEntry, LedgerRecord, SidecarDir, append,
+    entries, hash_bytes, ingest_file, init, verify,
 };
 use platenpus_export::{
-    ApiToken, ExportDestination, ExportErrorKind, ExportRequest, HttpEndpoint, XmpMetadata,
-    export_item, field_outcomes_for, list_receipts, parse_xmp,
+    ApiToken, ExportDestination, ExportError, ExportErrorKind, ExportRequest, HttpEndpoint,
+    XmpMetadata, export_item, field_outcomes_for, list_receipts, parse_xmp,
 };
 use serde_json::{Value, json};
 
@@ -60,6 +60,10 @@ impl Fixture {
     }
 
     fn with_back(back: &[u8]) -> Self {
+        Self::with_sides(back, "front", "back")
+    }
+
+    fn with_sides(back: &[u8], front_side: &str, back_side: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "platenpus-export-{}-{}",
@@ -69,7 +73,7 @@ impl Fixture {
         fs::create_dir(&root).expect("scratch directory");
         let fixture = Self { root };
         init(&fixture.root).expect("archive");
-        for (name, bytes) in [("front", FRONT), ("back", back)] {
+        for (name, bytes, side) in [("front", FRONT, front_side), ("back", back, back_side)] {
             let source_path = fixture.root.join(name);
             fs::write(&source_path, bytes).expect("source");
             ingest_file(
@@ -80,13 +84,55 @@ impl Fixture {
                     ir_plane: None,
                     capture_id: name.parse().expect("capture id"),
                     batch_id: "scans".parse().expect("batch"),
-                    side: serde_json::from_value(json!(name)).expect("side"),
+                    side: serde_json::from_value(json!(side)).expect("side"),
                     producer_version: "test/1".parse().expect("producer"),
                 },
             )
             .expect("ingest");
         }
         fixture
+    }
+
+    fn seal_legacy(&self, value: Value) {
+        let record = LedgerRecord::from_json(&value.to_string()).expect("record");
+        let current = entries(&self.root).expect("entries");
+        let previous = current.last().map(|entry| entry.entry_sha256().clone());
+        let entry = LedgerEntry::seal(previous, record).expect("seal");
+        let hashes: Vec<_> = current
+            .iter()
+            .map(|entry| entry.entry_sha256().clone())
+            .chain(std::iter::once(entry.entry_sha256().clone()))
+            .collect();
+        let ledger_path = self.root.join("archive/ledger.jsonl");
+        let mut ledger = fs::read(&ledger_path).expect("ledger");
+        ledger.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
+        ledger.push(b'\n');
+        fs::write(&ledger_path, ledger).expect("ledger");
+        fs::write(
+            self.root.join("archive/manifest.json"),
+            serde_json::to_vec(&ArchiveManifest::from_hashes(&hashes)).expect("manifest"),
+        )
+        .expect("manifest");
+    }
+
+    fn seal_legacy_geometry(&self, item: &str, review_state: &str, status: &str) {
+        self.seal_legacy(json!({
+            "schema_version": "item_geometry.v1", "id": format!("geometry_{item}"), "revision": 1,
+            "producer_version": "test/1", "logical_item_id": item, "item_kind": "print",
+            "sequence_index": 1, "review_state": review_state,
+            "front_region": {
+                "capture": {"capture_id": "front", "sha256": hash_bytes(FRONT)},
+                "coordinate_space": "source_raw", "polygon_px": [[0,0],[100,0],[100,80],[0,80]],
+                "rotation_deg": 0, "source_to_canonical_3x3": [1,0,0,0,1,0,0,0,1],
+                "retained_border_intent": "tight_content", "output_dimensions_px": {"width":100,"height":80}
+            },
+            "back_association": {
+                "status": status,
+                "capture": {"capture_id": "front", "sha256": hash_bytes(FRONT)},
+                "polygon_px": null, "rotation_deg": null, "pair_confidence": null,
+                "flip_model_used": "manual", "candidate_alternatives": []
+            }
+        }));
     }
 
     fn add_item(
@@ -509,6 +555,130 @@ fn suggested_and_ambiguous_backs_are_never_exported_until_confirmed() {
         }
         fixture.assert_clean();
     }
+}
+
+#[test]
+fn legacy_self_paired_back_never_projects_and_never_leaks_metadata() {
+    for (label, review_state, status) in [
+        ("suggested", "suggested", "paired_auto"),
+        ("confirmed", "confirmed", "paired_confirmed"),
+    ] {
+        let fixture = Fixture::with_back(BACK);
+        fixture.seal_legacy_geometry("item", review_state, status);
+        fixture.append_render_revision("item", 1, 1);
+        if label == "confirmed" {
+            fixture.confirmed_caption("Kept front caption", 1);
+            fixture.assertion_with_evidence(
+                "back_address_text",
+                "back_address_text",
+                json!({"kind":"text","text":"Leaked back address"}),
+                evidence("back", "front"),
+            );
+            fixture.assertion_with_evidence(
+                "exposure_date_edtf",
+                "exposure_date_edtf",
+                json!({"kind":"date","edtf":"1986-22","human_label":"Back-sourced date"}),
+                evidence("back", "front"),
+            );
+        }
+        let directory = fixture.root.join("exported");
+        for (case, (side_selection, back_handling)) in [
+            (
+                SideSelection::BothSeparateAssets,
+                BackHandling::ArchiveOnlyCaptionRef,
+            ),
+            (
+                SideSelection::BackSecondary,
+                BackHandling::ArchiveOnlyCaptionRef,
+            ),
+            (
+                SideSelection::FrontPrimary,
+                BackHandling::SeparateLinkedAsset,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = Fixture::request(ExportDestination::ArchivalFolder {
+                directory: directory.clone(),
+            });
+            request.attempt_id = format!("attempt_{label}_{case}").parse().expect("attempt");
+            request.side_selection = side_selection;
+            request.field_projection_policy.back_handling = back_handling;
+            let error = export_item(&fixture.root, request).expect_err("self-pair invalid");
+            assert!(
+                matches!(error, ExportError::InvalidProjection),
+                "{label}/{side_selection:?}/{back_handling:?}: {error:?}"
+            );
+        }
+        if label == "confirmed" {
+            let mut request = Fixture::request(ExportDestination::ArchivalFolder {
+                directory: directory.clone(),
+            });
+            request.attempt_id = "attempt_front_only".parse().expect("attempt");
+            request.side_selection = SideSelection::FrontPrimary;
+            request.field_projection_policy.back_handling = BackHandling::ArchiveOnlyCaptionRef;
+            let receipt = export_item(&fixture.root, request)
+                .expect("front-only export")
+                .receipt;
+            let xml = fs::read_to_string(
+                directory
+                    .join(receipt.remote_id.expect("media").as_str())
+                    .with_extension("xmp"),
+            )
+            .expect("xmp");
+            let parsed = parse_xmp(&xml).expect("parse");
+            assert_eq!(
+                parsed.description.expect("caption").as_str(),
+                "Kept front caption"
+            );
+            assert!(parsed.edtf.is_none());
+            assert!(parsed.back_transcription.is_none());
+            assert!(!xml.contains("Leaked back address"));
+        }
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn unknown_side_reviewed_back_still_exports_cleanly() {
+    let fixture = Fixture::with_sides(BACK, "front", "unknown");
+    fixture.add_item(
+        "item",
+        1,
+        BACK,
+        Value::Null,
+        None,
+        [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    );
+    fixture.assertion_with_evidence(
+        "back_address_text",
+        "back_address_text",
+        json!({"kind":"text","text":"Unknown side address"}),
+        evidence("back", "back"),
+    );
+    let directory = fixture.root.join("exported");
+    let mut request = Fixture::request(ExportDestination::ArchivalFolder {
+        directory: directory.clone(),
+    });
+    request.side_selection = SideSelection::BothSeparateAssets;
+    let receipt = export_item(&fixture.root, request)
+        .expect("unknown-side back export")
+        .receipt;
+    assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+    let asset = receipt.remote_id.expect("media");
+    let xml =
+        fs::read_to_string(directory.join(asset.as_str()).with_extension("xmp")).expect("xmp");
+    let parsed = parse_xmp(&xml).expect("parse");
+    assert_eq!(
+        parsed
+            .back_transcription
+            .expect("back transcription")
+            .as_str(),
+        "Unknown side address"
+    );
+    assert_eq!(fs::read_dir(&directory).expect("artifacts").count(), 4);
+    fixture.assert_clean();
 }
 
 #[test]

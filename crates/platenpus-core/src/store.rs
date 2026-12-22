@@ -274,7 +274,7 @@ pub fn append(
     if let Some(receipt) = settled(root, &chain, &record)? {
         return Ok(receipt);
     }
-    check_geometry_sides(&chain, &record)?;
+    check_geometry_admission(&chain, &record)?;
     preflight_staged(&staged)?;
     admit(&record, logical)?;
     install_staged(staged)?;
@@ -301,7 +301,7 @@ pub fn append_batch(
             if let Some(receipt) = settled(root, &chain, &record)? {
                 return Ok(BatchAdmission::Settled(receipt));
             }
-            check_geometry_sides(&chain, &record)?;
+            check_geometry_admission(&chain, &record)?;
             check_assets(root, &record, &[])?;
             fail_fast(logical.observe(&record))?;
             Ok(BatchAdmission::New(record))
@@ -354,10 +354,20 @@ fn capture_in_chain<'a>(chain: &'a Chain, id: &RecordId) -> Option<&'a CaptureRe
     })
 }
 
-fn check_geometry_sides(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
+fn check_geometry_admission(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
     let LedgerRecord::Geometry(geometry) = record else {
         return Ok(());
     };
+    if let Some(front) = &geometry.front_region
+        && geometry.is_self_paired()
+    {
+        return Err(invariant(
+            &geometry.id,
+            IssueKind::SelfPairedCapture {
+                capture_id: front.capture.capture_id.clone(),
+            },
+        ));
+    }
     if let Some(front) = &geometry.front_region
         && let Some(capture) = capture_in_chain(chain, &front.capture.capture_id)
         && !capture.physical_side.allows_front()

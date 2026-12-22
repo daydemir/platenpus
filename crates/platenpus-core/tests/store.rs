@@ -4,9 +4,10 @@ use platenpus_contracts::{
     SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
-    ArchiveIssue, AssetFault, AssetIssue, Attachment, CoreError, IssueKind, LedgerEntry,
-    LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append,
-    append_batch, entries, ingest_file, init, repair_manifest, status, verify,
+    ArchiveIssue, ArchiveManifest, AssetFault, AssetIssue, Attachment, CoreError, IssueKind,
+    LedgerEntry, LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport,
+    append, append_batch, entries, geometry_head, ingest_file, init, repair_manifest, status,
+    verify,
 };
 #[cfg(unix)]
 use platenpus_fixtures::set_mode;
@@ -72,6 +73,144 @@ fn rewrite_torn(root: &Path, bytes: &[u8]) {
 
 fn append_record(root: &Path, text: &str) -> Result<(), CoreError> {
     append(root, LedgerRecord::from_json(text).expect("record"), &[]).map(|_| ())
+}
+
+fn seal_direct(root: &Path, record: &LedgerRecord) -> LedgerEntry {
+    let current = entries(root).expect("entries");
+    let previous = current.last().map(|entry| entry.entry_sha256().clone());
+    let entry = LedgerEntry::seal(previous, record.clone()).expect("seal");
+    let hashes: Vec<Sha256Digest> = current
+        .iter()
+        .map(|entry| entry.entry_sha256().clone())
+        .chain(std::iter::once(entry.entry_sha256().clone()))
+        .collect();
+    let path = root.join("archive/ledger.jsonl");
+    let mut ledger = std::fs::read(&path).expect("ledger");
+    ledger.extend_from_slice(serde_json::to_string(&entry).expect("entry").as_bytes());
+    ledger.push(b'\n');
+    std::fs::write(&path, ledger).expect("ledger");
+    std::fs::write(
+        root.join("archive/manifest.json"),
+        serde_json::to_vec(&ArchiveManifest::from_hashes(&hashes)).expect("manifest"),
+    )
+    .expect("manifest");
+    entry
+}
+
+#[test]
+fn legacy_self_paired_geometries_verify_retry_idempotently_and_refuse_new_writes() {
+    let boxed = WorkedBox::seeded("legacy-self-pair");
+    let mut front_request = ingest(
+        &boxed.root,
+        "self-front.tif",
+        b"self-front",
+        "cap_self_front",
+    );
+    front_request.side = PhysicalSide::Front;
+    let front_capture = captured(&ingest_file(&boxed.root, front_request).expect("front"));
+    let front_sha = front_capture.channel_planes[0].sha256.clone();
+    let record = geometry_record(
+        "geom_legacy_self",
+        1,
+        "item_legacy_self",
+        Fact::new("cap_front_01", &boxed.front_sha),
+        Some(Fact::new("cap_front_01", &boxed.front_sha)),
+    );
+    let LedgerRecord::Geometry(geometry) = &record else {
+        panic!("expected geometry record");
+    };
+    assert!(geometry.is_self_paired());
+    assert!(geometry.confirmed_back_capture().is_none());
+    let entry = seal_direct(&boxed.root, &record);
+    let sealed_entries = entries(&boxed.root).expect("entries");
+    let sealed_ledger = std::fs::read(boxed.ledger()).expect("ledger");
+    let report = report(&boxed.root);
+    assert!(report.ok, "{report:?}");
+    let summary = status(&boxed.root).expect("status");
+    assert!(
+        summary
+            .geometry_revisions_by_item
+            .contains_key(&item("item_legacy_self"))
+    );
+    let head = geometry_head(&boxed.root, &item("item_legacy_self"))
+        .expect("geometry head")
+        .expect("geometry");
+    assert!(head.is_self_paired());
+
+    let appended = append(&boxed.root, record.clone(), &[]).expect("settled append");
+    assert_eq!(appended.entry_sha256, *entry.entry_sha256());
+    assert_eq!(appended.sequence, sealed_entries.len());
+    assert_eq!(appended.record_raw().get(), entry.record_raw().get());
+    let batch = append_batch(&boxed.root, vec![record.clone()]).expect("settled batch");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].entry_sha256, *entry.entry_sha256());
+    assert_eq!(batch[0].sequence, sealed_entries.len());
+    assert_eq!(batch[0].record_raw().get(), entry.record_raw().get());
+    assert_eq!(entries(&boxed.root).expect("entries"), sealed_entries);
+    assert_eq!(
+        std::fs::read(boxed.ledger()).expect("ledger"),
+        sealed_ledger
+    );
+
+    let cases = [
+        (
+            "append_front",
+            "geom_new_self_front",
+            "cap_self_front",
+            front_sha.clone(),
+            false,
+        ),
+        (
+            "batch_front",
+            "geom_new_self_front_batch",
+            "cap_self_front",
+            front_sha,
+            true,
+        ),
+        (
+            "append_unknown",
+            "geom_new_self_unknown",
+            "cap_front_01",
+            boxed.front_sha.clone(),
+            false,
+        ),
+        (
+            "batch_unknown",
+            "geom_new_self_unknown_batch",
+            "cap_front_01",
+            boxed.front_sha.clone(),
+            true,
+        ),
+    ];
+    for (label, geom_id, capture_id, sha, batch) in cases {
+        let candidate = geometry_record(
+            geom_id,
+            1,
+            &format!("item_{geom_id}"),
+            Fact::new(capture_id, &sha),
+            Some(Fact::new(capture_id, &sha)),
+        );
+        let recorded = if batch {
+            append_batch(&boxed.root, vec![candidate]).map(|_| ())
+        } else {
+            append(&boxed.root, candidate, &[]).map(|_| ())
+        };
+        assert!(
+            matches!(
+                &recorded,
+                Err(CoreError::Invariant(VerificationIssue {
+                    kind: IssueKind::SelfPairedCapture { capture_id: found },
+                    ..
+                })) if found.as_str() == capture_id
+            ),
+            "{label}: {recorded:?}"
+        );
+    }
+    assert_eq!(entries(&boxed.root).expect("entries"), sealed_entries);
+    assert_eq!(
+        std::fs::read(boxed.ledger()).expect("ledger"),
+        sealed_ledger
+    );
 }
 
 #[test]
