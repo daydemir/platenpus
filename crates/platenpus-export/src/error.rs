@@ -11,6 +11,7 @@ pub enum ExportErrorKind {
     InvalidPayload,
     InvalidXmp,
     MissingRender,
+    UnconfirmedBackAssociation,
     InvalidProjection,
     AttemptConflict,
     DestinationConflict,
@@ -36,6 +37,10 @@ pub enum ExportError {
     InvalidXmp,
     #[error("export requires a render for the current item geometry")]
     MissingRender,
+    #[error(
+        "the latest paired back is not confirmed; run `platenpus confirm-pair` for the exact current geometry revision, then re-render before exporting"
+    )]
+    UnconfirmedBackAssociation,
     #[error("the selected sides or metadata cannot be projected")]
     InvalidProjection,
     #[error("an export attempt already owns this destination and item projection")]
@@ -68,6 +73,7 @@ impl ExportError {
             Self::InvalidPayload => Kind::InvalidPayload,
             Self::InvalidXmp => Kind::InvalidXmp,
             Self::MissingRender => Kind::MissingRender,
+            Self::UnconfirmedBackAssociation => Kind::UnconfirmedBackAssociation,
             Self::InvalidProjection => Kind::InvalidProjection,
             Self::AttemptConflict => Kind::AttemptConflict,
             Self::DestinationConflict => Kind::DestinationConflict,

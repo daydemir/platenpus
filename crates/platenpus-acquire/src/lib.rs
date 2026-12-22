@@ -10,12 +10,18 @@ pub mod split;
 pub mod watch;
 
 pub use bitdepth::{DepthVerdict, ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
-pub use error::{AcquireError, AcquireErrorKind, EndpointFault, ErrorKind, ProtocolFault};
+pub use error::{
+    AcquireError, AcquireErrorKind, EndpointFault, ErrorKind, PairConfirmationFault, PairSideRole,
+    ProtocolFault,
+};
 pub use escl::{
     EsclColorMode, EsclDocumentFormat, EsclEndpoint, ScannerCapabilities, SourceCapabilities,
     parse_capabilities, probe_capabilities,
 };
-pub use pair::{PairAssignment, PairOptions, PairReport, pair_captures};
+pub use pair::{
+    ConfirmPairReport, ConfirmPairRequest, PairAssignment, PairOptions, PairReport, confirm_pair,
+    pair_captures,
+};
 pub use sane::{SaneAdapter, SaneDevice};
 pub use split::{
     AmbiguityReason, RegionCandidate, SplitOptions, SplitReport, SplitStatus, detect_regions,

@@ -1,6 +1,10 @@
-use platenpus_acquire::{SplitOptions, SplitStatus, detect_regions, split_capture};
-use platenpus_contracts::{BatchId, PhysicalSide, ProducerVersion, RecordId};
-use platenpus_core::{IngestRequest, entries, ingest_file, init, status, verify};
+use platenpus_acquire::{
+    ConfirmPairRequest, SplitOptions, SplitStatus, confirm_pair, detect_regions, split_capture,
+};
+use platenpus_contracts::{
+    BackStatus, BatchId, ItemGeometryRecord, PhysicalSide, ProducerVersion, RecordId, ReviewState,
+};
+use platenpus_core::{IngestRequest, entries, geometry_head, ingest_file, init, status, verify};
 use platenpus_fixtures::{Content, Print, render_sheet, sandbox, write_png};
 use serde_json::Value;
 
@@ -482,6 +486,108 @@ fn re_split_keeps_back_associations_on_spatially_matching_prints() {
     assert_eq!(matched.front_region, paired.front_region);
     assert_eq!(matched.back_association, paired.back_association);
     assert_eq!(matched.supersedes, Some(paired.id));
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn re_split_demotes_confirmed_back_to_auto_suggested() {
+    let sheet = render_sheet(
+        600,
+        400,
+        &[Print {
+            center: [300.0, 200.0],
+            size: [200.0, 150.0],
+            angle_deg: 0.0,
+            content: Content::Stripes { period: 10.0 },
+        }],
+    );
+    let (root, capture_id) = ingest_sheet("acquire-resplit-confirmed", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let first = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    let item = first.receipts[0].record_raw().get();
+    let item = serde_json::from_str::<ItemGeometryRecord>(item)
+        .expect("geometry")
+        .logical_item_id;
+    let back_id = RecordId::new("cap_back").expect("back");
+    let source = root.join("back.png");
+    write_png(
+        &source,
+        &render_sheet(
+            600,
+            400,
+            &[Print {
+                center: [300.0, 200.0],
+                size: [200.0, 150.0],
+                angle_deg: 0.0,
+                content: Content::Stripes { period: 9.0 },
+            }],
+        ),
+    );
+    ingest_file(
+        &root,
+        IngestRequest {
+            source_path: source,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: back_id.clone(),
+            batch_id: BatchId::new("batch_split").expect("batch"),
+            side: PhysicalSide::Back,
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("back ingest");
+    let pairing = platenpus_acquire::pair_captures(
+        &root,
+        &capture_id,
+        &back_id,
+        &platenpus_acquire::PairOptions::default(),
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(pairing.assignments[0].status, BackStatus::PairedAuto);
+    let paired = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let confirmed = confirm_pair(
+        &root,
+        &ConfirmPairRequest {
+            logical_item_id: item.clone(),
+            expected_geometry_revision: paired.revision,
+            back_capture_id: back_id,
+            back_sha256: paired
+                .back_association
+                .capture
+                .as_ref()
+                .expect("back")
+                .sha256
+                .clone(),
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("confirm");
+    assert_eq!(confirmed.status, BackStatus::PairedConfirmed);
+    let second = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("resplit");
+    assert_eq!(second.receipts.len(), 1);
+    let geometry: ItemGeometryRecord =
+        serde_json::from_str(second.receipts[0].record_raw().get()).expect("geometry");
+    assert_eq!(geometry.logical_item_id, item);
+    assert_eq!(geometry.review_state, ReviewState::Suggested);
+    assert_eq!(geometry.back_association.status, BackStatus::PairedAuto);
+    assert!(geometry.back_association.capture.is_some());
     assert!(verify(&root, None).expect("verify").ok);
 }
 

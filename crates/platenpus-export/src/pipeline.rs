@@ -3,12 +3,12 @@ use std::fs::OpenOptions;
 use std::path::Path;
 
 use platenpus_contracts::{
-    AssertionRecord, AssertionState, AssertionValue, AttemptId, BackHandling, CaptureRecord,
-    CoordinateSpace, Destination, DestinationKind, ExportIntentAndReceipt, FieldName, FieldOutcome,
-    FieldProjectionPolicy, FieldTarget, FrontRegion, ItemGeometryRecord, ItemRevisionRefs,
-    LogicalItemId, NonBlankText, OutputDimensions, PersonId, ProducerVersion, ReceiptStatus,
-    RecordId, RectF64, RelativeAssetPath, RenderRepairRecord, Revision, Sha256Digest,
-    SideSelection, UnitInterval, UtcTimestamp,
+    AssertionRecord, AssertionState, AssertionValue, AttemptId, BackHandling, BackStatus,
+    CaptureRecord, CoordinateSpace, Destination, DestinationKind, ExportIntentAndReceipt,
+    FieldName, FieldOutcome, FieldProjectionPolicy, FieldTarget, FrontRegion, ItemGeometryRecord,
+    ItemRevisionRefs, LogicalItemId, NonBlankText, OutputDimensions, PersonId, ProducerVersion,
+    ReceiptStatus, RecordId, RectF64, RelativeAssetPath, RenderRepairRecord, Revision,
+    Sha256Digest, SideSelection, UnitInterval, UtcTimestamp,
 };
 use platenpus_core::{
     Attachment, LedgerRecord, SidecarDir, append, hash_bytes, read_capture_plane, read_sidecar,
@@ -470,13 +470,23 @@ impl Source {
             SideSelection::BothSeparateAssets | SideSelection::BackSecondary
         );
         let back_only = request.side_selection == SideSelection::BackSecondary;
-        let back = if explicit_back
-            || request.field_projection_policy.back_handling == BackHandling::SeparateLinkedAsset
-        {
-            let association = self.geometry.back_association.capture.as_ref();
-            association
-                .map(|reference| {
+        let projects_back = explicit_back
+            || request.field_projection_policy.back_handling == BackHandling::SeparateLinkedAsset;
+        let back = if projects_back {
+            match self.geometry.confirmed_back_capture() {
+                Some(reference) => {
+                    if self
+                        .geometry
+                        .front_region
+                        .as_ref()
+                        .is_some_and(|front| front.capture.capture_id == reference.capture_id)
+                    {
+                        return Err(ExportError::InvalidProjection);
+                    }
                     let capture = self.capture(&reference.capture_id)?;
+                    if !capture.physical_side.allows_back() {
+                        return Err(ExportError::InvalidProjection);
+                    }
                     let plane = capture
                         .channel_planes
                         .iter()
@@ -488,15 +498,23 @@ impl Source {
                         association.polygon_px.as_deref(),
                         association.rotation_deg.map(|angle| angle.get()),
                     )?;
-                    Media::new(bytes, capture.captured_at_utc)
-                })
-                .transpose()?
+                    Some(Media::new(bytes, capture.captured_at_utc)?)
+                }
+                None => {
+                    if self.geometry.back_association.capture.is_some()
+                        || self.geometry.back_association.status == BackStatus::Ambiguous
+                    {
+                        return Err(ExportError::UnconfirmedBackAssociation);
+                    }
+                    if explicit_back {
+                        return Err(ExportError::InvalidProjection);
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
-        if explicit_back && back.is_none() {
-            return Err(ExportError::InvalidProjection);
-        }
         let front = if back_only {
             None
         } else {
@@ -543,7 +561,23 @@ impl Source {
     ) -> Result<XmpMetadata, ExportError> {
         let mut metadata = XmpMetadata::default();
         let mut keywords = BTreeSet::new();
+        let confirmed_back = self.geometry.confirmed_back_capture();
         for record in &self.assertions {
+            let back_sourced = record.field_name == FieldName::BackAddressText
+                || record.evidence.as_ref().is_some_and(|evidence| {
+                    evidence.side == platenpus_contracts::EvidenceSide::Back
+                });
+            if back_sourced {
+                let allowed = confirmed_back.is_some_and(|back| {
+                    record
+                        .evidence
+                        .as_ref()
+                        .is_none_or(|evidence| evidence.capture_id == back.capture_id)
+                });
+                if !allowed {
+                    continue;
+                }
+            }
             match (record.field_name, &record.value) {
                 (FieldName::ExposureDateEdtf, AssertionValue::Date { edtf, .. }) if front => {
                     metadata.edtf = Some(edtf.clone());

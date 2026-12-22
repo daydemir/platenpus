@@ -1,12 +1,12 @@
 use platenpus_contracts::{
     AssertionState, AssetDigestRef, ClimbName, ContractError, DestinationKind, Field,
-    LogicalItemId, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, Revision, SampleUnit,
-    Sha256Digest,
+    LogicalItemId, PhysicalSide, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, Revision,
+    SampleUnit, Sha256Digest,
 };
 use platenpus_core::{
     ArchiveIssue, AssetFault, AssetIssue, Attachment, CoreError, IssueKind, LedgerEntry,
-    LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append, entries,
-    ingest_file, init, repair_manifest, status, verify,
+    LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport, append,
+    append_batch, entries, ingest_file, init, repair_manifest, status, verify,
 };
 #[cfg(unix)]
 use platenpus_fixtures::set_mode;
@@ -72,6 +72,102 @@ fn rewrite_torn(root: &Path, bytes: &[u8]) {
 
 fn append_record(root: &Path, text: &str) -> Result<(), CoreError> {
     append(root, LedgerRecord::from_json(text).expect("record"), &[]).map(|_| ())
+}
+
+#[test]
+fn geometry_appends_reject_contradictory_physical_sides_but_allow_unknown() {
+    let boxed = WorkedBox::seeded("side-invariant");
+    assert!(boxed.report().ok);
+    let mut front_request = ingest(
+        &boxed.root,
+        "side-front.tif",
+        b"side-front",
+        "cap_side_front",
+    );
+    front_request.side = PhysicalSide::Front;
+    let front = captured(&ingest_file(&boxed.root, front_request).expect("front"));
+    let mut wrong_request = ingest(
+        &boxed.root,
+        "side-wrong.tif",
+        b"side-wrong",
+        "cap_side_wrong",
+    );
+    wrong_request.side = PhysicalSide::Front;
+    let wrong = captured(&ingest_file(&boxed.root, wrong_request).expect("wrong"));
+    let mut back_request = ingest(&boxed.root, "side-back.tif", b"side-back", "cap_side_back");
+    back_request.side = PhysicalSide::Back;
+    let back = captured(&ingest_file(&boxed.root, back_request).expect("back"));
+    let front_sha = front.channel_planes[0].sha256.clone();
+    let wrong_sha = wrong.channel_planes[0].sha256.clone();
+    let back_sha = back.channel_planes[0].sha256.clone();
+    let before = entry_count(&boxed.root);
+    let refused = append(
+        &boxed.root,
+        geometry_record(
+            "geom_side_wrong_back",
+            1,
+            "item_side_wrong_back",
+            Fact::new("cap_side_front", &front_sha),
+            Some(Fact::new("cap_side_wrong", &wrong_sha)),
+        ),
+        &[],
+    );
+    assert!(matches!(
+        refused,
+        Err(CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::ContradictoryPhysicalSide {
+                capture_id,
+                side: PhysicalSide::Front,
+            },
+            ..
+        })) if capture_id.as_str() == "cap_side_wrong"
+    ));
+    let refused_front = append_batch(
+        &boxed.root,
+        vec![geometry_record(
+            "geom_side_wrong_front",
+            1,
+            "item_side_wrong_front",
+            Fact::new("cap_side_back", &back_sha),
+            None,
+        )],
+    )
+    .expect_err("wrong front side in batch");
+    assert!(matches!(
+        refused_front,
+        CoreError::Invariant(VerificationIssue {
+            kind: IssueKind::ContradictoryPhysicalSide {
+                capture_id,
+                side: PhysicalSide::Back,
+            },
+            ..
+        }) if capture_id.as_str() == "cap_side_back"
+    ));
+    assert_eq!(entry_count(&boxed.root), before);
+    let unknown = captured(
+        &ingest_file(
+            &boxed.root,
+            ingest(
+                &boxed.root,
+                "side-unknown.tif",
+                b"side-unknown",
+                "cap_side_unknown",
+            ),
+        )
+        .expect("unknown"),
+    );
+    let allowed = geometry_record(
+        "geom_side_unknown",
+        1,
+        "item_side_unknown",
+        Fact::new("cap_side_front", &front_sha),
+        Some(Fact::new(
+            "cap_side_unknown",
+            &unknown.channel_planes[0].sha256,
+        )),
+    );
+    append(&boxed.root, allowed, &[]).expect("unknown side is allowed");
+    assert!(verify(&boxed.root, None).expect("verify").ok);
 }
 
 #[test]

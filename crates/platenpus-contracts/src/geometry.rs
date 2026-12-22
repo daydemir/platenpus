@@ -325,6 +325,11 @@ impl ItemGeometryRecord {
         }
         self.back_association
             .validate_for(self.item_kind, self.supersedes.is_some())?;
+        if let (Some(front), Some(back)) = (&self.front_region, &self.back_association.capture)
+            && front.capture.capture_id == back.capture_id
+        {
+            return Err(ContractError::FieldValueMismatch(Field::CaptureId));
+        }
         match (&self.item_kind, &self.front_region) {
             (ItemKind::OrphanBack, None) => Ok(()),
             (ItemKind::OrphanBack, Some(_)) => {
@@ -333,6 +338,13 @@ impl ItemGeometryRecord {
             (_, Some(region)) => region.validate(),
             (_, None) => Err(ContractError::FieldValueMismatch(Field::FrontRegion)),
         }
+    }
+
+    pub fn confirmed_back_capture(&self) -> Option<&CaptureDigestRef> {
+        self.back_association.capture.as_ref().filter(|_| {
+            self.review_state != ReviewState::Suggested
+                && self.back_association.status.pairs_a_front()
+        })
     }
 }
 
@@ -420,6 +432,39 @@ mod tests {
             OutputDimensions::new(0, 10),
             Err(ContractError::EmptyField(Field::OutputDimensionsPx))
         );
+    }
+
+    #[test]
+    fn a_geometry_can_never_pair_a_capture_with_itself() {
+        let mut record = item(ItemKind::Print, association(BackStatus::PairedConfirmed));
+        record.front_region = Some(front());
+        record.back_association.capture = Some(capture_ref("cap_unit", "2"));
+        assert_eq!(
+            record.validate(),
+            Err(ContractError::FieldValueMismatch(Field::CaptureId))
+        );
+        record.back_association.capture = Some(capture_ref("cap_other", "2"));
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn only_reviewed_paired_backs_are_confirmed_back_captures() {
+        let mut record = item(ItemKind::Print, captured(BackStatus::PairedAuto));
+        record.front_region = Some(front());
+        record.review_state = ReviewState::Suggested;
+        assert!(record.confirmed_back_capture().is_none());
+        record.review_state = ReviewState::Confirmed;
+        assert_eq!(
+            record.confirmed_back_capture().map(|back| &back.capture_id),
+            Some(&RecordId::new("cap_back_orphan").expect("id"))
+        );
+        record.review_state = ReviewState::UserAdjusted;
+        assert!(record.confirmed_back_capture().is_some());
+        record.back_association = association(BackStatus::Ambiguous);
+        record.back_association.capture = Some(capture_ref("cap_back_orphan", "2"));
+        assert!(record.confirmed_back_capture().is_none());
+        record.back_association = captured(BackStatus::PairedBlank);
+        assert!(record.confirmed_back_capture().is_some());
     }
 
     #[test]

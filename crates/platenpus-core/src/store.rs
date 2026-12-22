@@ -274,6 +274,7 @@ pub fn append(
     if let Some(receipt) = settled(root, &chain, &record)? {
         return Ok(receipt);
     }
+    check_geometry_sides(&chain, &record)?;
     preflight_staged(&staged)?;
     admit(&record, logical)?;
     install_staged(staged)?;
@@ -300,6 +301,7 @@ pub fn append_batch(
             if let Some(receipt) = settled(root, &chain, &record)? {
                 return Ok(BatchAdmission::Settled(receipt));
             }
+            check_geometry_sides(&chain, &record)?;
             check_assets(root, &record, &[])?;
             fail_fast(logical.observe(&record))?;
             Ok(BatchAdmission::New(record))
@@ -343,6 +345,44 @@ pub fn append_batch(
         )?;
     }
     Ok(receipts)
+}
+
+fn capture_in_chain<'a>(chain: &'a Chain, id: &RecordId) -> Option<&'a CaptureRecord> {
+    chain.records().into_iter().find_map(|record| match record {
+        LedgerRecord::Capture(capture) if &capture.id == id => Some(capture.as_ref()),
+        _ => None,
+    })
+}
+
+fn check_geometry_sides(chain: &Chain, record: &LedgerRecord) -> Result<(), CoreError> {
+    let LedgerRecord::Geometry(geometry) = record else {
+        return Ok(());
+    };
+    if let Some(front) = &geometry.front_region
+        && let Some(capture) = capture_in_chain(chain, &front.capture.capture_id)
+        && !capture.physical_side.allows_front()
+    {
+        return Err(invariant(
+            &geometry.id,
+            IssueKind::ContradictoryPhysicalSide {
+                capture_id: capture.id.clone(),
+                side: capture.physical_side,
+            },
+        ));
+    }
+    if let Some(back) = &geometry.back_association.capture
+        && let Some(capture) = capture_in_chain(chain, &back.capture_id)
+        && !capture.physical_side.allows_back()
+    {
+        return Err(invariant(
+            &geometry.id,
+            IssueKind::ContradictoryPhysicalSide {
+                capture_id: capture.id.clone(),
+                side: capture.physical_side,
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn require_attached(record: &LedgerRecord, staged: &[AssetDigestRef]) -> Result<(), CoreError> {
@@ -805,6 +845,25 @@ pub fn archived_digests(root: &Path) -> Result<BTreeSet<Sha256Digest>, CoreError
         .flat_map(|record| record.asset_refs())
         .map(|(_, asset)| asset.sha256)
         .collect())
+}
+
+pub fn geometry_head(
+    root: &Path,
+    item_id: &LogicalItemId,
+) -> Result<Option<ItemGeometryRecord>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    Ok(chain
+        .records()
+        .into_iter()
+        .filter_map(|record| match record {
+            LedgerRecord::Geometry(geometry) if &geometry.logical_item_id == item_id => {
+                Some(geometry.as_ref().clone())
+            }
+            _ => None,
+        })
+        .max_by_key(|geometry| geometry.revision))
 }
 
 pub fn geometry_heads(

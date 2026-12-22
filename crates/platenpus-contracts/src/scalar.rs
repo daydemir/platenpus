@@ -308,6 +308,17 @@ impl TryFrom<u32> for Revision {
     }
 }
 
+impl std::str::FromStr for Revision {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u32>()
+            .map_err(|_| ContractError::InvalidRevision)
+            .and_then(Self::new)
+    }
+}
+
 impl From<Revision> for u32 {
     fn from(value: Revision) -> Self {
         value.get()

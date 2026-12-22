@@ -5,9 +5,10 @@ mod export;
 
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_acquire::{
-    AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ErrorKind as AcquisitionErrorKind,
-    EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter, ScannerBackend, SplitOptions,
-    WatchOptions, ingest_folder, inspect_file, pair_captures, split_capture, watch_folder,
+    AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ConfirmPairRequest,
+    ErrorKind as AcquisitionErrorKind, EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter,
+    ScannerBackend, SplitOptions, WatchOptions, confirm_pair, ingest_folder, inspect_file,
+    pair_captures, split_capture, watch_folder,
 };
 use platenpus_color::{
     ColorError, ColorErrorKind, FilmPhysicsInput, IrOptions, RenderRequest, render_item,
@@ -15,8 +16,8 @@ use platenpus_color::{
 use platenpus_contracts::{
     BatchId, BitDepth, BoundsPx, Finite, FlipModel, LogicalItemId, Matrix3x3, MediaSource,
     NonBlankText, NonNegativeFinite, OpenUnitInterval, PhysicalSide, Polarity, PositiveFinite,
-    ProducerVersion, RecordId, RequestedSettings, Sha256Digest, StockMedium, TransferFunction,
-    UnitInterval, WorkingSpace, relative_optical_density,
+    ProducerVersion, RecordId, RequestedSettings, Revision, Sha256Digest, StockMedium,
+    TransferFunction, UnitInterval, WorkingSpace, relative_optical_density,
 };
 use platenpus_core::{
     Attachment, CoreError, ErrorDetail, IngestRequest, LedgerRecord, SidecarDir, append, entries,
@@ -155,43 +156,6 @@ enum Command {
         #[arg(long)]
         max_passes: Option<NonZeroUsize>,
     },
-    #[command(about = "Enrich archive metadata offline", subcommand)]
-    Enrich(enrich::EnrichCommand),
-    #[command(about = "Export rendered items and inspect receipts", subcommand)]
-    Export(export::ExportCommand),
-    #[command(about = "Restore one item and seal a render revision")]
-    Render {
-        #[arg(long, value_parser = value_parser!(LogicalItemId))]
-        item_id: LogicalItemId,
-        #[arg(long, value_enum, default_value = "linear_srgb")]
-        working_space: WorkingSpace,
-        #[arg(long, value_enum)]
-        stock: StockMedium,
-        #[arg(long, value_enum)]
-        polarity: Polarity,
-        #[arg(
-            long,
-            value_enum,
-            help = "Declare the transfer function of an unmeasured file ingest"
-        )]
-        input_transfer: Option<DeclaredTransfer>,
-        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
-        hd_toe: Option<Finite>,
-        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
-        hd_shoulder: Option<Finite>,
-        #[arg(long, value_name = "M00,M01,M02,M10,M11,M12,M20,M21,M22", value_parser = crosstalk_matrix, allow_hyphen_values = true)]
-        crosstalk_3x3: Option<Matrix3x3>,
-        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<OpenUnitInterval, 3>, help = "Linear film base, otherwise estimated from the brightest percent of the item")]
-        film_base_rgb: Option<[OpenUnitInterval; 3]>,
-        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<UnitInterval, 3>)]
-        fade_survival_rgb: Option<[UnitInterval; 3]>,
-        #[arg(long)]
-        enable_ir: bool,
-        #[arg(long = "protect-region", value_name = "X0,Y0,X1,Y1", value_parser = protected_region)]
-        protected_regions: Vec<BoundsPx>,
-        #[arg(long, value_name = "PATH")]
-        master_out: Option<PathBuf>,
-    },
     #[command(
         about = "Scan through eSCL or SANE and seal the capture",
         group = ArgGroup::new("backend")
@@ -270,6 +234,56 @@ enum Command {
         )]
         ambiguity_margin: NonNegativeFinite,
     },
+    #[command(
+        about = "Confirm a paired back on the exact geometry revision before rendering and exporting"
+    )]
+    ConfirmPair {
+        #[arg(long, value_parser = value_parser!(LogicalItemId))]
+        item_id: LogicalItemId,
+        #[arg(long, value_parser = value_parser!(Revision))]
+        geometry_revision: Revision,
+        #[arg(long, value_parser = value_parser!(RecordId))]
+        back_capture_id: RecordId,
+        #[arg(long, value_parser = value_parser!(Sha256Digest))]
+        back_sha256: Sha256Digest,
+    },
+    #[command(about = "Restore one item and seal a render revision")]
+    Render {
+        #[arg(long, value_parser = value_parser!(LogicalItemId))]
+        item_id: LogicalItemId,
+        #[arg(long, value_enum, default_value = "linear_srgb")]
+        working_space: WorkingSpace,
+        #[arg(long, value_enum)]
+        stock: StockMedium,
+        #[arg(long, value_enum)]
+        polarity: Polarity,
+        #[arg(
+            long,
+            value_enum,
+            help = "Declare the transfer function of an unmeasured file ingest"
+        )]
+        input_transfer: Option<DeclaredTransfer>,
+        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
+        hd_toe: Option<Finite>,
+        #[arg(long, value_parser = value_parser!(Finite), allow_negative_numbers = true)]
+        hd_shoulder: Option<Finite>,
+        #[arg(long, value_name = "M00,M01,M02,M10,M11,M12,M20,M21,M22", value_parser = crosstalk_matrix, allow_hyphen_values = true)]
+        crosstalk_3x3: Option<Matrix3x3>,
+        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<OpenUnitInterval, 3>, help = "Linear film base, otherwise estimated from the brightest percent of the item")]
+        film_base_rgb: Option<[OpenUnitInterval; 3]>,
+        #[arg(long, value_name = "R,G,B", value_parser = csv_array::<UnitInterval, 3>)]
+        fade_survival_rgb: Option<[UnitInterval; 3]>,
+        #[arg(long)]
+        enable_ir: bool,
+        #[arg(long = "protect-region", value_name = "X0,Y0,X1,Y1", value_parser = protected_region)]
+        protected_regions: Vec<BoundsPx>,
+        #[arg(long, value_name = "PATH")]
+        master_out: Option<PathBuf>,
+    },
+    #[command(about = "Enrich archive metadata offline", subcommand)]
+    Enrich(enrich::EnrichCommand),
+    #[command(about = "Export rendered items and inspect receipts", subcommand)]
+    Export(export::ExportCommand),
 }
 
 fn csv_array<T: std::str::FromStr, const N: usize>(text: &str) -> Result<[T; N], String>
@@ -705,6 +719,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 ..PairOptions::DEFAULT
             },
             &producer_version()?,
+        )?),
+        Command::ConfirmPair {
+            item_id,
+            geometry_revision,
+            back_capture_id,
+            back_sha256,
+        } => emit(&confirm_pair(
+            root,
+            &ConfirmPairRequest {
+                logical_item_id: item_id,
+                expected_geometry_revision: geometry_revision,
+                back_capture_id,
+                back_sha256,
+                producer_version: producer_version()?,
+            },
         )?),
     }
 }

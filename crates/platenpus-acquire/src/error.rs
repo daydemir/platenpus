@@ -1,5 +1,6 @@
 use platenpus_contracts::{
-    BitDepth, ContainerBitDepth, MediaSource, NonBlankText, RecordId, Transport,
+    BackStatus, BatchId, BitDepth, ContainerBitDepth, FlipModel, MediaSource, NonBlankText,
+    PhysicalSide, RecordId, Revision, Transport,
 };
 use std::path::PathBuf;
 
@@ -75,10 +76,67 @@ pub enum AcquireErrorKind {
     UnsupportedRequest,
     MissingGeometry,
     FlatFieldMismatch,
+    SameCapturePair,
+    UnsupportedFlipModel,
+    InvalidPairSide,
+    CrossBatchPair,
+    PairConfirmationRejected,
     AcquireProtocol,
     ImageDecode,
     TransportIo,
     HelperFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairSideRole {
+    Front,
+    Back,
+}
+
+impl PairSideRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Back => "back",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PairConfirmationFault {
+    #[error("no geometry exists for this logical item; split and pair the item first")]
+    MissingItem,
+    #[error(
+        "the logical item has no front region; confirm-pair only applies to paired front items"
+    )]
+    NotFrontItem,
+    #[error(
+        "geometry is at revision {} but confirmation expects revision {}; re-read the exact current geometry revision",
+        .actual.get(),
+        .expected.get()
+    )]
+    StaleGeometryRevision {
+        expected: Revision,
+        actual: Revision,
+    },
+    #[error(
+        "back status {status:?} is not paired with a front; pair the captures before confirming"
+    )]
+    NoPairedBack { status: BackStatus },
+    #[error(
+        "requested back capture {expected} does not match the paired back capture {actual}; confirm the exact paired capture"
+    )]
+    BackCaptureMismatch {
+        expected: RecordId,
+        actual: RecordId,
+    },
+    #[error(
+        "back digest does not match the paired capture; re-read the latest geometry and confirm its exact back sha256"
+    )]
+    BackDigestMismatch,
+    #[error("front and back cannot share the capture {capture_id}")]
+    SameCapture { capture_id: RecordId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -160,6 +218,35 @@ pub enum AcquireError {
         capture: [u32; 2],
         reference: [u32; 2],
     },
+    #[error(
+        "front and back capture are the same capture {capture_id}; supply two distinct captures from one flip batch"
+    )]
+    SameCapturePair { capture_id: RecordId },
+    #[error(
+        "flip model {flip_model:?} cannot pair captures; use duplex, sheet_horizontal, sheet_vertical, or individual_in_place"
+    )]
+    UnsupportedFlipModel { flip_model: FlipModel },
+    #[error(
+        "{} capture {capture_id} has physical side {}; ingest it with a compatible --side or swap --front and --back",
+        .role.as_str(),
+        .side.as_str()
+    )]
+    InvalidPairSide {
+        role: PairSideRole,
+        capture_id: RecordId,
+        side: PhysicalSide,
+    },
+    #[error(
+        "front capture {front_capture_id} (batch {front_batch_id}) and back capture {back_capture_id} (batch {back_batch_id}) are not from the same flip batch; scan both sides in one batch"
+    )]
+    CrossBatchPair {
+        front_capture_id: RecordId,
+        front_batch_id: BatchId,
+        back_capture_id: RecordId,
+        back_batch_id: BatchId,
+    },
+    #[error("pair confirmation rejected: {fault}")]
+    PairConfirmationRejected { fault: PairConfirmationFault },
     #[error("archive error: {0}")]
     Core(#[from] platenpus_core::CoreError),
     #[error("contract error: {0}")]
@@ -217,6 +304,11 @@ impl AcquireError {
             Self::OddDuplexPageCount { .. } => AcquireErrorKind::OddDuplexPageCount,
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
+            Self::SameCapturePair { .. } => AcquireErrorKind::SameCapturePair,
+            Self::UnsupportedFlipModel { .. } => AcquireErrorKind::UnsupportedFlipModel,
+            Self::InvalidPairSide { .. } => AcquireErrorKind::InvalidPairSide,
+            Self::CrossBatchPair { .. } => AcquireErrorKind::CrossBatchPair,
+            Self::PairConfirmationRejected { .. } => AcquireErrorKind::PairConfirmationRejected,
             Self::Core(error) => return ErrorKind::Core(error.kind()),
             Self::Contract(_) => return ErrorKind::Core(platenpus_core::ErrorKind::Contract),
         })

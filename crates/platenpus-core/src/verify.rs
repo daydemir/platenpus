@@ -1,7 +1,7 @@
 use platenpus_contracts::{
     AssertionKey, AssertionState, AssetDigestRef, AttemptId, DestinationKind, ItemRevisionRefs,
-    LogicalItemId, NonBlankText, PlaneRole, ReceiptStatus, RecordId, RelativeAssetPath, Revision,
-    Sha256Digest, SideSelection,
+    LogicalItemId, NonBlankText, PhysicalSide, PlaneRole, ReceiptStatus, RecordId,
+    RelativeAssetPath, Revision, Sha256Digest, SideSelection,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +43,11 @@ pub enum IssueKind {
     CaptureHashMismatch {
         capture_id: RecordId,
         found: Sha256Digest,
+    },
+    #[error("capture {capture_id} has physical side {side:?} that contradicts its geometry role")]
+    ContradictoryPhysicalSide {
+        capture_id: RecordId,
+        side: PhysicalSide,
     },
     #[error("dangling geometry revision: {}", revision.get())]
     DanglingGeometryRevision { revision: Revision },

@@ -2,15 +2,15 @@ use image::RgbImage;
 use platenpus_contracts::{
     BackAssociation, BackStatus, CandidateAlternative, CaptureDigestRef, Finite, FlipModel,
     FrontRegion, ItemGeometryRecord, ItemKind, LogicalItemId, NonBlankText, NonNegativeFinite,
-    PointPx, ProducerVersion, RecordId, ReviewState, Revision, UnitInterval,
+    PointPx, ProducerVersion, RecordId, ReviewState, Revision, Sha256Digest, UnitInterval,
 };
 use platenpus_core::{
-    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads, status,
+    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_head, geometry_heads, status,
 };
 use serde::Serialize;
 use std::path::Path;
 
-use crate::error::AcquireError;
+use crate::error::{AcquireError, PairConfirmationFault, PairSideRole};
 use crate::split::{
     RegionCandidate, SplitOptions, SplitStatus, decode_rgb, detect_regions, unique_overlaps,
 };
@@ -61,6 +61,27 @@ pub struct PairReport {
     pub receipts: Vec<SealedReceipt>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmPairRequest {
+    pub logical_item_id: LogicalItemId,
+    pub expected_geometry_revision: Revision,
+    pub back_capture_id: RecordId,
+    pub back_sha256: Sha256Digest,
+    pub producer_version: ProducerVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfirmPairReport {
+    pub logical_item_id: LogicalItemId,
+    pub previous_revision: Revision,
+    pub confirmed_revision: Revision,
+    pub back_capture_id: RecordId,
+    pub back_sha256: Sha256Digest,
+    pub status: BackStatus,
+    pub review_state: ReviewState,
+    pub receipt: SealedReceipt,
+}
+
 pub fn pair_captures(
     root: &Path,
     front_capture_id: &RecordId,
@@ -68,8 +89,40 @@ pub fn pair_captures(
     options: &PairOptions,
     producer_version: &ProducerVersion,
 ) -> Result<PairReport, AcquireError> {
+    if front_capture_id == back_capture_id {
+        return Err(AcquireError::SameCapturePair {
+            capture_id: front_capture_id.clone(),
+        });
+    }
+    if matches!(options.flip_model, FlipModel::None | FlipModel::Manual) {
+        return Err(AcquireError::UnsupportedFlipModel {
+            flip_model: options.flip_model,
+        });
+    }
     let front_asset = capture_asset(root, front_capture_id)?;
     let back_asset = capture_asset(root, back_capture_id)?;
+    if !front_asset.record.physical_side.allows_front() {
+        return Err(AcquireError::InvalidPairSide {
+            role: PairSideRole::Front,
+            capture_id: front_capture_id.clone(),
+            side: front_asset.record.physical_side,
+        });
+    }
+    if !back_asset.record.physical_side.allows_back() {
+        return Err(AcquireError::InvalidPairSide {
+            role: PairSideRole::Back,
+            capture_id: back_capture_id.clone(),
+            side: back_asset.record.physical_side,
+        });
+    }
+    if front_asset.record.batch_id != back_asset.record.batch_id {
+        return Err(AcquireError::CrossBatchPair {
+            front_capture_id: front_capture_id.clone(),
+            front_batch_id: front_asset.record.batch_id.clone(),
+            back_capture_id: back_capture_id.clone(),
+            back_batch_id: back_asset.record.batch_id.clone(),
+        });
+    }
     let fronts = geometry_heads(root, front_capture_id)?;
     if fronts.iter().all(|record| record.front_region.is_none()) {
         return Err(AcquireError::MissingGeometry {
@@ -256,6 +309,90 @@ pub fn pair_captures(
         assignments,
         orphan_backs,
         receipts: append_batch(root, records)?,
+    })
+}
+
+pub fn confirm_pair(
+    root: &Path,
+    request: &ConfirmPairRequest,
+) -> Result<ConfirmPairReport, AcquireError> {
+    let rejected = |fault| AcquireError::PairConfirmationRejected { fault };
+    let head = geometry_head(root, &request.logical_item_id)?
+        .ok_or_else(|| rejected(PairConfirmationFault::MissingItem))?;
+    if head.revision != request.expected_geometry_revision {
+        return Err(rejected(PairConfirmationFault::StaleGeometryRevision {
+            expected: request.expected_geometry_revision,
+            actual: head.revision,
+        }));
+    }
+    let front = head
+        .front_region
+        .as_ref()
+        .ok_or_else(|| rejected(PairConfirmationFault::NotFrontItem))?;
+    if front.capture.capture_id == request.back_capture_id {
+        return Err(rejected(PairConfirmationFault::SameCapture {
+            capture_id: request.back_capture_id.clone(),
+        }));
+    }
+    let paired = head
+        .back_association
+        .capture
+        .as_ref()
+        .filter(|_| head.back_association.status.pairs_a_front())
+        .ok_or_else(|| {
+            rejected(PairConfirmationFault::NoPairedBack {
+                status: head.back_association.status,
+            })
+        })?;
+    if paired.capture_id != request.back_capture_id {
+        return Err(rejected(PairConfirmationFault::BackCaptureMismatch {
+            expected: request.back_capture_id.clone(),
+            actual: paired.capture_id.clone(),
+        }));
+    }
+    if paired.sha256 != request.back_sha256 {
+        return Err(rejected(PairConfirmationFault::BackDigestMismatch));
+    }
+    let front_asset = capture_asset(root, &front.capture.capture_id)?;
+    let back_asset = capture_asset(root, &request.back_capture_id)?;
+    if !front_asset.record.physical_side.allows_front() {
+        return Err(AcquireError::InvalidPairSide {
+            role: PairSideRole::Front,
+            capture_id: front.capture.capture_id.clone(),
+            side: front_asset.record.physical_side,
+        });
+    }
+    if !back_asset.record.physical_side.allows_back() {
+        return Err(AcquireError::InvalidPairSide {
+            role: PairSideRole::Back,
+            capture_id: request.back_capture_id.clone(),
+            side: back_asset.record.physical_side,
+        });
+    }
+    if back_asset.digest != request.back_sha256 {
+        return Err(rejected(PairConfirmationFault::BackDigestMismatch));
+    }
+    let mut revised = head.clone();
+    revised.producer_version = request.producer_version.clone();
+    revised.review_state = ReviewState::Confirmed;
+    revised.back_association.status = match revised.back_association.status {
+        BackStatus::PairedAuto => BackStatus::PairedConfirmed,
+        other => other,
+    };
+    let revised = crate::supersede_geometry(revised, &head)?;
+    let confirmed_revision = revised.revision;
+    let status = revised.back_association.status;
+    let review_state = revised.review_state;
+    let receipt = platenpus_core::append(root, LedgerRecord::Geometry(Box::new(revised)), &[])?;
+    Ok(ConfirmPairReport {
+        logical_item_id: head.logical_item_id,
+        previous_revision: head.revision,
+        confirmed_revision,
+        back_capture_id: request.back_capture_id.clone(),
+        back_sha256: request.back_sha256.clone(),
+        status,
+        review_state,
+        receipt,
     })
 }
 

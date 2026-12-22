@@ -1,8 +1,8 @@
 use image::RgbImage;
 use platenpus_contracts::{
-    BackAssociation, CaptureDigestRef, CoordinateSpace, Finite, FrontRegion, ItemGeometryRecord,
-    ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions, PointPx,
-    ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
+    BackAssociation, BackStatus, CaptureDigestRef, CoordinateSpace, Finite, FrontRegion,
+    ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions,
+    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
 };
 use platenpus_core::{
     LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads, status,
@@ -128,7 +128,11 @@ pub fn split_capture(
             producer_version,
         )?;
         if let Some(previous) = previous {
-            record.back_association = previous.back_association.clone();
+            let mut association = previous.back_association.clone();
+            if association.status == BackStatus::PairedConfirmed {
+                association.status = BackStatus::PairedAuto;
+            }
+            record.back_association = association;
             record = crate::supersede_geometry(record, previous)?;
         }
         records.push(LedgerRecord::Geometry(Box::new(record)));
