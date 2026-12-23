@@ -11,8 +11,8 @@ pub mod watch;
 
 pub use bitdepth::{DepthVerdict, ImageInspection, MeasuredDpi, inspect_bytes, inspect_file};
 pub use error::{
-    AcquireError, AcquireErrorKind, EndpointFault, ErrorKind, PairConfirmationFault, PairSideRole,
-    ProtocolFault,
+    AcquireError, AcquireErrorKind, EndpointFault, ErrorKind, PairAssociationFault,
+    PairConfirmationFault, PairSideRole, ProtocolFault, SplitConflictFault, SplitCutFault,
 };
 pub use escl::{
     EsclColorMode, EsclDocumentFormat, EsclEndpoint, ScannerCapabilities, SourceCapabilities,
@@ -24,8 +24,8 @@ pub use pair::{
 };
 pub use sane::{SaneAdapter, SaneDevice};
 pub use split::{
-    AmbiguityReason, RegionCandidate, SplitOptions, SplitReport, SplitStatus, detect_regions,
-    split_capture,
+    AmbiguityReason, RegionCandidate, SplitCut, SplitOptions, SplitReport, SplitStatus,
+    detect_regions, preview_split_capture, split_capture,
 };
 pub use watch::{
     FolderIngestReport, FolderIngestRequest, FolderReject, WatchOptions, ingest_folder,

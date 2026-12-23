@@ -21,6 +21,7 @@ pub enum ErrorKind {
     Contract,
     Json,
     Io,
+    StaleArchiveHead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,6 +120,11 @@ pub enum CoreError {
     Contract(#[from] ContractError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("archive head changed before append: expected {expected:?}, found {found:?}")]
+    StaleArchiveHead {
+        expected: Option<Sha256Digest>,
+        found: Option<Sha256Digest>,
+    },
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -159,6 +165,7 @@ impl CoreError {
             Self::Contract(_) => ErrorKind::Contract,
             Self::Json(_) => ErrorKind::Json,
             Self::Io { .. } => ErrorKind::Io,
+            Self::StaleArchiveHead { .. } => ErrorKind::StaleArchiveHead,
         }
     }
 

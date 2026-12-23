@@ -1,6 +1,7 @@
 use platenpus_acquire::{
-    AcquireError, ConfirmPairRequest, PairConfirmationFault, PairOptions, PairReport, PairSideRole,
-    SplitOptions, confirm_pair, pair_captures, split_capture,
+    AcquireError, AcquireErrorKind, ConfirmPairRequest, ErrorKind, PairAssociationFault,
+    PairConfirmationFault, PairOptions, PairReport, PairSideRole, SplitCut, SplitOptions,
+    confirm_pair, pair_captures, split_capture,
 };
 use platenpus_contracts::{
     BackStatus, BatchId, FlipModel, ItemGeometryRecord, ItemKind, LogicalItemId, PhysicalSide,
@@ -9,7 +10,9 @@ use platenpus_contracts::{
 use platenpus_core::{
     IngestRequest, LedgerRecord, append, entries, geometry_head, ingest_file, init, status, verify,
 };
-use platenpus_fixtures::{Content, Print, render_sheet, sandbox, tilted_card, write_png};
+use platenpus_fixtures::{
+    Content, Print, fill_gray_rect, render_sheet, sandbox, tilted_card, write_png,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -1169,4 +1172,420 @@ fn confirm_pair_rejects_ambiguous_unmatched_and_non_front_items() {
         })
     ));
     assert!(verify(&root, None).expect("verify").ok);
+}
+
+fn rect_sheet(width: u32, height: u32, rects: &[(u32, u32, u32, u32)]) -> image::RgbImage {
+    let mut image = image::RgbImage::from_pixel(width, height, image::Rgb([242, 242, 242]));
+    for &(x0, y0, x1, y1) in rects {
+        fill_gray_rect(&mut image, x0, y0, x1, y1, 56);
+    }
+    image
+}
+
+fn textured_sheet(width: u32, height: u32, rects: &[(u32, u32, u32, u32)]) -> image::RgbImage {
+    let mut image = image::RgbImage::from_pixel(width, height, image::Rgb([242, 242, 242]));
+    for &(x0, y0, x1, y1) in rects {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let level = match ((x + y) / 6) % 2 {
+                    0 => 40,
+                    _ => 96,
+                };
+                image.put_pixel(x, y, image::Rgb([level, level, level]));
+            }
+        }
+    }
+    image
+}
+
+fn print_at(center: [f64; 2], size: [f64; 2], angle_deg: f64, content: Content) -> Print {
+    Print {
+        center,
+        size,
+        angle_deg,
+        content,
+    }
+}
+
+fn assert_existing_associations(fault: PairAssociationFault) {
+    assert!(matches!(
+        fault,
+        PairAssociationFault::ExistingAssociations { count } if count > 0
+    ));
+}
+
+fn pair_archive_snapshot(root: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(root.join("archive/ledger.jsonl")).expect("ledger"),
+        std::fs::read(root.join("archive/manifest.json")).expect("manifest"),
+    )
+}
+
+fn association_fault(error: AcquireError) -> PairAssociationFault {
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Acquire(AcquireErrorKind::PairAssociationRejected)
+    );
+    match error {
+        AcquireError::PairAssociationRejected { fault } => fault,
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+fn split_options(cut: SplitCut) -> SplitOptions {
+    SplitOptions {
+        cut: Some(cut),
+        ..SplitOptions::DEFAULT
+    }
+}
+
+fn back_cut_options(flip_model: FlipModel, cut: SplitCut) -> PairOptions {
+    PairOptions {
+        flip_model,
+        split: split_options(cut),
+        ..PairOptions::DEFAULT
+    }
+}
+
+fn geometry_receipts(report: &PairReport) -> Vec<ItemGeometryRecord> {
+    (0..report.receipts.len())
+        .map(|index| serde_json::from_value(receipt_record(report, index)).expect("geometry"))
+        .collect()
+}
+
+fn pair_fixture(
+    label: &str,
+    front: &image::RgbImage,
+    back: &image::RgbImage,
+    cut: Option<SplitCut>,
+) -> (PathBuf, RecordId, RecordId, ProducerVersion) {
+    let root = sandbox(label);
+    init(&root).expect("init");
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let front_id = RecordId::new("cap_front").expect("front");
+    let back_id = RecordId::new("cap_back").expect("back");
+    ingest(&root, "front.png", &front_id, PhysicalSide::Front, front);
+    ingest(&root, "back.png", &back_id, PhysicalSide::Back, back);
+    let options = match cut {
+        Some(cut) => split_options(cut),
+        None => SplitOptions::default(),
+    };
+    split_capture(&root, &front_id, None, &options, &producer).expect("front split");
+    (root, front_id, back_id, producer)
+}
+
+fn refused_pair(
+    root: &std::path::Path,
+    front: &RecordId,
+    back: &RecordId,
+    options: &PairOptions,
+    producer: &ProducerVersion,
+) -> PairAssociationFault {
+    let before = pair_archive_snapshot(root);
+    let error = pair_captures(root, front, back, options, producer).expect_err("pair must refuse");
+    assert_eq!(pair_archive_snapshot(root), before);
+    association_fault(error)
+}
+
+#[test]
+fn duplex_touched_back_cut_pairs_two_halves_to_distinct_fronts() {
+    let rects = [(100, 100, 250, 300), (250, 100, 430, 300)];
+    let (root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-duplex",
+        &rect_sheet(600, 400, &rects),
+        &textured_sheet(600, 400, &rects),
+        Some(SplitCut::Vertical(250)),
+    );
+    let paired = pair_captures(
+        &root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::Duplex, SplitCut::Vertical(250)),
+        &producer,
+    )
+    .expect("back cut pair");
+    assert_eq!(paired.assignments.len(), 2);
+    assert!(paired.orphan_backs.is_empty());
+    assert!(
+        paired
+            .assignments
+            .iter()
+            .all(|assignment| assignment.status == BackStatus::PairedAuto
+                && assignment.back_region_index.is_some())
+    );
+    let mut indices = paired
+        .assignments
+        .iter()
+        .filter_map(|assignment| assignment.back_region_index)
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    assert_eq!(indices, [0, 1]);
+    let geometries = geometry_receipts(&paired);
+    assert_eq!(geometries.len(), 2);
+    assert!(geometries.iter().all(|geometry| {
+        geometry.item_kind == ItemKind::Print
+            && geometry.review_state == ReviewState::Suggested
+            && geometry.back_association.status == BackStatus::PairedAuto
+            && geometry
+                .back_association
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.capture_id == back_id)
+    }));
+    assert_eq!(status(&root).expect("status").logical_item_ids.len(), 2);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn horizontal_flip_back_cut_uses_actual_back_sheet_coordinates() {
+    let rects = [(100, 100, 250, 300), (250, 100, 430, 300)];
+    let (root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-horizontal",
+        &rect_sheet(600, 400, &[(355, 100, 495, 300), (180, 100, 340, 300)]),
+        &textured_sheet(600, 400, &rects),
+        None,
+    );
+    let paired = pair_captures(
+        &root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::SheetHorizontal, SplitCut::Vertical(250)),
+        &producer,
+    )
+    .expect("back cut pair");
+    assert_eq!(paired.assignments.len(), 2);
+    assert!(
+        paired
+            .assignments
+            .iter()
+            .all(|assignment| assignment.status == BackStatus::PairedAuto)
+    );
+    let geometries = geometry_receipts(&paired);
+    let mut extents = Vec::new();
+    let mut sides = Vec::new();
+    for geometry in &geometries {
+        let polygon = geometry
+            .back_association
+            .polygon_px
+            .as_deref()
+            .expect("back polygon");
+        let xs = polygon
+            .iter()
+            .map(|point| <[f64; 2]>::from(*point)[0])
+            .collect::<Vec<_>>();
+        let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        extents.push((max_x - min_x).round() as u32);
+        sides.push(match max_x <= 250.0 + 1e-6 {
+            true => "left",
+            false => "right",
+        });
+    }
+    extents.sort_unstable();
+    sides.sort_unstable();
+    assert_eq!(extents, [150, 180]);
+    assert_eq!(sides, ["left", "right"]);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn back_cut_refuses_unpaired_and_ambiguous_halves_without_appending() {
+    let touching = rect_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 430, 300)]);
+    let (unpaired_root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-unpaired",
+        &rect_sheet(600, 400, &[(100, 100, 250, 300)]),
+        &touching,
+        None,
+    );
+    let unpaired = refused_pair(
+        &unpaired_root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::Duplex, SplitCut::Vertical(250)),
+        &producer,
+    );
+    assert_eq!(unpaired, PairAssociationFault::UnpairedCutHalf);
+    assert!(verify(&unpaired_root, None).expect("verify").ok);
+
+    let (ambiguous_root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-ambiguous",
+        &rect_sheet(600, 400, &[(200, 80, 300, 160), (200, 240, 300, 320)]),
+        &touching,
+        None,
+    );
+    let ambiguous = refused_pair(
+        &ambiguous_root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::Duplex, SplitCut::Vertical(250)),
+        &producer,
+    );
+    assert_eq!(ambiguous, PairAssociationFault::AmbiguousCutHalf);
+    assert!(verify(&ambiguous_root, None).expect("verify").ok);
+}
+
+#[test]
+fn back_cut_repeat_ordinary_collapse_and_confirmed_backs_are_protected() {
+    let rects = [(100, 100, 250, 300), (250, 100, 430, 300)];
+    let (root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-protected",
+        &rect_sheet(600, 400, &rects),
+        &textured_sheet(600, 400, &rects),
+        Some(SplitCut::Vertical(250)),
+    );
+    let cut_options = back_cut_options(FlipModel::Duplex, SplitCut::Vertical(250));
+    let paired =
+        pair_captures(&root, &front_id, &back_id, &cut_options, &producer).expect("back cut pair");
+    assert_existing_associations(refused_pair(
+        &root,
+        &front_id,
+        &back_id,
+        &cut_options,
+        &producer,
+    ));
+    let ordinary = refused_pair(
+        &root,
+        &front_id,
+        &back_id,
+        &PairOptions::default(),
+        &producer,
+    );
+    assert!(matches!(
+        ordinary,
+        PairAssociationFault::CutBackCollapse { count } if count > 0
+    ));
+
+    let item = paired.assignments[0].logical_item_id.clone();
+    let head = geometry_head(&root, &item)
+        .expect("head")
+        .expect("geometry");
+    let request = confirmation_request(&head, &producer);
+    let confirmed = confirm_pair(&root, &request).expect("confirm");
+    assert_eq!(confirmed.status, BackStatus::PairedConfirmed);
+    assert_eq!(confirmed.review_state, ReviewState::Confirmed);
+    let after_confirm = pair_archive_snapshot(&root);
+    let retry_confirm = confirm_pair(&root, &request).expect_err("stale confirmation");
+    assert!(matches!(
+        retry_confirm,
+        AcquireError::PairConfirmationRejected {
+            fault: PairConfirmationFault::StaleGeometryRevision { .. },
+        }
+    ));
+    assert_eq!(pair_archive_snapshot(&root), after_confirm);
+    let protected = refused_pair(
+        &root,
+        &front_id,
+        &back_id,
+        &PairOptions::default(),
+        &producer,
+    );
+    assert!(matches!(
+        protected,
+        PairAssociationFault::ProtectedAssociations { count } if count > 0
+    ));
+    assert_eq!(pair_archive_snapshot(&root), after_confirm);
+    assert_existing_associations(refused_pair(
+        &root,
+        &front_id,
+        &back_id,
+        &cut_options,
+        &producer,
+    ));
+    assert_eq!(pair_archive_snapshot(&root), after_confirm);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn back_cut_refuses_existing_paired_blank_and_orphan_associations() {
+    let (blank_root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-blank",
+        &render_sheet(
+            600,
+            400,
+            &[print_at(
+                [300.0, 200.0],
+                [200.0, 150.0],
+                0.0,
+                Content::Stripes { period: 10.0 },
+            )],
+        ),
+        &render_sheet(
+            600,
+            400,
+            &[print_at(
+                [300.0, 200.0],
+                [200.0, 150.0],
+                0.0,
+                Content::Blank,
+            )],
+        ),
+        None,
+    );
+    let paired = pair_captures(
+        &blank_root,
+        &front_id,
+        &back_id,
+        &PairOptions::default(),
+        &producer,
+    )
+    .expect("pair blank");
+    assert_eq!(paired.assignments[0].status, BackStatus::PairedBlank);
+    assert_existing_associations(refused_pair(
+        &blank_root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::Duplex, SplitCut::Vertical(300)),
+        &producer,
+    ));
+    assert!(verify(&blank_root, None).expect("verify").ok);
+
+    let (orphan_root, front_id, back_id, producer) = pair_fixture(
+        "acquire-back-cut-orphan",
+        &render_sheet(
+            600,
+            400,
+            &[print_at(
+                [300.0, 250.0],
+                [200.0, 150.0],
+                0.0,
+                Content::Stripes { period: 9.0 },
+            )],
+        ),
+        &render_sheet(
+            600,
+            400,
+            &[
+                print_at(
+                    [300.0, 250.0],
+                    [200.0, 150.0],
+                    0.0,
+                    Content::Stripes { period: 11.0 },
+                ),
+                print_at(
+                    [520.0, 90.0],
+                    [100.0, 70.0],
+                    0.0,
+                    Content::Stripes { period: 7.0 },
+                ),
+            ],
+        ),
+        None,
+    );
+    let paired = pair_captures(
+        &orphan_root,
+        &front_id,
+        &back_id,
+        &PairOptions::default(),
+        &producer,
+    )
+    .expect("pair orphan");
+    assert_eq!(paired.orphan_backs.len(), 1);
+    assert_existing_associations(refused_pair(
+        &orphan_root,
+        &front_id,
+        &back_id,
+        &back_cut_options(FlipModel::Duplex, SplitCut::Vertical(500)),
+        &producer,
+    ));
+    assert!(verify(&orphan_root, None).expect("verify").ok);
 }

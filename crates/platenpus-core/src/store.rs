@@ -250,8 +250,29 @@ pub fn append(
     record: LedgerRecord,
     attachments: &[Attachment],
 ) -> Result<SealedReceipt, CoreError> {
+    append_impl(root, None, record, attachments)
+}
+
+pub fn append_at(
+    root: &Path,
+    expected_head: Option<&Sha256Digest>,
+    record: LedgerRecord,
+    attachments: &[Attachment],
+) -> Result<SealedReceipt, CoreError> {
+    append_impl(root, Some(expected_head), record, attachments)
+}
+
+fn append_impl(
+    root: &Path,
+    expected_head: Option<Option<&Sha256Digest>>,
+    record: LedgerRecord,
+    attachments: &[Attachment],
+) -> Result<SealedReceipt, CoreError> {
     record.validate().map_err(CoreError::Contract)?;
     let (_lock, chain, audit, logical) = locked_and_checked(root)?;
+    if let Some(expected) = expected_head {
+        check_head(&audit, expected)?;
+    }
     if let LedgerRecord::Capture(capture) = &record {
         return Err(invariant(&capture.id, IssueKind::UnmeasuredCaptureAppend));
     }
@@ -281,6 +302,24 @@ pub fn append(
     commit_locked(root, &audit.hashes, record)
 }
 
+fn check_head(audit: &ChainAudit, expected: Option<&Sha256Digest>) -> Result<(), CoreError> {
+    let found = audit.hashes.last();
+    if found != expected {
+        return Err(CoreError::StaleArchiveHead {
+            expected: expected.cloned(),
+            found: found.cloned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn ledger_head(root: &Path) -> Result<Option<Sha256Digest>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    Ok(chain.valid_hashes().last().cloned())
+}
+
 enum BatchAdmission {
     Settled(SealedReceipt),
     New(LedgerRecord),
@@ -290,7 +329,26 @@ pub fn append_batch(
     root: &Path,
     records: Vec<LedgerRecord>,
 ) -> Result<Vec<SealedReceipt>, CoreError> {
+    append_batch_impl(root, None, records)
+}
+
+pub fn append_batch_at(
+    root: &Path,
+    expected_head: Option<&Sha256Digest>,
+    records: Vec<LedgerRecord>,
+) -> Result<Vec<SealedReceipt>, CoreError> {
+    append_batch_impl(root, Some(expected_head), records)
+}
+
+fn append_batch_impl(
+    root: &Path,
+    expected_head: Option<Option<&Sha256Digest>>,
+    records: Vec<LedgerRecord>,
+) -> Result<Vec<SealedReceipt>, CoreError> {
     let (_lock, chain, audit, mut logical) = locked_and_checked(root)?;
+    if let Some(expected) = expected_head {
+        check_head(&audit, expected)?;
+    }
     let admissions = records
         .into_iter()
         .map(|record| {
@@ -876,13 +934,7 @@ pub fn geometry_head(
         .max_by_key(|geometry| geometry.revision))
 }
 
-pub fn geometry_heads(
-    root: &Path,
-    capture_id: &RecordId,
-) -> Result<Vec<ItemGeometryRecord>, CoreError> {
-    let _lock = fsx::ArchiveLock::shared(root)?;
-    require(root)?;
-    let (chain, _) = checked(root)?;
+fn geometry_head_map(chain: &Chain) -> BTreeMap<LogicalItemId, ItemGeometryRecord> {
     let mut heads: BTreeMap<LogicalItemId, ItemGeometryRecord> = BTreeMap::new();
     for record in chain.records() {
         let LedgerRecord::Geometry(geometry) = record else {
@@ -895,10 +947,27 @@ pub fn geometry_heads(
             heads.insert(geometry.logical_item_id.clone(), geometry.as_ref().clone());
         }
     }
-    let mut ordered = heads
+    heads
+}
+
+fn ordered_geometry_heads(
+    root: &Path,
+    capture_id: &RecordId,
+    back_associated: bool,
+) -> Result<Vec<ItemGeometryRecord>, CoreError> {
+    let _lock = fsx::ArchiveLock::shared(root)?;
+    require(root)?;
+    let (chain, _) = checked(root)?;
+    let mut ordered = geometry_head_map(&chain)
         .into_values()
         .filter(|geometry| {
-            if let Some(region) = &geometry.front_region {
+            if back_associated {
+                geometry
+                    .back_association
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| &capture.capture_id == capture_id)
+            } else if let Some(region) = &geometry.front_region {
                 &region.capture.capture_id == capture_id
             } else {
                 geometry
@@ -911,6 +980,20 @@ pub fn geometry_heads(
         .collect::<Vec<_>>();
     ordered.sort_by_key(|geometry| (geometry.sequence_index, geometry.logical_item_id.clone()));
     Ok(ordered)
+}
+
+pub fn geometry_heads(
+    root: &Path,
+    capture_id: &RecordId,
+) -> Result<Vec<ItemGeometryRecord>, CoreError> {
+    ordered_geometry_heads(root, capture_id, false)
+}
+
+pub fn back_geometry_heads(
+    root: &Path,
+    capture_id: &RecordId,
+) -> Result<Vec<ItemGeometryRecord>, CoreError> {
+    ordered_geometry_heads(root, capture_id, true)
 }
 
 #[derive(Debug)]
