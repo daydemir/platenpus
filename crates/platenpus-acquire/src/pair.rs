@@ -5,12 +5,14 @@ use platenpus_contracts::{
     PointPx, ProducerVersion, RecordId, ReviewState, Revision, Sha256Digest, UnitInterval,
 };
 use platenpus_core::{
-    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_head, geometry_heads, status,
+    LedgerRecord, SealedReceipt, append_at, append_batch_at, back_geometry_heads, capture_asset,
+    geometry_head, geometry_heads, ledger_head, status,
 };
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::error::{AcquireError, PairConfirmationFault, PairSideRole};
+use crate::error::{AcquireError, PairAssociationFault, PairConfirmationFault, PairSideRole};
 use crate::split::{
     AmbiguityReason, RegionCandidate, SplitOptions, SplitStatus, bounding_box_iou, decode_rgb,
     detect_regions, unique_overlaps,
@@ -100,6 +102,7 @@ pub fn pair_captures(
             flip_model: options.flip_model,
         });
     }
+    let observed_head = ledger_head(root)?;
     let front_asset = capture_asset(root, front_capture_id)?;
     let back_asset = capture_asset(root, back_capture_id)?;
     if !front_asset.record.physical_side.allows_front() {
@@ -130,9 +133,41 @@ pub fn pair_captures(
             capture_id: front_capture_id.clone(),
         });
     }
+    let back_heads = back_geometry_heads(root, back_capture_id)?;
+    let cut = options.split.cut;
+    match cut {
+        Some(_) => {
+            let count = existing_cut_associations(&fronts, &back_heads);
+            if count > 0 {
+                return Err(PairAssociationFault::ExistingAssociations { count }.into());
+            }
+        }
+        None => {
+            let count = protected_associations(&fronts, &back_heads);
+            if count > 0 {
+                return Err(PairAssociationFault::ProtectedAssociations { count }.into());
+            }
+        }
+    }
     let front_image = decode_rgb(&front_asset.bytes)?;
     let back_image = decode_rgb(&back_asset.bytes)?;
     let back_regions = detect_regions(&back_image, None, &options.split)?;
+    if cut.is_none() {
+        let existing = back_heads
+            .iter()
+            .filter(|head| {
+                head.back_association
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| &capture.capture_id == back_capture_id)
+            })
+            .filter_map(|head| head.back_association.polygon_px.as_deref())
+            .collect::<Vec<_>>();
+        let count = collapsed_back_regions(&back_regions, &existing);
+        if count > 0 {
+            return Err(PairAssociationFault::CutBackCollapse { count }.into());
+        }
+    }
     let back_capture = CaptureDigestRef {
         capture_id: back_capture_id.clone(),
         sha256: back_asset.digest.clone(),
@@ -172,10 +207,45 @@ pub fn pair_captures(
         })
         .collect::<Vec<_>>();
     let matched = assign(&costs);
+    let decisions = (0..templates.len())
+        .map(|row| decide(row, &costs, &matched, options))
+        .collect::<Vec<_>>();
+    if cut.is_some() {
+        let cut_columns = detected
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, region))| region.from_cut)
+            .map(|(column, _)| column)
+            .collect::<Vec<_>>();
+        let [first, second] = cut_columns.as_slice() else {
+            return Err(PairAssociationFault::UnpairedCutHalf.into());
+        };
+        let ambiguous = decisions.iter().any(|decision| match decision {
+            Decision::Ambiguous { columns } => columns.contains(first) || columns.contains(second),
+            _ => false,
+        });
+        if ambiguous {
+            return Err(PairAssociationFault::AmbiguousCutHalf.into());
+        }
+        let matched_columns = decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                Decision::Matched { column, .. } => Some(*column),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let paired = [*first, *second]
+            .iter()
+            .all(|cut_column| matched_columns.contains(cut_column));
+        if !paired {
+            return Err(PairAssociationFault::UnpairedCutHalf.into());
+        }
+    }
     let mut used = vec![false; back_regions.len()];
     let mut records = Vec::new();
     let mut assignments = Vec::new();
-    for (row, (record, region)) in templates.iter().enumerate() {
+    for (row, decision) in decisions.into_iter().enumerate() {
+        let (record, region) = templates[row];
         let mut back_association = BackAssociation {
             status: BackStatus::Unmatched,
             capture: None,
@@ -187,7 +257,7 @@ pub fn pair_captures(
         };
         let mut region_index = None;
         let mut match_cost = None;
-        match decide(row, &costs, &matched, options) {
+        match decision {
             Decision::Matched { column, cost } => {
                 let index = detected[column].0;
                 let candidate = &back_regions[index];
@@ -284,7 +354,7 @@ pub fn pair_captures(
         records.push(LedgerRecord::Geometry(Box::new(revised)));
         assignments.push(assignment);
     }
-    let orphan_heads = geometry_heads(root, back_capture_id)?
+    let orphan_heads = back_heads
         .into_iter()
         .filter(|head| head.item_kind == ItemKind::OrphanBack)
         .collect::<Vec<_>>();
@@ -341,8 +411,57 @@ pub fn pair_captures(
         flip_model: options.flip_model,
         assignments,
         orphan_backs,
-        receipts: append_batch(root, records)?,
+        receipts: append_batch_at(root, observed_head.as_ref(), records)?,
     })
+}
+
+fn existing_cut_associations(
+    fronts: &[ItemGeometryRecord],
+    back_heads: &[ItemGeometryRecord],
+) -> usize {
+    let mut ids = BTreeSet::new();
+    for head in fronts {
+        if head.back_association != BackAssociation::none_captured()
+            || head.review_state != ReviewState::Suggested
+        {
+            ids.insert(head.logical_item_id.clone());
+        }
+    }
+    for head in back_heads {
+        ids.insert(head.logical_item_id.clone());
+    }
+    ids.len()
+}
+
+fn protected_associations(
+    fronts: &[ItemGeometryRecord],
+    back_heads: &[ItemGeometryRecord],
+) -> usize {
+    let mut ids = BTreeSet::new();
+    for head in fronts.iter().chain(back_heads) {
+        if head.review_state != ReviewState::Suggested
+            || head.back_association.status == BackStatus::PairedConfirmed
+        {
+            ids.insert(head.logical_item_id.clone());
+        }
+    }
+    ids.len()
+}
+
+fn collapsed_back_regions(back_regions: &[RegionCandidate], existing: &[&[PointPx]]) -> usize {
+    if existing.len() < 2 {
+        return 0;
+    }
+    back_regions
+        .iter()
+        .filter(|region| {
+            existing
+                .iter()
+                .filter(|polygon| bounding_box_iou(&region.polygon_px, polygon) > 0.0)
+                .count()
+                > 1
+        })
+        .count()
 }
 
 pub fn confirm_pair(
@@ -350,6 +469,7 @@ pub fn confirm_pair(
     request: &ConfirmPairRequest,
 ) -> Result<ConfirmPairReport, AcquireError> {
     let rejected = |fault| AcquireError::PairConfirmationRejected { fault };
+    let observed_head = ledger_head(root)?;
     let head = geometry_head(root, &request.logical_item_id)?
         .ok_or_else(|| rejected(PairConfirmationFault::MissingItem))?;
     if head.revision != request.expected_geometry_revision {
@@ -416,7 +536,12 @@ pub fn confirm_pair(
     let confirmed_revision = revised.revision;
     let status = revised.back_association.status;
     let review_state = revised.review_state;
-    let receipt = platenpus_core::append(root, LedgerRecord::Geometry(Box::new(revised)), &[])?;
+    let receipt = append_at(
+        root,
+        observed_head.as_ref(),
+        LedgerRecord::Geometry(Box::new(revised)),
+        &[],
+    )?;
     Ok(ConfirmPairReport {
         logical_item_id: head.logical_item_id,
         previous_revision: head.revision,

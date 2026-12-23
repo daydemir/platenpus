@@ -77,6 +77,8 @@ pub enum AcquireErrorKind {
     MissingGeometry,
     FlatFieldMismatch,
     SplitCutRejected,
+    SplitConflictRejected,
+    PairAssociationRejected,
     SameCapturePair,
     UnsupportedFlipModel,
     InvalidPairSide,
@@ -156,6 +158,36 @@ pub enum SplitCutFault {
     CommonEdge,
     #[error("cut component overlaps another candidate")]
     Overlap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SplitConflictFault {
+    #[error(
+        "new region conflicts with {count} established front heads; refusing to merge or duplicate them"
+    )]
+    EstablishedFrontOverlap { count: usize },
+    #[error("cut half overlaps an established front region; refusing to duplicate or reassign it")]
+    CutHalfOverlapsEstablishedFront,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PairAssociationFault {
+    #[error(
+        "back cut requires fresh unpaired captures; found {count} existing paired, confirmed, adjusted, or orphan association(s)"
+    )]
+    ExistingAssociations { count: usize },
+    #[error("back cut half is contested or ambiguous between fronts; refusing to guess")]
+    AmbiguousCutHalf,
+    #[error("back cut halves were not both uniquely paired to distinct plausible fronts")]
+    UnpairedCutHalf,
+    #[error(
+        "ordinary pairing would collapse {count} established back region(s) from a prior cut; repeat with --back-cut"
+    )]
+    CutBackCollapse { count: usize },
+    #[error(
+        "ordinary pairing would overwrite {count} confirmed or user-adjusted association(s); refusing to demote them"
+    )]
+    ProtectedAssociations { count: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -241,6 +273,16 @@ pub enum AcquireError {
     SplitCutRejected {
         #[from]
         fault: SplitCutFault,
+    },
+    #[error("split rejected: {fault}")]
+    SplitConflictRejected {
+        #[from]
+        fault: SplitConflictFault,
+    },
+    #[error("pair rejected: {fault}")]
+    PairAssociationRejected {
+        #[from]
+        fault: PairAssociationFault,
     },
     #[error(
         "front and back capture are the same capture {capture_id}; supply two distinct captures from one flip batch"
@@ -329,6 +371,8 @@ impl AcquireError {
             Self::MissingGeometry { .. } => AcquireErrorKind::MissingGeometry,
             Self::FlatFieldMismatch { .. } => AcquireErrorKind::FlatFieldMismatch,
             Self::SplitCutRejected { .. } => AcquireErrorKind::SplitCutRejected,
+            Self::SplitConflictRejected { .. } => AcquireErrorKind::SplitConflictRejected,
+            Self::PairAssociationRejected { .. } => AcquireErrorKind::PairAssociationRejected,
             Self::SameCapturePair { .. } => AcquireErrorKind::SameCapturePair,
             Self::UnsupportedFlipModel { .. } => AcquireErrorKind::UnsupportedFlipModel,
             Self::InvalidPairSide { .. } => AcquireErrorKind::InvalidPairSide,

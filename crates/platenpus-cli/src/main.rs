@@ -7,8 +7,8 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum, value_parser};
 use platenpus_acquire::{
     AcquireError, AcquireErrorKind, ArchiveIntent, CancelToken, ConfirmPairRequest,
     ErrorKind as AcquisitionErrorKind, EsclEndpoint, FolderIngestRequest, PairOptions, SaneAdapter,
-    ScannerBackend, SplitOptions, WatchOptions, confirm_pair, ingest_folder, inspect_file,
-    pair_captures, split_capture, watch_folder,
+    ScannerBackend, SplitCut, SplitOptions, WatchOptions, confirm_pair, ingest_folder,
+    inspect_file, pair_captures, preview_split_capture, split_capture, watch_folder,
 };
 use platenpus_color::{
     ColorError, ColorErrorKind, FilmPhysicsInput, IrOptions, RenderRequest, render_item,
@@ -212,6 +212,15 @@ enum Command {
             default_value_t = SplitOptions::DEFAULT.min_border_contrast
         )]
         min_border_contrast: NonNegativeFinite,
+        #[arg(
+            long,
+            value_name = "x:NN|y:NN",
+            value_parser = split_cut,
+            help = "Split one touching foreground along an explicit pixel edge before the column/row (lowercase x/y and unsigned ASCII digits)"
+        )]
+        cut: Option<SplitCut>,
+        #[arg(long, help = "Preview split regions only without committing records")]
+        dry_run: bool,
     },
     #[command(about = "Pair front geometry with a captured flip batch")]
     Pair {
@@ -233,6 +242,13 @@ enum Command {
             default_value_t = PairOptions::DEFAULT.ambiguity_margin
         )]
         ambiguity_margin: NonNegativeFinite,
+        #[arg(
+            long,
+            value_name = "x:NN|y:NN",
+            value_parser = split_cut,
+            help = "Split one touching back foreground along an explicit pixel edge in the scanned back sheet before the column/row (lowercase x/y and unsigned ASCII digits)"
+        )]
+        back_cut: Option<SplitCut>,
     },
     #[command(
         about = "Confirm a paired back on the exact geometry revision before rendering and exporting"
@@ -351,6 +367,25 @@ impl From<DeclaredTransfer> for TransferFunction {
 
 fn crosstalk_matrix(text: &str) -> Result<Matrix3x3, String> {
     Matrix3x3::new(csv_array::<f64, 9>(text)?).map_err(|error| error.to_string())
+}
+
+fn split_cut(text: &str) -> Result<SplitCut, String> {
+    let (axis, digits) = text
+        .split_once(':')
+        .ok_or_else(|| format!("cut must be x:NN or y:NN, found {text}"))?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "cut position must consist of unsigned ASCII decimal digits: {text}"
+        ));
+    }
+    let position = digits
+        .parse::<u32>()
+        .map_err(|_| format!("cut position overflows a 32-bit unsigned integer: {text}"))?;
+    match axis {
+        "x" => Ok(SplitCut::Vertical(position)),
+        "y" => Ok(SplitCut::Horizontal(position)),
+        _ => Err(format!("cut axis must be lowercase x or y: {text}")),
+    }
 }
 
 fn attachment(text: &str) -> Result<Attachment, String> {
@@ -690,25 +725,42 @@ fn run(cli: Cli) -> Result<(), CliError> {
             min_component_area_px,
             min_fill_ratio,
             min_border_contrast,
-        } => emit(&split_capture(
-            root,
-            &capture_id,
-            flat_field.as_deref(),
-            &SplitOptions {
+            cut,
+            dry_run,
+        } => {
+            let options = SplitOptions {
                 foreground_threshold,
                 min_component_area_px,
                 min_fill_ratio,
                 min_border_contrast,
-                cut: None,
-            },
-            &producer_version()?,
-        )?),
+                cut,
+            };
+            let producer = producer_version()?;
+            let report = match dry_run {
+                true => preview_split_capture(
+                    root,
+                    &capture_id,
+                    flat_field.as_deref(),
+                    &options,
+                    &producer,
+                )?,
+                false => split_capture(
+                    root,
+                    &capture_id,
+                    flat_field.as_deref(),
+                    &options,
+                    &producer,
+                )?,
+            };
+            emit(&report)
+        }
         Command::Pair {
             front,
             back,
             flip_model,
             max_match_cost,
             ambiguity_margin,
+            back_cut,
         } => emit(&pair_captures(
             root,
             &front,
@@ -717,6 +769,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 flip_model,
                 max_match_cost,
                 ambiguity_margin,
+                split: SplitOptions {
+                    cut: back_cut,
+                    ..SplitOptions::DEFAULT
+                },
                 ..PairOptions::DEFAULT
             },
             &producer_version()?,

@@ -6,8 +6,8 @@ use platenpus_contracts::{
 use platenpus_core::{
     ArchiveIssue, ArchiveManifest, AssetFault, AssetIssue, Attachment, CoreError, IssueKind,
     LedgerEntry, LedgerRecord, LedgerRepair, SidecarDir, VerificationIssue, VerificationReport,
-    append, append_batch, entries, geometry_head, ingest_file, init, repair_manifest, status,
-    verify,
+    append, append_at, append_batch, append_batch_at, entries, geometry_head, ingest_file, init,
+    ledger_head, repair_manifest, status, verify,
 };
 #[cfg(unix)]
 use platenpus_fixtures::set_mode;
@@ -4163,6 +4163,54 @@ fn batch_append_admits_all_records_before_publishing_any() {
     let replay = platenpus_core::append_batch(&boxed.root, vec![first, second]).expect("replay");
     assert_eq!(receipts, replay);
     assert_eq!(entry_count(&boxed.root), SEEDED + 2);
+    assert!(boxed.report().ok);
+}
+
+#[test]
+fn stale_observed_head_rejects_single_and_batch_appends_without_touching_archive() {
+    let boxed = WorkedBox::seeded("stale-head");
+    let observed = ledger_head(&boxed.root).expect("head");
+    let ledger = boxed.root.join("archive/ledger.jsonl");
+    let manifest = boxed.root.join("archive/manifest.json");
+    let committed = append_batch_at(
+        &boxed.root,
+        observed.as_ref(),
+        vec![evaluation_record("eval_stale_commit")],
+    )
+    .expect("batch");
+    let before = (
+        std::fs::read(&ledger).expect("ledger"),
+        std::fs::read(&manifest).expect("manifest"),
+    );
+    let stale_batch = append_batch_at(
+        &boxed.root,
+        observed.as_ref(),
+        vec![evaluation_record("eval_stale_batch")],
+    );
+    assert!(matches!(
+        stale_batch,
+        Err(CoreError::StaleArchiveHead { expected, found })
+            if expected == observed
+                && found == Some(committed[0].entry_sha256.clone())
+    ));
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), before.0);
+    assert_eq!(std::fs::read(&manifest).expect("manifest"), before.1);
+    let stale_single = append_at(
+        &boxed.root,
+        observed.as_ref(),
+        evaluation_record("eval_stale_single"),
+        &[],
+    );
+    assert!(matches!(
+        stale_single,
+        Err(CoreError::StaleArchiveHead { .. })
+    ));
+    assert_eq!(std::fs::read(&ledger).expect("ledger"), before.0);
+    assert_eq!(std::fs::read(&manifest).expect("manifest"), before.1);
+    assert_eq!(
+        ledger_head(&boxed.root).expect("head"),
+        Some(committed[0].entry_sha256.clone())
+    );
     assert!(boxed.report().ok);
 }
 

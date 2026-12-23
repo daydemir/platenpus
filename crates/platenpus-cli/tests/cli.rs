@@ -3095,3 +3095,192 @@ fn tilted_mirrored_backs_export_without_synthetic_zeros_and_bounds_gate_works() 
     assert!(split["receipts"].as_array().expect("receipts").is_empty());
     workspace.assert_ok();
 }
+
+fn cli_archive_snapshot(workspace: &Workspace) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(workspace.ledger()).expect("ledger"),
+        std::fs::read(workspace.manifest()).expect("manifest"),
+    )
+}
+
+fn touching_sheet(width: u32, height: u32, rects: &[(u32, u32, u32, u32)]) -> image::RgbImage {
+    let mut image = image::RgbImage::from_pixel(width, height, image::Rgb([242, 242, 242]));
+    for &(x0, y0, x1, y1) in rects {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let level = match ((x + y) / 6) % 2 {
+                    0 => 40,
+                    _ => 96,
+                };
+                image.put_pixel(x, y, image::Rgb([level, level, level]));
+            }
+        }
+    }
+    image
+}
+
+fn ingest_cli(
+    workspace: &Workspace,
+    name: &str,
+    capture_id: &str,
+    side: &str,
+    image: &image::RgbImage,
+) {
+    let path = workspace.root.join(name);
+    write_png(&path, image);
+    let source = path.to_str().expect("source");
+    workspace.value(&[
+        "ingest",
+        "--source",
+        source,
+        "--capture-id",
+        capture_id,
+        "--batch-id",
+        "batch_it",
+        "--side",
+        side,
+    ]);
+}
+
+fn assert_archive_unchanged(workspace: &Workspace, before: &(Vec<u8>, Vec<u8>)) {
+    assert_eq!(&cli_archive_snapshot(workspace), before);
+}
+
+fn fails_unchanged(
+    workspace: &Workspace,
+    args: &[&str],
+    error_kind: &str,
+    before: &(Vec<u8>, Vec<u8>),
+) {
+    workspace.fails_with(args, error_kind);
+    assert_archive_unchanged(workspace, before);
+}
+
+#[test]
+fn split_cut_cli_dry_run_save_and_failure_preserve_archive_bytes() {
+    let workspace = Workspace::new("split-cut-cli");
+    workspace.init();
+    ingest_cli(
+        &workspace,
+        "front.png",
+        "cap_front",
+        "front",
+        &touching_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 430, 300)]),
+    );
+    for command in ["split", "pair"] {
+        let (success, stdout, stderr) = tool(&[command, "--help"]);
+        assert!(success, "{stderr}");
+        for needle in [
+            "x:NN|y:NN",
+            "lowercase x/y and unsigned ASCII digits",
+            "before the column/row",
+        ] {
+            assert!(stdout.contains(needle), "{stdout}");
+        }
+    }
+    let (_, split_help, _) = tool(&["split", "--help"]);
+    assert!(
+        split_help.contains("Preview split regions only without committing records"),
+        "{split_help}"
+    );
+    let before = cli_archive_snapshot(&workspace);
+    for bad in ["X:250", "x:250.0", "x:+250", "x:", "z:250", "x:２５０"] {
+        fails_unchanged(
+            &workspace,
+            &[
+                "split",
+                "--capture-id",
+                "cap_front",
+                "--cut",
+                bad,
+                "--dry-run",
+            ],
+            "invalid_arguments",
+            &before,
+        );
+    }
+    let dry = workspace.value(&[
+        "split",
+        "--capture-id",
+        "cap_front",
+        "--cut",
+        "x:250",
+        "--dry-run",
+    ]);
+    assert_eq!(dry["receipts"], json!([]));
+    let regions = dry["regions"].as_array().expect("regions");
+    assert_eq!(regions.len(), 2);
+    assert!(
+        regions
+            .iter()
+            .all(|region| region["from_cut"] == json!(true))
+    );
+    assert_archive_unchanged(&workspace, &before);
+    let saved = workspace.value(&["split", "--capture-id", "cap_front", "--cut", "x:250"]);
+    assert_eq!(saved["regions"], dry["regions"]);
+    assert_eq!(saved["receipts"].as_array().expect("receipts").len(), 2);
+    let after = cli_archive_snapshot(&workspace);
+    assert_ne!(after, before);
+    fails_unchanged(
+        &workspace,
+        &["split", "--capture-id", "cap_front", "--cut", "x:250"],
+        "split_conflict_rejected",
+        &after,
+    );
+    workspace.assert_ok();
+}
+
+#[test]
+fn pair_back_cut_cli_pairs_both_halves_and_rejects_repeats_atomically() {
+    let workspace = Workspace::new("pair-back-cut-cli");
+    workspace.init();
+    let rects = [(100, 100, 250, 300), (250, 100, 430, 300)];
+    let front = touching_sheet(600, 400, &rects);
+    ingest_cli(&workspace, "front.png", "cap_front", "front", &front);
+    ingest_cli(&workspace, "back.png", "cap_back", "back", &front);
+    workspace.value(&["split", "--capture-id", "cap_front", "--cut", "x:250"]);
+    let before = cli_archive_snapshot(&workspace);
+    let pair = |cut: &'static str| {
+        [
+            "pair",
+            "--front",
+            "cap_front",
+            "--back",
+            "cap_back",
+            "--back-cut",
+            cut,
+        ]
+    };
+    fails_unchanged(&workspace, &pair("X:250"), "invalid_arguments", &before);
+    fails_unchanged(&workspace, &pair("x:600"), "split_cut_rejected", &before);
+    fails_unchanged(
+        &workspace,
+        &pair("x:400"),
+        "pair_association_rejected",
+        &before,
+    );
+    let paired = workspace.value(&pair("x:250"));
+    let assignments = paired["assignments"].as_array().expect("assignments");
+    assert_eq!(assignments.len(), 2);
+    assert!(
+        assignments
+            .iter()
+            .all(|assignment| assignment["status"] == json!("paired_auto"))
+    );
+    assert_eq!(paired["orphan_backs"], json!([]));
+    let after = cli_archive_snapshot(&workspace);
+    assert_ne!(after, before);
+    fails_unchanged(
+        &workspace,
+        &pair("x:250"),
+        "pair_association_rejected",
+        &after,
+    );
+    fails_unchanged(
+        &workspace,
+        &["pair", "--front", "cap_front", "--back", "cap_back"],
+        "pair_association_rejected",
+        &after,
+    );
+    workspace.assert_ok();
+}

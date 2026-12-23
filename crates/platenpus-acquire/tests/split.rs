@@ -1,10 +1,11 @@
 use platenpus_acquire::{
-    AcquireError, AcquireErrorKind, AmbiguityReason, ConfirmPairRequest, ErrorKind, SplitCut,
-    SplitCutFault, SplitOptions, SplitStatus, confirm_pair, detect_regions, split_capture,
+    AcquireError, AcquireErrorKind, AmbiguityReason, ConfirmPairRequest, ErrorKind, PairOptions,
+    PairSideRole, SplitConflictFault, SplitCut, SplitCutFault, SplitOptions, SplitStatus,
+    confirm_pair, detect_regions, pair_captures, preview_split_capture, split_capture,
 };
 use platenpus_contracts::{
-    BackAssociation, BackStatus, BatchId, ItemGeometryRecord, PhysicalSide, ProducerVersion,
-    RecordId, ReviewState, Revision, Sha256Digest,
+    BackAssociation, BackStatus, BatchId, ItemGeometryRecord, LogicalItemId, PhysicalSide,
+    ProducerVersion, RecordId, ReviewState, Revision, Sha256Digest,
 };
 use platenpus_core::{
     ArchiveManifest, IngestRequest, LedgerEntry, LedgerRecord, entries, geometry_head, ingest_file,
@@ -1180,4 +1181,516 @@ fn cut_rejects_affected_crop_overlapping_another_candidate() {
         cut_fault(&sheet, SplitCut::Vertical(200)),
         SplitCutFault::Overlap
     );
+}
+
+fn archive_snapshot(root: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(root.join("archive/ledger.jsonl")).expect("ledger"),
+        std::fs::read(root.join("archive/manifest.json")).expect("manifest"),
+    )
+}
+
+fn assert_unchanged(root: &std::path::Path, before: &(Vec<u8>, Vec<u8>)) {
+    assert_eq!(&archive_snapshot(root), before);
+}
+
+fn receipt_geometries(report: &platenpus_acquire::SplitReport) -> Vec<ItemGeometryRecord> {
+    report
+        .receipts
+        .iter()
+        .map(|receipt| serde_json::from_str(receipt.record_raw().get()).expect("geometry receipt"))
+        .collect()
+}
+
+fn conflict_fault(error: AcquireError) -> SplitConflictFault {
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Acquire(AcquireErrorKind::SplitConflictRejected)
+    );
+    match error {
+        AcquireError::SplitConflictRejected { fault } => fault,
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+fn striped(center: [f64; 2], size: [f64; 2], angle_deg: f64, period: f64) -> Print {
+    Print {
+        center,
+        size,
+        angle_deg,
+        content: Content::Stripes { period },
+    }
+}
+
+fn sorted_sequences(geometries: &[ItemGeometryRecord]) -> Vec<u32> {
+    let mut sequences = geometries
+        .iter()
+        .map(|geometry| geometry.sequence_index)
+        .collect::<Vec<_>>();
+    sequences.sort_unstable();
+    sequences
+}
+
+fn refused_preview_error(
+    root: &std::path::Path,
+    capture_id: &RecordId,
+    options: &SplitOptions,
+    producer: &ProducerVersion,
+) -> AcquireError {
+    let before = archive_snapshot(root);
+    let error = preview_split_capture(root, capture_id, None, options, producer)
+        .expect_err("preview must refuse");
+    assert_unchanged(root, &before);
+    error
+}
+
+fn refused_split_error(
+    root: &std::path::Path,
+    capture_id: &RecordId,
+    options: &SplitOptions,
+    producer: &ProducerVersion,
+) -> AcquireError {
+    let before = archive_snapshot(root);
+    let error =
+        split_capture(root, capture_id, None, options, producer).expect_err("split must refuse");
+    assert_unchanged(root, &before);
+    error
+}
+
+fn refused_split(
+    root: &std::path::Path,
+    capture_id: &RecordId,
+    options: &SplitOptions,
+    producer: &ProducerVersion,
+) -> SplitConflictFault {
+    conflict_fault(refused_split_error(root, capture_id, options, producer))
+}
+
+fn ingest_back_sheet(
+    root: &std::path::Path,
+    image: &image::RgbImage,
+    producer: &ProducerVersion,
+) -> RecordId {
+    let back_id = RecordId::new("cap_back").expect("back");
+    let source = root.join("back.png");
+    write_png(&source, image);
+    ingest_file(
+        root,
+        IngestRequest {
+            source_path: source,
+            icc_profile: None,
+            ir_plane: None,
+            capture_id: back_id.clone(),
+            batch_id: BatchId::new("batch_split").expect("batch"),
+            side: PhysicalSide::Back,
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("back ingest");
+    back_id
+}
+
+fn confirm_item(
+    root: &std::path::Path,
+    item: &LogicalItemId,
+    back_id: &RecordId,
+    producer: &ProducerVersion,
+) -> ItemGeometryRecord {
+    let head = geometry_head(root, item).expect("head").expect("geometry");
+    let back_capture = head
+        .back_association
+        .capture
+        .as_ref()
+        .expect("back capture");
+    let confirmed = confirm_pair(
+        root,
+        &ConfirmPairRequest {
+            logical_item_id: item.clone(),
+            expected_geometry_revision: head.revision,
+            back_capture_id: back_capture.capture_id.clone(),
+            back_sha256: back_capture.sha256.clone(),
+            producer_version: producer.clone(),
+        },
+    )
+    .expect("confirm");
+    assert_eq!(confirmed.status, BackStatus::PairedConfirmed);
+    assert_eq!(confirmed.back_capture_id, *back_id);
+    geometry_head(root, item).expect("head").expect("geometry")
+}
+
+fn assert_preview(
+    root: &std::path::Path,
+    before: &(Vec<u8>, Vec<u8>),
+    preview: &platenpus_acquire::SplitReport,
+    regions: usize,
+    cut_regions: usize,
+) {
+    assert!(preview.receipts.is_empty());
+    assert_eq!(preview.regions.len(), regions);
+    assert_eq!(
+        preview
+            .regions
+            .iter()
+            .filter(|region| region.from_cut)
+            .count(),
+        cut_regions
+    );
+    assert_unchanged(root, before);
+}
+
+#[test]
+fn cut_on_fresh_sheet_creates_halves_and_sibling_with_unique_ids_and_preview() {
+    let sheet = cut_sheet(
+        900,
+        500,
+        &[
+            (100, 100, 250, 300),
+            (250, 100, 430, 300),
+            (600, 150, 800, 350),
+        ],
+    );
+    let (root, capture_id) = ingest_sheet("acquire-cut-fresh", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let options = with_cut(SplitCut::Vertical(250));
+    let before = archive_snapshot(&root);
+    let preview =
+        preview_split_capture(&root, &capture_id, None, &options, &producer).expect("preview");
+    assert_eq!(preview.capture_id, capture_id);
+    assert_preview(&root, &before, &preview, 3, 2);
+    assert!(
+        status(&root)
+            .expect("status")
+            .geometry_revisions_by_item
+            .is_empty()
+    );
+
+    let saved = split_capture(&root, &capture_id, None, &options, &producer).expect("split");
+    assert_eq!(saved.regions, preview.regions);
+    assert_eq!(saved.receipts.len(), 3);
+    let geometries = receipt_geometries(&saved);
+    let logical_ids = geometries
+        .iter()
+        .map(|geometry| geometry.logical_item_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let record_ids = geometries
+        .iter()
+        .map(|geometry| geometry.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(logical_ids.len(), 3);
+    assert_eq!(record_ids.len(), 3);
+    assert_eq!(sorted_sequences(&geometries), [0, 1, 2]);
+    assert!(
+        geometries
+            .iter()
+            .all(|geometry| geometry.revision.get() == 1 && geometry.supersedes.is_none())
+    );
+    assert_eq!(entries(&root).expect("entries").len(), 4);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn cut_adds_halves_to_ambiguous_area_and_preserves_confirmed_rotated_sibling() {
+    let mut sheet = render_sheet(
+        1000,
+        700,
+        &[striped([760.0, 240.0], [240.0, 180.0], 17.0, 11.0)],
+    );
+    fill_gray_rect(&mut sheet, 100, 400, 250, 600, 56);
+    fill_gray_rect(&mut sheet, 250, 480, 430, 680, 56);
+    let (root, capture_id) = ingest_sheet("acquire-cut-sibling", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let initial = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("initial split");
+    assert_eq!(initial.receipts.len(), 1);
+    let sibling = receipt_geometries(&initial).remove(0);
+    assert_eq!(sibling.sequence_index, 0);
+
+    let back_id = ingest_back_sheet(
+        &root,
+        &render_sheet(
+            1000,
+            700,
+            &[striped([240.0, 240.0], [240.0, 180.0], -17.0, 9.0)],
+        ),
+        &producer,
+    );
+    let paired = pair_captures(
+        &root,
+        &capture_id,
+        &back_id,
+        &PairOptions {
+            flip_model: platenpus_contracts::FlipModel::SheetHorizontal,
+            ..PairOptions::default()
+        },
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(paired.assignments[0].status, BackStatus::PairedAuto);
+    let protected = confirm_item(&root, &sibling.logical_item_id, &back_id, &producer);
+    assert_eq!(protected.review_state, ReviewState::Confirmed);
+    assert_eq!(protected.revision.get(), 3);
+
+    let options = with_cut(SplitCut::Vertical(250));
+    let before = archive_snapshot(&root);
+    let preview =
+        preview_split_capture(&root, &capture_id, None, &options, &producer).expect("preview");
+    assert_preview(&root, &before, &preview, 3, 2);
+
+    let saved = split_capture(&root, &capture_id, None, &options, &producer).expect("cut");
+    assert_eq!(saved.regions, preview.regions);
+    assert_eq!(saved.receipts.len(), 2);
+    let fresh = receipt_geometries(&saved);
+    let logical_ids = fresh
+        .iter()
+        .map(|geometry| geometry.logical_item_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(logical_ids.len(), 2);
+    assert!(!logical_ids.contains(&protected.logical_item_id));
+    assert_eq!(sorted_sequences(&fresh), [1, 2]);
+    assert!(fresh.iter().all(|geometry| geometry.revision.get() == 1
+        && geometry.supersedes.is_none()
+        && geometry.back_association == BackAssociation::none_captured()));
+    let protected_after = geometry_head(&root, &protected.logical_item_id)
+        .expect("head")
+        .expect("geometry");
+    assert_eq!(protected_after, protected);
+    assert_eq!(
+        protected_after.back_association.status,
+        BackStatus::PairedConfirmed
+    );
+    assert_eq!(status(&root).expect("status").logical_item_ids.len(), 3);
+    assert!(verify(&root, None).expect("verify").ok);
+
+    assert_eq!(
+        refused_split(&root, &capture_id, &options, &producer),
+        SplitConflictFault::CutHalfOverlapsEstablishedFront
+    );
+    let changed = with_cut(SplitCut::Vertical(260));
+    let changed_preview = refused_preview_error(&root, &capture_id, &changed, &producer);
+    assert!(matches!(
+        changed_preview.kind(),
+        ErrorKind::Acquire(
+            AcquireErrorKind::SplitCutRejected | AcquireErrorKind::SplitConflictRejected
+        )
+    ));
+    let changed_error = refused_split_error(&root, &capture_id, &changed, &producer);
+    assert!(matches!(
+        changed_error.kind(),
+        ErrorKind::Acquire(
+            AcquireErrorKind::SplitCutRejected | AcquireErrorKind::SplitConflictRejected
+        )
+    ));
+    assert_eq!(status(&root).expect("status").logical_item_ids.len(), 3);
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn cut_refuses_prior_merged_head_for_even_and_uneven_splits() {
+    for (label, cut_position) in [("even", 250), ("uneven", 280)] {
+        let sheet = cut_sheet(
+            600,
+            400,
+            &[(100, 100, cut_position, 300), (cut_position, 100, 400, 300)],
+        );
+        let (root, capture_id) = ingest_sheet(&format!("acquire-cut-merged-{label}"), &sheet);
+        let producer = ProducerVersion::new("test/1").expect("producer");
+        let initial = split_capture(
+            &root,
+            &capture_id,
+            None,
+            &SplitOptions::default(),
+            &producer,
+        )
+        .expect("split merged");
+        assert_eq!(initial.receipts.len(), 1);
+        let merged = receipt_geometries(&initial).remove(0);
+        let options = with_cut(SplitCut::Vertical(cut_position));
+        assert_eq!(
+            conflict_fault(refused_preview_error(
+                &root,
+                &capture_id,
+                &options,
+                &producer
+            )),
+            SplitConflictFault::CutHalfOverlapsEstablishedFront
+        );
+        assert_eq!(
+            refused_split(&root, &capture_id, &options, &producer),
+            SplitConflictFault::CutHalfOverlapsEstablishedFront
+        );
+        let head = geometry_head(&root, &merged.logical_item_id)
+            .expect("head")
+            .expect("geometry");
+        assert_eq!(head, merged);
+        assert_eq!(status(&root).expect("status").logical_item_ids.len(), 1);
+        assert!(verify(&root, None).expect("verify").ok);
+    }
+}
+
+#[test]
+fn ordinary_resplit_after_cut_refuses_to_merge_or_duplicate_heads() {
+    for (label, cut_position) in [("even", 250), ("uneven", 280)] {
+        let sheet = cut_sheet(
+            600,
+            400,
+            &[(100, 100, cut_position, 300), (cut_position, 100, 400, 300)],
+        );
+        let (root, capture_id) =
+            ingest_sheet(&format!("acquire-resplit-after-cut-{label}"), &sheet);
+        let producer = ProducerVersion::new("test/1").expect("producer");
+        let cut = split_capture(
+            &root,
+            &capture_id,
+            None,
+            &with_cut(SplitCut::Vertical(cut_position)),
+            &producer,
+        )
+        .expect("cut");
+        assert_eq!(cut.receipts.len(), 2);
+        assert_eq!(
+            refused_split(&root, &capture_id, &SplitOptions::default(), &producer),
+            SplitConflictFault::EstablishedFrontOverlap { count: 2 }
+        );
+        let summary = status(&root).expect("status");
+        assert_eq!(summary.logical_item_ids.len(), 2);
+        assert_eq!(summary.geometry_revisions_by_item.len(), 2);
+        assert!(verify(&root, None).expect("verify").ok);
+    }
+}
+
+#[test]
+fn user_adjusted_review_state_does_not_authorize_cut_overlap() {
+    let sheet = cut_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 400, 300)]);
+    let (root, capture_id) = ingest_sheet("acquire-cut-user-adjusted", &sheet);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let initial = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split merged");
+    let merged = receipt_geometries(&initial).remove(0);
+    let back_id = ingest_back_sheet(
+        &root,
+        &render_sheet(
+            600,
+            400,
+            &[striped([350.0, 200.0], [300.0, 200.0], 0.0, 9.0)],
+        ),
+        &producer,
+    );
+    let paired = pair_captures(
+        &root,
+        &capture_id,
+        &back_id,
+        &PairOptions {
+            flip_model: platenpus_contracts::FlipModel::SheetHorizontal,
+            ..PairOptions::default()
+        },
+        &producer,
+    )
+    .expect("pair");
+    assert_eq!(paired.assignments[0].status, BackStatus::PairedAuto);
+    let head = confirm_item(&root, &merged.logical_item_id, &back_id, &producer);
+    let next_revision = head.revision.get().checked_add(1).expect("revision");
+    let mut adjusted = head.clone();
+    adjusted.revision = Revision::new(next_revision).expect("revision");
+    adjusted.id =
+        RecordId::new(format!("{}-r{next_revision}", adjusted.logical_item_id)).expect("id");
+    adjusted.supersedes = Some(head.id.clone());
+    adjusted.review_state = ReviewState::UserAdjusted;
+    adjusted.validate().expect("valid adjusted geometry");
+    assert!(adjusted.confirmed_back_capture().is_some());
+    seal_geometry(&root, adjusted);
+    assert_eq!(
+        refused_split(
+            &root,
+            &capture_id,
+            &with_cut(SplitCut::Vertical(250)),
+            &producer
+        ),
+        SplitConflictFault::CutHalfOverlapsEstablishedFront
+    );
+    assert!(verify(&root, None).expect("verify").ok);
+}
+
+#[test]
+fn preview_split_writes_nothing_and_matches_saved_result_including_side_validation() {
+    let sheet = cut_sheet(600, 400, &[(100, 100, 250, 300), (250, 100, 430, 300)]);
+    let producer = ProducerVersion::new("test/1").expect("producer");
+    let back_root = sandbox("acquire-split-back-side");
+    init(&back_root).expect("init");
+    let back_id = ingest_back_sheet(&back_root, &sheet, &producer);
+    let back_before = archive_snapshot(&back_root);
+    for cut in [None, Some(SplitCut::Vertical(250))] {
+        let options = SplitOptions {
+            cut,
+            ..SplitOptions::default()
+        };
+        let preview_error = preview_split_capture(&back_root, &back_id, None, &options, &producer)
+            .expect_err("preview must reject back capture");
+        assert!(matches!(
+            preview_error,
+            AcquireError::InvalidPairSide {
+                role: PairSideRole::Front,
+                side: PhysicalSide::Back,
+                ..
+            }
+        ));
+        let split_error = split_capture(&back_root, &back_id, None, &options, &producer)
+            .expect_err("split must reject back capture");
+        assert!(matches!(
+            split_error,
+            AcquireError::InvalidPairSide {
+                role: PairSideRole::Front,
+                side: PhysicalSide::Back,
+                ..
+            }
+        ));
+        assert_unchanged(&back_root, &back_before);
+    }
+    assert!(verify(&back_root, None).expect("verify").ok);
+
+    let (root, capture_id) = ingest_sheet("acquire-split-preview", &sheet);
+    let before = archive_snapshot(&root);
+    let preview = preview_split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("preview");
+    assert!(preview.receipts.is_empty());
+    assert_eq!(
+        preview.regions,
+        detect_regions(&sheet, None, &SplitOptions::default()).expect("detect")
+    );
+    assert_unchanged(&root, &before);
+    assert!(
+        status(&root)
+            .expect("status")
+            .geometry_revisions_by_item
+            .is_empty()
+    );
+    let saved = split_capture(
+        &root,
+        &capture_id,
+        None,
+        &SplitOptions::default(),
+        &producer,
+    )
+    .expect("split");
+    assert_eq!(saved.regions, preview.regions);
+    assert_eq!(saved.receipts.len(), 1);
+    assert_ne!(archive_snapshot(&root), before);
+    assert!(verify(&root, None).expect("verify").ok);
 }

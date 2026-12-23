@@ -2,15 +2,18 @@ use image::RgbImage;
 use platenpus_contracts::{
     BackAssociation, BackStatus, CaptureDigestRef, CoordinateSpace, Finite, FrontRegion,
     ItemGeometryRecord, ItemKind, LogicalItemId, Matrix3x3, NonNegativeFinite, OutputDimensions,
-    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, UnitInterval,
+    PointPx, ProducerVersion, RecordId, RetainedBorderIntent, ReviewState, Revision, Sha256Digest,
+    UnitInterval,
 };
 use platenpus_core::{
-    LedgerRecord, SealedReceipt, append_batch, capture_asset, geometry_heads, status,
+    LedgerRecord, SealedReceipt, append_batch_at, capture_asset, geometry_heads, ledger_head,
+    status,
 };
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::error::{AcquireError, SplitCutFault};
+use crate::error::{AcquireError, PairSideRole, SplitConflictFault, SplitCutFault};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitCut {
@@ -113,6 +116,18 @@ pub struct SplitReport {
     pub receipts: Vec<SealedReceipt>,
 }
 
+struct SplitPlan {
+    regions: Vec<RegionCandidate>,
+    records: Vec<LedgerRecord>,
+    observed_head: Option<Sha256Digest>,
+}
+
+struct SplitContext<'a> {
+    capture_id: &'a RecordId,
+    capture: &'a CaptureDigestRef,
+    producer_version: &'a ProducerVersion,
+}
+
 pub fn split_capture(
     root: &Path,
     capture_id: &RecordId,
@@ -120,7 +135,45 @@ pub fn split_capture(
     options: &SplitOptions,
     producer_version: &ProducerVersion,
 ) -> Result<SplitReport, AcquireError> {
+    let plan = plan_split(root, capture_id, flat_field, options, producer_version)?;
+    Ok(SplitReport {
+        capture_id: capture_id.clone(),
+        regions: plan.regions,
+        receipts: append_batch_at(root, plan.observed_head.as_ref(), plan.records)?,
+    })
+}
+
+pub fn preview_split_capture(
+    root: &Path,
+    capture_id: &RecordId,
+    flat_field: Option<&Path>,
+    options: &SplitOptions,
+    producer_version: &ProducerVersion,
+) -> Result<SplitReport, AcquireError> {
+    let plan = plan_split(root, capture_id, flat_field, options, producer_version)?;
+    Ok(SplitReport {
+        capture_id: capture_id.clone(),
+        regions: plan.regions,
+        receipts: Vec::new(),
+    })
+}
+
+fn plan_split(
+    root: &Path,
+    capture_id: &RecordId,
+    flat_field: Option<&Path>,
+    options: &SplitOptions,
+    producer_version: &ProducerVersion,
+) -> Result<SplitPlan, AcquireError> {
+    let observed_head = ledger_head(root)?;
     let asset = capture_asset(root, capture_id)?;
+    if !asset.record.physical_side.allows_front() {
+        return Err(AcquireError::InvalidPairSide {
+            role: PairSideRole::Front,
+            capture_id: capture_id.clone(),
+            side: asset.record.physical_side,
+        });
+    }
     let image = decode_rgb(&asset.bytes)?;
     let flat = flat_field.map(load_flat_field).transpose()?;
     let regions = detect_regions(&image, flat.as_ref(), options)?;
@@ -128,12 +181,18 @@ pub fn split_capture(
         capture_id: capture_id.clone(),
         sha256: asset.digest.clone(),
     };
+    let summary = status(root)?;
+    let mut taken = summary
+        .logical_item_ids
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     let heads = geometry_heads(root, capture_id)?;
     let prior = heads
         .iter()
         .filter_map(|head| {
             head.front_region
                 .as_ref()
+                .filter(|region| &region.capture.capture_id == capture_id)
                 .map(|region| (head, region.polygon_px.as_slice()))
         })
         .collect::<Vec<_>>();
@@ -141,47 +200,125 @@ pub fn split_capture(
         .iter()
         .filter(|region| region.status == SplitStatus::Detected)
         .collect::<Vec<_>>();
+    let prior_polygons = prior
+        .iter()
+        .map(|(_, polygon)| *polygon)
+        .collect::<Vec<_>>();
     let matches = unique_overlaps(
         detected.iter().map(|region| region.polygon_px.as_slice()),
-        &prior
-            .iter()
-            .map(|(_, polygon)| *polygon)
-            .collect::<Vec<_>>(),
+        &prior_polygons,
     );
-    let mut taken = status(root)?.logical_item_ids.into_iter().collect();
+    let context = SplitContext {
+        capture_id,
+        capture: &capture,
+        producer_version,
+    };
+    let records = build_records(
+        &context,
+        &detected,
+        &prior,
+        &matches,
+        options.cut,
+        &mut taken,
+    )?;
+    Ok(SplitPlan {
+        regions,
+        records,
+        observed_head,
+    })
+}
+
+fn build_records(
+    context: &SplitContext<'_>,
+    detected: &[&RegionCandidate],
+    prior: &[(&ItemGeometryRecord, &[PointPx])],
+    matches: &[Option<usize>],
+    cut: Option<SplitCut>,
+    taken: &mut BTreeSet<LogicalItemId>,
+) -> Result<Vec<LedgerRecord>, AcquireError> {
+    let prior_polygons = prior
+        .iter()
+        .map(|(_, polygon)| *polygon)
+        .collect::<Vec<_>>();
+    let mut sequence = match cut {
+        Some(_) => match prior.iter().map(|(head, _)| head.sequence_index).max() {
+            Some(maximum) => maximum
+                .checked_add(1)
+                .ok_or(platenpus_contracts::ContractError::InvalidRevision)?,
+            None => 0,
+        },
+        None => 0,
+    };
     let mut records = Vec::new();
-    for (position, (region, matched)) in detected.into_iter().zip(matches).enumerate() {
-        let previous = matched.map(|index| prior[index].0);
-        let logical_item_id = match previous {
-            Some(head) => head.logical_item_id.clone(),
-            None => crate::fresh_item_id(&format!("{}-item", capture_id), &mut taken)?,
+    for (position, (region, matched)) in detected
+        .iter()
+        .copied()
+        .zip(matches.iter().copied())
+        .enumerate()
+    {
+        let overlaps = prior_polygons
+            .iter()
+            .enumerate()
+            .filter(|(_, polygon)| bounding_box_iou(&region.polygon_px, polygon) > 0.0)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if cut.is_some() && region.from_cut {
+            if !overlaps.is_empty() {
+                return Err(SplitConflictFault::CutHalfOverlapsEstablishedFront.into());
+            }
+        } else {
+            let conflicts = match matched {
+                Some(index) => overlaps.iter().filter(|other| **other != index).count(),
+                None => overlaps.len(),
+            };
+            if conflicts > 0 {
+                let count = conflicts + usize::from(matched.is_some());
+                return Err(SplitConflictFault::EstablishedFrontOverlap { count }.into());
+            }
+            if let Some(index) = matched {
+                if cut.is_some() {
+                    continue;
+                }
+                let previous = prior[index].0;
+                let mut record = geometry_record(
+                    position as u32,
+                    previous.logical_item_id.clone(),
+                    region,
+                    context.capture,
+                    context.producer_version,
+                )?;
+                if previous.is_self_paired() {
+                    record.back_association = BackAssociation::none_captured();
+                } else {
+                    let mut association = previous.back_association.clone();
+                    if association.status == BackStatus::PairedConfirmed {
+                        association.status = BackStatus::PairedAuto;
+                    }
+                    record.back_association = association;
+                }
+                let record = crate::supersede_geometry(record, previous)?;
+                records.push(LedgerRecord::Geometry(Box::new(record)));
+                continue;
+            }
+        }
+        let index = match cut {
+            Some(_) => sequence,
+            None => position as u32,
         };
-        let mut record = geometry_record(
-            position,
+        let logical_item_id = crate::fresh_item_id(&format!("{}-item", context.capture_id), taken)?;
+        let record = geometry_record(
+            index,
             logical_item_id,
             region,
-            &capture,
-            producer_version,
+            context.capture,
+            context.producer_version,
         )?;
-        if let Some(previous) = previous {
-            if previous.is_self_paired() {
-                record.back_association = BackAssociation::none_captured();
-            } else {
-                let mut association = previous.back_association.clone();
-                if association.status == BackStatus::PairedConfirmed {
-                    association.status = BackStatus::PairedAuto;
-                }
-                record.back_association = association;
-            }
-            record = crate::supersede_geometry(record, previous)?;
-        }
         records.push(LedgerRecord::Geometry(Box::new(record)));
+        sequence = sequence
+            .checked_add(1)
+            .ok_or(platenpus_contracts::ContractError::InvalidRevision)?;
     }
-    Ok(SplitReport {
-        capture_id: capture_id.clone(),
-        regions,
-        receipts: append_batch(root, records)?,
-    })
+    Ok(records)
 }
 
 pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<RgbImage, AcquireError> {
@@ -655,20 +792,21 @@ pub(crate) fn unique_overlaps<'a>(
         .collect()
 }
 
+fn polygon_bounds(polygon: &[PointPx]) -> [f64; 4] {
+    polygon.iter().copied().map(<[f64; 2]>::from).fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |[x0, y0, x1, y1], [x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+    )
+}
+
 pub(crate) fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
-    let bounds = |polygon: &[PointPx]| {
-        polygon.iter().copied().map(<[f64; 2]>::from).fold(
-            [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
-            |[x0, y0, x1, y1], [x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-        )
-    };
-    let [ax0, ay0, ax1, ay1] = bounds(left);
-    let [bx0, by0, bx1, by1] = bounds(right);
+    let [ax0, ay0, ax1, ay1] = polygon_bounds(left);
+    let [bx0, by0, bx1, by1] = polygon_bounds(right);
     let intersection =
         (ax1.min(bx1) - ax0.max(bx0)).max(0.0) * (ay1.min(by1) - ay0.max(by0)).max(0.0);
     let union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - intersection;
@@ -676,7 +814,7 @@ pub(crate) fn bounding_box_iou(left: &[PointPx], right: &[PointPx]) -> f64 {
 }
 
 fn geometry_record(
-    position: usize,
+    sequence_index: u32,
     logical_item_id: LogicalItemId,
     region: &RegionCandidate,
     capture: &CaptureDigestRef,
@@ -696,7 +834,7 @@ fn geometry_record(
         producer_version: producer_version.clone(),
         logical_item_id,
         item_kind: ItemKind::Print,
-        sequence_index: position as u32,
+        sequence_index,
         supersedes: None,
         front_region: Some(FrontRegion {
             capture: capture.clone(),
